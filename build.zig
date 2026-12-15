@@ -84,6 +84,17 @@ pub fn build(b: *std.Build) void {
         examples_step.dependOn(&b.addRunArtifact(example_exe).step);
     }
 
+    const adapter = exampleModule(b, lib_mod, target, optimize, "embed-c");
+    const shared = b.addLibrary(.{
+        .name = "coppiz",
+        .root_module = adapter,
+        .linkage = .dynamic,
+    });
+    const embed = b.step("embed-c", "Install the experimental single-member C adapter");
+    embed.dependOn(&b.addInstallArtifact(shared, .{}).step);
+    const header = b.addInstallHeaderFile(b.path("examples/embed-c/coppiz.h"), "coppiz.h");
+    embed.dependOn(&header.step);
+
     addChecks(b, lib_mod, exe, sidecar_exe, target, optimize);
 }
 
@@ -219,6 +230,9 @@ fn addChecks(
     exe_tests_run.step.dependOn(&install_sidecar.step);
     test_step.dependOn(&exe_tests_run.step);
     test_step.dependOn(&b.addRunArtifact(build_tests).step);
+    const adapter = exampleModule(b, lib_mod, target, optimize, "embed-c");
+    const adapter_tests = b.addTest(.{ .root_module = adapter });
+    test_step.dependOn(&b.addRunArtifact(adapter_tests).step);
     // The examples are each a test (PRD 0005), so their test binaries join
     // the gate: a change that breaks an example breaks the build. They
     // import the library by name, like a fetched host would.
@@ -1040,6 +1054,7 @@ const test_roots = [_][]const u8{
     "src/main.zig",
     "build.zig",
     "examples/embed-single/main.zig",
+    "examples/embed-c/main.zig",
     "examples/embed-cluster/main.zig",
     "examples/sidecar/main.zig",
     "examples/short-process/main.zig",
