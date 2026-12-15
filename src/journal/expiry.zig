@@ -384,7 +384,7 @@ test "removalSet drops expired entries, and stale only under cleanup=delete" {
     const mk = struct {
         fn at(seq: u64, expires: ?u64, ttl_action: TtlAction, stale: bool) SlottedEntry {
             return .{
-                .id = .{ .author = [_]u8{0xAA} ** 16, .author_seq = seq },
+                .id = .{ .author = @as([16]u8, @splat(0xAA)), .author_seq = seq },
                 .position = .{ .epoch = 1, .seq = seq },
                 .slot_ts_ms = 1000,
                 .expires_at = expires,
@@ -427,7 +427,7 @@ test "removalSet skips already-removed entries only when asked" {
     const mk = struct {
         fn at(seq: u64, removed: bool) SlottedEntry {
             return .{
-                .id = .{ .author = [_]u8{0xAA} ** 16, .author_seq = seq },
+                .id = .{ .author = @as([16]u8, @splat(0xAA)), .author_seq = seq },
                 .position = .{ .epoch = 1, .seq = seq },
                 .slot_ts_ms = 1000,
                 .expires_at = 1500,

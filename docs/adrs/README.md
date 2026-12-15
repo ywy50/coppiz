@@ -22,7 +22,7 @@ forward to its replacement.
 
 | # | Status | Decision |
 |---|---|---|
-| [0001](0001-zig-0-16-standard-library-only-for-the-core.md) | Accepted | The core is Zig 0.16 with the standard library only |
+| [0001](0001-zig-0-16-standard-library-only-for-the-core.md) | Superseded by ADR 0009 | The core is Zig 0.16 with the standard library only |
 | [0002](0002-entries-are-immutable-ttl-and-author-staleness-are-the-only-mutations.md) | Accepted | Entries are immutable; TTL expiry and author-marked staleness are the only mutations, and both are opt-in by setting |
 | [0003](0003-batteries-included-no-external-infrastructure-at-any-size.md) | Accepted | Batteries included: replication, election and storage ship inside the library, and no external infrastructure is required at any size |
 | [0004](0004-the-product-is-named-coppiz.md) | Accepted | The product is named coppiz |
@@ -30,3 +30,4 @@ forward to its replacement.
 | [0006](0006-the-library-is-apache-2-0-licensed.md) | Accepted | The library is Apache-2.0 licensed |
 | [0007](0007-the-library-is-the-primary-surface.md) | Accepted | The library is the primary surface; the node binary is its wrapper |
 | [0008](0008-storage-fsync-governs-the-queue.md) | Accepted | `storage.fsync` governs the queue; the redundant drain barriers (`remove`/`clear`) are dropped |
+| [0009](0009-zig-0-17-1.md) | Accepted | Require Zig 0.17.1 and keep the core standard-library only |

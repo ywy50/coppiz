@@ -1055,7 +1055,7 @@ pub const FoldState = struct {
             try canon.appendSlice(allocator, pos_buf[0..2]);
             try canon.appendSlice(allocator, e.reason);
         } else {
-            try canon.appendSlice(allocator, &[_]u8{0} ** 26);
+            try canon.appendSlice(allocator, &@as([26]u8, @splat(0)));
         }
         if (self.last_merge) |m| {
             std.mem.writeInt(u64, pos_buf[0..8], m.position.epoch, .little);
@@ -1064,7 +1064,7 @@ pub const FoldState = struct {
             std.mem.writeInt(u64, pos_buf[0..8], m.slot_ts_ms, .little);
             try canon.appendSlice(allocator, pos_buf[0..8]);
         } else {
-            try canon.appendSlice(allocator, &[_]u8{0} ** 24);
+            try canon.appendSlice(allocator, &@as([24]u8, @splat(0)));
         }
 
         var count_buf: [4]u8 = undefined;
@@ -1429,7 +1429,7 @@ const Fix = struct {
 };
 
 fn controlWithGenesis(fix: *const Fix) !FoldState {
-    var fold = try FoldState.init(test_alloc, true, [_]u8{0} ** 16);
+    var fold = try FoldState.init(test_alloc, true, @as([16]u8, @splat(0)));
     errdefer fold.deinit();
     const pair = try fix.genesisPair(&.{});
     defer test_alloc.free(pair.payload);
@@ -1439,7 +1439,7 @@ fn controlWithGenesis(fix: *const Fix) !FoldState {
 
 /// A cluster whose control journal has genesis + one data journal ("main").
 fn clusterWithDataJournal(fix: *const Fix) !struct { control: FoldState, data: FoldState } {
-    var control = try FoldState.init(test_alloc, true, [_]u8{0} ** 16);
+    var control = try FoldState.init(test_alloc, true, @as([16]u8, @splat(0)));
     errdefer control.deinit();
     const g = try fix.genesisPair(&.{});
     defer test_alloc.free(g.payload);
@@ -1577,18 +1577,18 @@ test "genesis is refused when misplaced or forged" {
     var fix = Fix.init();
     {
         // Not the first slot: prev hash not zeros.
-        var fold = try FoldState.init(test_alloc, true, [_]u8{0} ** 16);
+        var fold = try FoldState.init(test_alloc, true, @as([16]u8, @splat(0)));
         defer fold.deinit();
         const g = try fix.genesisPair(&.{});
         defer test_alloc.free(g.payload);
         var sl = g.sl;
-        sl.prev_slot_hash = [_]u8{1} ** 32;
+        sl.prev_slot_hash = @as([32]u8, @splat(1));
         sl.signature = (try slot.sign(fix.founder, &sl)).toBytes();
         try std.testing.expectError(error.BadPrevHash, fold.applyControl(&sl, &g.en));
     }
     {
         // Wrong epoch or seq for a first slot.
-        var fold = try FoldState.init(test_alloc, true, [_]u8{0} ** 16);
+        var fold = try FoldState.init(test_alloc, true, @as([16]u8, @splat(0)));
         defer fold.deinit();
         const g = try fix.genesisPair(&.{});
         defer test_alloc.free(g.payload);
@@ -1668,7 +1668,7 @@ test "create_journal registers the journal and enforces its rules" {
         const changes = [_]validate.Change{.{ .key = max_journals, .value = .{ .u32 = 1 } }};
         const pl = SettingsPayload{
             .scope = .cluster,
-            .journal_id = [_]u8{0} ** 16,
+            .journal_id = @as([16]u8, @splat(0)),
             .changes = &changes,
         };
         const pl_buf = try test_alloc.alloc(u8, settings_fold.payloadLen(pl));
@@ -1699,7 +1699,7 @@ test "settings: cluster changes apply, frozen leadership refuses, bad keys name 
         ) !struct { payload: []u8, en: entry.Entry, sl: slot.Slot } {
             const pl = SettingsPayload{
                 .scope = .cluster,
-                .journal_id = [_]u8{0} ** 16,
+                .journal_id = @as([16]u8, @splat(0)),
                 .changes = changes,
             };
             const buf = try test_alloc.alloc(u8, settings_fold.payloadLen(pl));
@@ -1798,7 +1798,7 @@ test "decode OutOfMemory propagates as fatal, never a refusal" {
     // would swallow as "the chain's rules decide").
     var fix = Fix.init();
     var fa = std.testing.FailingAllocator.init(test_alloc, .{});
-    var fold = try FoldState.init(fa.allocator(), true, [_]u8{0} ** 16);
+    var fold = try FoldState.init(fa.allocator(), true, @as([16]u8, @splat(0)));
     defer fold.deinit();
     const g = try fix.genesisPair(&.{});
     defer test_alloc.free(g.payload);
@@ -1808,7 +1808,7 @@ test "decode OutOfMemory propagates as fatal, never a refusal" {
     const changes = [_]validate.Change{.{ .key = max_journals, .value = .{ .u32 = 64 } }};
     const pl = SettingsPayload{
         .scope = .cluster,
-        .journal_id = [_]u8{0} ** 16,
+        .journal_id = @as([16]u8, @splat(0)),
         .changes = &changes,
     };
     const buf = try test_alloc.alloc(u8, settings_fold.payloadLen(pl));
@@ -1913,7 +1913,7 @@ test "an apply-side allocation failure is fatal, never a settings refusal" {
 
     for (0..120) |i| {
         var fa = std.testing.FailingAllocator.init(test_alloc, .{ .fail_index = i });
-        var fold = FoldState.init(fa.allocator(), true, [_]u8{0} ** 16) catch |err| {
+        var fold = FoldState.init(fa.allocator(), true, @as([16]u8, @splat(0))) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
@@ -2098,7 +2098,7 @@ test "chain continuity: bad prev, gapped seq, and backwards clocks are refused" 
 
     const en = try fix.entryFor(.data, fix.data_id, 2, 0, "b");
     // Bad prev hash.
-    var sl = try fix.slotFor(1, 2, entry.entryHash(&en), [_]u8{1} ** 32, 1003);
+    var sl = try fix.slotFor(1, 2, entry.entryHash(&en), @as([32]u8, @splat(1)), 1003);
     try std.testing.expectError(
         error.BadPrevHash,
         cluster.data.applyData(&cluster.control, &sl, &en),
@@ -2250,7 +2250,10 @@ test "stale: gated by enforce, author-only, idempotent (PRD 0002 G3, G7)" {
     // an entry by the founder targeting a NON-member's entry id.
     {
         var buf: [24]u8 = undefined;
-        encodeStalePayload(.{ .target = .{ .author = [_]u8{0xBB} ** 16, .author_seq = 1 } }, &buf);
+        encodeStalePayload(.{ .target = .{
+            .author = @as([16]u8, @splat(0xBB)),
+            .author_seq = 1,
+        } }, &buf);
         const en = try fix.entryFor(.stale, fix.data_id, 4, 0, &buf);
         const sl = try fix.slotFor(1, 4, entry.entryHash(&en), cluster.data.head_slot_hash, 1005);
         try std.testing.expectError(
@@ -2496,7 +2499,10 @@ test "a re-slotted data entry folds journal settings/checkpoint/stale as no-ops"
 
     // A stale mark: the re-slot is a no-op (no target lookup at all).
     var stale_buf: [24]u8 = undefined;
-    encodeStalePayload(.{ .target = .{ .author = [_]u8{1} ** 16, .author_seq = 99 } }, &stale_buf);
+    encodeStalePayload(.{ .target = .{
+        .author = @as([16]u8, @splat(1)),
+        .author_seq = 99,
+    } }, &stale_buf);
     const stale_en = try fix.entryFor(.stale, fix.data_id, 3, 0, &stale_buf);
     const stale_sl = try next_data_slot(&fix, &cluster.data, &stale_en, 1003);
     try cluster.data.applyDataReslotted(&cluster.control, &stale_sl, &stale_en);
@@ -2613,7 +2619,7 @@ test "control payload codecs round-trip" {
     const changes = [_]validate.Change{
         .{ .key = schema.keyIndex("cluster.max_journals").?, .value = .{ .u32 = 42 } },
     };
-    const g = GenesisPayload{ .founder_key = [_]u8{7} ** 32, .changes = &changes };
+    const g = GenesisPayload{ .founder_key = @as([32]u8, @splat(7)), .changes = &changes };
     const g_buf = try test_alloc.alloc(u8, genesisPayloadLen(g));
     defer test_alloc.free(g_buf);
     try encodeGenesisPayload(g, g_buf);
@@ -2627,7 +2633,7 @@ test "control payload codecs round-trip" {
         .{ .key = ttl_default, .value = .{ .u64 = 1000 } },
     };
     const cj = CreateJournalPayload{
-        .journal_id = [_]u8{9} ** 16,
+        .journal_id = @as([16]u8, @splat(9)),
         .name = "main",
         .changes = &j_changes,
     };
@@ -2640,7 +2646,10 @@ test "control payload codecs round-trip" {
     try std.testing.expectEqualStrings("main", cj2.name);
 
     var stale_buf: [24]u8 = undefined;
-    encodeStalePayload(.{ .target = .{ .author = [_]u8{1} ** 16, .author_seq = 5 } }, &stale_buf);
+    encodeStalePayload(.{ .target = .{
+        .author = @as([16]u8, @splat(1)),
+        .author_seq = 5,
+    } }, &stale_buf);
     const stale = try decodeStalePayload(&stale_buf);
     try std.testing.expectEqual(@as(u64, 5), stale.target.author_seq);
 
@@ -2659,7 +2668,7 @@ test "a create-journal name past the u16 codec cap is refused at encode" {
     defer test_alloc.free(big);
     @memset(big, 'a');
     const payload = CreateJournalPayload{
-        .journal_id = [_]u8{9} ** 16,
+        .journal_id = @as([16]u8, @splat(9)),
         .name = big,
         .changes = &.{},
     };
@@ -2710,7 +2719,7 @@ test "a re-slotted control entry is inferred from its author and epoch (OQ 33 re
         u8,
         settings_fold.payloadLen(.{
             .scope = .cluster,
-            .journal_id = [_]u8{0} ** 16,
+            .journal_id = @as([16]u8, @splat(0)),
             .changes = &[_]validate.Change{.{ .key = heartbeat, .value = .{ .u64 = 5000 } }},
         }),
     );
@@ -2718,7 +2727,7 @@ test "a re-slotted control entry is inferred from its author and epoch (OQ 33 re
     try settings_fold.encodePayload(
         .{
             .scope = .cluster,
-            .journal_id = [_]u8{0} ** 16,
+            .journal_id = @as([16]u8, @splat(0)),
             .changes = &[_]validate.Change{.{ .key = heartbeat, .value = .{ .u64 = 5000 } }},
         },
         settings_payload,
@@ -2736,7 +2745,7 @@ test "a re-slotted control entry is inferred from its author and epoch (OQ 33 re
         u8,
         settings_fold.payloadLen(.{
             .scope = .cluster,
-            .journal_id = [_]u8{0} ** 16,
+            .journal_id = @as([16]u8, @splat(0)),
             .changes = &[_]validate.Change{.{ .key = heartbeat, .value = .{ .u64 = 9000 } }},
         }),
     );
@@ -2744,7 +2753,7 @@ test "a re-slotted control entry is inferred from its author and epoch (OQ 33 re
     try settings_fold.encodePayload(
         .{
             .scope = .cluster,
-            .journal_id = [_]u8{0} ** 16,
+            .journal_id = @as([16]u8, @splat(0)),
             .changes = &[_]validate.Change{.{ .key = heartbeat, .value = .{ .u64 = 9000 } }},
         },
         other_payload,
@@ -2989,7 +2998,7 @@ test "a create_journal name_len near max u16 is refused, not an overflowing sum"
     // coerced down to the peer type, so `18 + name_len` computed in u16 and a
     // name_len near max u16 overflowed the sum — a panic in safe modes, on a
     // payload a peer chose. It must be refused like any other bad length.
-    var bytes: [18 + 4]u8 = [_]u8{0} ** 22;
+    var bytes: [18 + 4]u8 = @as([22]u8, @splat(0));
     std.mem.writeInt(u16, bytes[16..18], std.math.maxInt(u16), .little);
     try std.testing.expectError(
         error.InvalidLength,
@@ -3003,7 +3012,7 @@ test "a control record offered to a fold with no epoch is refused, not a null un
     // check passes for a record whose journal id is also zeros - so the next
     // line unwrapped a null epoch on bytes a peer chose.
     var fix = Fix.init();
-    const zero_id = [_]u8{0} ** 16;
+    const zero_id = @as([16]u8, @splat(0));
     var fold = try FoldState.init(test_alloc, true, zero_id);
     defer fold.deinit();
 

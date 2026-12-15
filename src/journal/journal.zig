@@ -136,8 +136,8 @@ pub const Node = struct {
             .keypair = keypair,
             .member_id = chain.deriveMemberId(keypair.public_key.toBytes()),
             .now = options.now,
-            .group_hash = [_]u8{0} ** 32,
-            .control = try chain.FoldState.init(allocator, true, [_]u8{0} ** 16),
+            .group_hash = @as([32]u8, @splat(0)),
+            .control = try chain.FoldState.init(allocator, true, @as([16]u8, @splat(0))),
             .journals = std.AutoHashMap([16]u8, *JournalState).init(allocator),
             .followers = .empty,
         };
@@ -158,8 +158,8 @@ pub const Node = struct {
         }
 
         try node.foldAll();
-        if (std.mem.eql(u8, &node.control.journal_id, &([_]u8{0} ** 16))) {
-            node.group_hash = [_]u8{0} ** 32;
+        if (std.mem.eql(u8, &node.control.journal_id, &(@as([16]u8, @splat(0))))) {
+            node.group_hash = @as([32]u8, @splat(0));
         } else {
             node.group_hash = try node.store.groupIdOf(node.control.journal_id);
         }
@@ -225,7 +225,7 @@ pub const Node = struct {
     /// full scan of the control chain, so this is a diagnostic path, not a
     /// hot one.
     pub fn settingsAt(self: *Node, at: slot.Position) !schema.SettingsState {
-        if (std.mem.eql(u8, &self.control.journal_id, &([_]u8{0} ** 16))) {
+        if (std.mem.eql(u8, &self.control.journal_id, &(@as([16]u8, @splat(0))))) {
             // A chainless member has folded nothing; the defaults are the
             // only honest answer, and they are what a fresh fold starts from.
             return schema.SettingsState.initDefaults(self.allocator);
@@ -415,7 +415,7 @@ pub const Node = struct {
         const is_control = std.mem.eql(u8, &journal_id, &self.control.journal_id);
         const payload = settings_fold.SettingsPayload{
             .scope = if (is_control) .cluster else .journal,
-            .journal_id = if (is_control) [_]u8{0} ** 16 else journal_id,
+            .journal_id = if (is_control) @as([16]u8, @splat(0)) else journal_id,
             .changes = changes,
         };
         const buf = try self.allocator.alloc(u8, settings_fold.payloadLen(payload));
@@ -680,7 +680,7 @@ pub const Node = struct {
         // A member with no chain yet folds its first record — the genesis —
         // into the control fold, which adopts the founder's journal id; a
         // chainless member cannot know the control id before that.
-        const control_unset = std.mem.eql(u8, &self.control.journal_id, &([_]u8{0} ** 16));
+        const control_unset = std.mem.eql(u8, &self.control.journal_id, &(@as([16]u8, @splat(0))));
         const is_control = std.mem.eql(u8, &journal_id, &self.control.journal_id) or
             (control_unset and en.kind == .genesis);
         if (is_control) {
@@ -800,7 +800,7 @@ pub const Node = struct {
             }
         }
         const cid = control_id orelse {
-            self.control.journal_id = [_]u8{0} ** 16;
+            self.control.journal_id = @as([16]u8, @splat(0));
             return;
         };
         self.control.journal_id = cid;
@@ -1455,7 +1455,7 @@ test "init, append, read, head, reopen (the single-member journal)" {
         var node = try openNode(&env);
         defer node.deinit();
         const j = node.journalIdByName("main").?;
-        try std.testing.expect(!std.mem.eql(u8, &j, &[_]u8{0} ** 16));
+        try std.testing.expect(!std.mem.eql(u8, &j, &@as([16]u8, @splat(0))));
 
         const id1 = try node.append(j, "hello", 0);
         try std.testing.expectEqual(@as(u64, 1), id1.author_seq);
@@ -1504,7 +1504,7 @@ test "Node.createJournal creates and registers a journal" {
         var node = try openNode(&env);
         defer node.deinit();
         const id = try node.createJournal("side", &.{});
-        try std.testing.expect(!std.mem.eql(u8, &id, &[_]u8{0} ** 16));
+        try std.testing.expect(!std.mem.eql(u8, &id, &@as([16]u8, @splat(0))));
         try std.testing.expect(node.journalIdByName("side") != null);
         break :blk id;
     };
@@ -1682,7 +1682,7 @@ test "reads filter by author and by kind (PRD 0001 read path)" {
     try node.readByAuthor(jid, node.id(), false, false, &mine, Count.cb);
     try std.testing.expectEqual(@as(usize, 3), mine.n);
     var stranger = Count{};
-    try node.readByAuthor(jid, [_]u8{0xAA} ** 16, false, false, &stranger, Count.cb);
+    try node.readByAuthor(jid, @as([16]u8, @splat(0xAA)), false, false, &stranger, Count.cb);
     try std.testing.expectEqual(@as(usize, 0), stranger.n);
 
     // The control journal is read the same way: its genesis is one record of
@@ -2098,7 +2098,7 @@ test "slotFor restarts seq at 1 when the cluster epoch advances" {
         .payload_hash = entry.payloadHash("x"),
         .payload_len = 1,
         .payload_omitted = false,
-        .signature = [_]u8{0} ** 64,
+        .signature = @as([64]u8, @splat(0)),
         .payload = "x",
     };
     const sl = try node.slotFor(&js.fold, &dummy);
@@ -2132,7 +2132,7 @@ test "applyReplicated replays another member's whole store onto a fresh member" 
     }
     var b = try openNode(&env_b);
     defer b.deinit();
-    try std.testing.expect(std.mem.eql(u8, &b.control.journal_id, &([_]u8{0} ** 16)));
+    try std.testing.expect(std.mem.eql(u8, &b.control.journal_id, &(@as([16]u8, @splat(0)))));
     try std.testing.expect(b.control.head == null);
 
     // Replay A's control chain (genesis, create_journal), then the data
@@ -2391,7 +2391,7 @@ test "a chainless node reports no epoch and refuses to slot instead of panicking
 
     const en = entry.Entry{
         .kind = .data,
-        .journal = [_]u8{0} ** 16,
+        .journal = @as([16]u8, @splat(0)),
         .author = node.member_id,
         .author_seq = 1,
         .author_ts_ms = 0,
@@ -2399,7 +2399,7 @@ test "a chainless node reports no epoch and refuses to slot instead of panicking
         .payload_hash = entry.payloadHash("x"),
         .payload_len = 1,
         .payload_omitted = false,
-        .signature = [_]u8{0} ** 64,
+        .signature = @as([64]u8, @splat(0)),
         .payload = "x",
     };
     try std.testing.expectError(error.NoEpoch, node.slotFor(&node.control, &en));
@@ -2466,6 +2466,6 @@ test "settingsAt reads the settings in force at a slot, not the ones in force no
     // An unknown journal is null, not an error.
     try std.testing.expectEqual(
         @as(?schema.SettingsState, null),
-        try node.journalSettingsAt([_]u8{7} ** 16, after_ttl),
+        try node.journalSettingsAt(@as([16]u8, @splat(7)), after_ttl),
     );
 }

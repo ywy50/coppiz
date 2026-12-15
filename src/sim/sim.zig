@@ -828,7 +828,7 @@ fn electionInputs(node: *const Node) election.Inputs {
 fn settingsEntryPayload(buf: []u8, key: u16, value: schema.Value) []const u8 {
     const pl = settings_fold.SettingsPayload{
         .scope = .cluster,
-        .journal_id = [_]u8{0} ** 16,
+        .journal_id = @as([16]u8, @splat(0)),
         .changes = &.{.{ .key = key, .value = value }},
     };
     const len = settings_fold.payloadLen(pl);

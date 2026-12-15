@@ -326,7 +326,7 @@ const Fix = struct {
     /// fold on a `FailingAllocator` so the fold's own allocations are the
     /// ones that fail.
     fn clusterIn(self: *const Fix, allocator: std.mem.Allocator) !chain.FoldState {
-        var fold = try chain.FoldState.init(allocator, true, [_]u8{0} ** 16);
+        var fold = try chain.FoldState.init(allocator, true, @as([16]u8, @splat(0)));
         errdefer fold.deinit();
         const payload = try allocator.alloc(
             u8,
@@ -429,7 +429,7 @@ test "a join that would strand the cluster leaderless is refused" {
     // since only the leader can author settings entries, one that could
     // never be fixed. The join must be refused instead.
     var fix = Fix.init();
-    var fold = try chain.FoldState.init(test_alloc, true, [_]u8{0} ** 16);
+    var fold = try chain.FoldState.init(test_alloc, true, @as([16]u8, @splat(0)));
     defer fold.deinit();
 
     const mode = schema.keyIndex("leadership.mode").?;
@@ -496,7 +496,7 @@ test "a join that would strand via a ghost authority list is refused" {
     // the cluster grew past n = 1 with no resolvable authority and
     // election.leader returned null under fallback = stall forever.
     var fix = Fix.init();
-    var fold = try chain.FoldState.init(test_alloc, true, [_]u8{0} ** 16);
+    var fold = try chain.FoldState.init(test_alloc, true, @as([16]u8, @splat(0)));
     defer fold.deinit();
 
     const mode = schema.keyIndex("leadership.mode").?;
@@ -568,7 +568,7 @@ test "a leave that removes the last resolvable authority is refused" {
     // cluster of ≥ 2 members under fallback = stall. The leave is refused
     // with the fold untouched.
     var fix = Fix.init();
-    var fold = try chain.FoldState.init(test_alloc, true, [_]u8{0} ** 16);
+    var fold = try chain.FoldState.init(test_alloc, true, @as([16]u8, @splat(0)));
     defer fold.deinit();
 
     const mode = schema.keyIndex("leadership.mode").?;
@@ -660,7 +660,7 @@ test "join is refused when the id does not derive from the key, or already a mem
         const payload = try test_alloc.alloc(
             u8,
             joinPayloadLen(.{
-                .member_id = [_]u8{0xAB} ** 16,
+                .member_id = @as([16]u8, @splat(0xAB)),
                 .public_key = fix.second.public_key.toBytes(),
                 .address = "",
             }),
@@ -668,7 +668,7 @@ test "join is refused when the id does not derive from the key, or already a mem
         defer test_alloc.free(payload);
         encodeJoinPayload(
             .{
-                .member_id = [_]u8{0xAB} ** 16,
+                .member_id = @as([16]u8, @splat(0xAB)),
                 .public_key = fix.second.public_key.toBytes(),
                 .address = "",
             },
@@ -843,7 +843,7 @@ test "leave: by the member itself, by the leader evicting, and refusals" {
         try fold.applyControl(&sl, &en);
         try std.testing.expect(fold.memberById(fix.second_id) == null);
 
-        const unknown = [_]u8{0xEE} ** 16;
+        const unknown = @as([16]u8, @splat(0xEE));
         encodeLeavePayload(.{ .member_id = unknown }, &buf);
         const en2 = try fix.entryFor(
             fix.founder,
@@ -859,8 +859,8 @@ test "leave: by the member itself, by the leader evicting, and refusals" {
 
 test "membership payload codecs round-trip" {
     const payload = JoinPayload{
-        .member_id = [_]u8{7} ** 16,
-        .public_key = [_]u8{9} ** 32,
+        .member_id = @as([16]u8, @splat(7)),
+        .public_key = @as([32]u8, @splat(9)),
         .address = "node.example:3939",
     };
     const buf = try test_alloc.alloc(u8, joinPayloadLen(payload));
@@ -873,9 +873,9 @@ test "membership payload codecs round-trip" {
     try std.testing.expectEqualStrings("node.example:3939", decoded.address);
 
     var leave_buf: [16]u8 = undefined;
-    encodeLeavePayload(.{ .member_id = [_]u8{3} ** 16 }, &leave_buf);
+    encodeLeavePayload(.{ .member_id = @as([16]u8, @splat(3)) }, &leave_buf);
     const leave = try decodeLeavePayload(&leave_buf);
-    try std.testing.expectEqualSlices(u8, &[_]u8{3} ** 16, &leave.member_id);
+    try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(3)), &leave.member_id);
 }
 
 test "a join payload's address length is refused, not added in its own u16" {
@@ -921,7 +921,7 @@ test "re-slots validate like live entries: join bad id refused, leave idempotent
         const payload = try test_alloc.alloc(
             u8,
             joinPayloadLen(.{
-                .member_id = [_]u8{0xAB} ** 16,
+                .member_id = @as([16]u8, @splat(0xAB)),
                 .public_key = fix.second.public_key.toBytes(),
                 .address = "node-2",
             }),
@@ -929,7 +929,7 @@ test "re-slots validate like live entries: join bad id refused, leave idempotent
         defer test_alloc.free(payload);
         encodeJoinPayload(
             .{
-                .member_id = [_]u8{0xAB} ** 16,
+                .member_id = @as([16]u8, @splat(0xAB)),
                 .public_key = fix.second.public_key.toBytes(),
                 .address = "node-2",
             },

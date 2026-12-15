@@ -193,7 +193,7 @@ pub const Client = struct {
         try self.send(.{ .hello = .{
             .member_id = self.member_id,
             .public_key = self.public_key,
-            .genesis_hash = [_]u8{0} ** 32,
+            .genesis_hash = @as([32]u8, @splat(0)),
             .address = self.address,
         } });
         return self.helloAck();
@@ -381,11 +381,11 @@ fn stuckReadServer(listener: *transport.Listener) error{Canceled}!void {
     sendTestMessage(&conn, .{ .hello_ack = .{
         .admitted = true,
         .refusal = .none,
-        .member_id = [_]u8{9} ** 16,
+        .member_id = @as([16]u8, @splat(9)),
         .address = "server",
-        .genesis_hash = [_]u8{0} ** 32,
+        .genesis_hash = @as([32]u8, @splat(0)),
         .epoch = 1,
-        .leader = [_]u8{9} ** 16,
+        .leader = @as([16]u8, @splat(9)),
     } }) catch return;
     var i: usize = 0;
     while (i < 2) : (i += 1) {
@@ -417,9 +417,9 @@ test "a read page whose cursor does not advance is refused, not looped" {
         tio,
         dialer,
         "server",
-        [_]u8{1} ** 16,
-        [_]u8{2} ** 32,
-        [_]u8{0} ** 32,
+        @as([16]u8, @splat(1)),
+        @as([32]u8, @splat(2)),
+        @as([32]u8, @splat(0)),
         "client",
     );
     defer client.deinit();
@@ -445,11 +445,11 @@ fn silentAfterHello(listener: *transport.Listener) error{Canceled}!void {
     sendTestMessage(&conn, .{ .hello_ack = .{
         .admitted = true,
         .refusal = .none,
-        .member_id = [_]u8{7} ** 16,
+        .member_id = @as([16]u8, @splat(7)),
         .address = "server",
-        .genesis_hash = [_]u8{0} ** 32,
+        .genesis_hash = @as([32]u8, @splat(0)),
         .epoch = 1,
-        .leader = [_]u8{7} ** 16,
+        .leader = @as([16]u8, @splat(7)),
     } }) catch return;
     // Reads whatever the client sends and answers none of it, until the
     // client gives up and tears the stream down.
@@ -484,9 +484,9 @@ test "a client request a live peer never answers times out over TCP" {
         test_alloc,
         tio,
         address,
-        [_]u8{1} ** 16,
-        [_]u8{2} ** 32,
-        [_]u8{0} ** 32,
+        @as([16]u8, @splat(1)),
+        @as([32]u8, @splat(2)),
+        @as([32]u8, @splat(0)),
         "",
     );
     defer client.deinit();
@@ -510,11 +510,11 @@ fn helloOnlyServer(listener: *transport.Listener) error{Canceled}!void {
     sendTestMessage(&conn, .{ .hello_ack = .{
         .admitted = true,
         .refusal = .none,
-        .member_id = [_]u8{5} ** 16,
+        .member_id = @as([16]u8, @splat(5)),
         .address = "server",
-        .genesis_hash = [_]u8{0} ** 32,
+        .genesis_hash = @as([32]u8, @splat(0)),
         .epoch = 3,
-        .leader = [_]u8{5} ** 16,
+        .leader = @as([16]u8, @splat(5)),
     } }) catch return;
 }
 
@@ -536,9 +536,9 @@ test "a zero recv timeout reads inline, with no bound and no task" {
         tio,
         dialer,
         "server",
-        [_]u8{1} ** 16,
-        [_]u8{2} ** 32,
-        [_]u8{0} ** 32,
+        @as([16]u8, @splat(1)),
+        @as([32]u8, @splat(2)),
+        @as([32]u8, @splat(0)),
         "client",
     );
     defer client.deinit();
@@ -553,7 +553,7 @@ test "a journal name past the wire's u16 length cap is refused before encoding" 
     // Bug 2026-08-30-wire-name-len-unchecked: the encoders cast the name
     // length to u16 unchecked, so a name past the cap panicked in a safe
     // build and wrapped in a release one. The client refuses it cleanly.
-    const long = "j" ** 65536;
+    const long = &@as([65536]u8, @splat('j'));
     try std.testing.expectError(error.JournalNameTooLong, checkJournalName(long));
     try checkJournalName("main");
 }

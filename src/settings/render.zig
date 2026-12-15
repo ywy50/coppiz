@@ -146,7 +146,7 @@ test "render produces a table with one row per key" {
     const text = writer.buffered();
 
     // The header and every key's name appear; the row count matches.
-    try std.testing.expect(std.mem.indexOf(u8, text, "| Key | Scope | Type |") != null);
+    try std.testing.expect(std.mem.find(u8, text, "| Key | Scope | Type |") != null);
     var rows: usize = 0;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
@@ -155,7 +155,7 @@ test "render produces a table with one row per key" {
     // header + one row per key
     try std.testing.expectEqual(schema.key_count + 1, rows);
     for (schema.keys) |key| {
-        try std.testing.expect(std.mem.indexOf(u8, text, key.name) != null);
+        try std.testing.expect(std.mem.find(u8, text, key.name) != null);
     }
 }
 

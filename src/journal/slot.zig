@@ -28,7 +28,7 @@ pub const encoded_len = 168;
 pub const signed_region_len = 104;
 
 /// `prev_slot_hash` of a journal's first slot: no previous slot, all zeros.
-pub const genesis_prev: [32]u8 = [_]u8{0} ** 32;
+pub const genesis_prev: [32]u8 = @as([32]u8, @splat(0));
 
 /// A position: `(epoch, seq)` within one journal's chain. `seq` restarts at
 /// 1 every epoch, so a position never identifies a slot across epochs; the
@@ -133,10 +133,10 @@ fn testSlot(seq: u64) Slot {
         .epoch = 1,
         .seq = seq,
         .slot_ts_ms = 1_700_000_000_000,
-        .entry_hash = [_]u8{0xAB} ** 32,
+        .entry_hash = @as([32]u8, @splat(0xAB)),
         .prev_slot_hash = genesis_prev,
         .leader = "fedcba9876543210".*,
-        .signature = [_]u8{0} ** 64,
+        .signature = @as([64]u8, @splat(0)),
     };
 }
 

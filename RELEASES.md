@@ -1,7 +1,7 @@
 # Release and compatibility policy
 
-coppiz has no published releases. Development happens at the version declared
-in `build.zig.zon`; that value alone does not make a release. A version is
+The first published version is v0.1.0. Development happens at the version
+declared in `build.zig.zon`. That value alone does not make a release. A version is
 published only when an immutable `vMAJOR.MINOR.PATCH` Git tag and a matching
 dated `CHANGELOG.md` section exist for the same commit.
 

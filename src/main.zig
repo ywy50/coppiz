@@ -167,7 +167,7 @@ fn wireClient(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !net.cli
         listen,
         identity.member_id,
         identity.public_key,
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         "",
     );
 }
@@ -537,7 +537,7 @@ fn cmdMembers(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !voi
         else => return err,
     };
     defer node.deinit();
-    const leader_id: [16]u8 = if (node.control.epoch) |e| e.leader else [_]u8{0} ** 16;
+    const leader_id: [16]u8 = if (node.control.epoch) |e| e.leader else @as([16]u8, @splat(0));
     for (node.control.members.items) |m| {
         try printMember(writer, m.id, m.seniority, m.address, leader_id);
     }
@@ -708,7 +708,7 @@ fn checkGenesisDrift(doc: *Doctor, cfg: *const config.Config, node: *const journ
     if (cfg.genesis.items.len == 0) return;
     // A directory with a key but no chain has not been through `init`, so
     // the table is still pending rather than stale.
-    if (std.mem.eql(u8, &node.control.journal_id, &([_]u8{0} ** 16))) {
+    if (std.mem.eql(u8, &node.control.journal_id, &(@as([16]u8, @splat(0))))) {
         try doc.warn(
             "genesis: [genesis] names {d} key(s) but no chain exists yet",
             .{cfg.genesis.items.len},
@@ -890,17 +890,17 @@ test "usage prints every command" {
     var writer = std.Io.Writer.fixed(&buf);
     try printUsage(&writer);
     const text = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, text, "coppiz init") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "coppiz serve") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "coppiz append") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "coppiz read") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "coppiz head") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "coppiz status") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "coppiz members") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "coppiz doctor") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "settings schema") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "settings set") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "coppiz admit") != null);
+    try std.testing.expect(std.mem.find(u8, text, "coppiz init") != null);
+    try std.testing.expect(std.mem.find(u8, text, "coppiz serve") != null);
+    try std.testing.expect(std.mem.find(u8, text, "coppiz append") != null);
+    try std.testing.expect(std.mem.find(u8, text, "coppiz read") != null);
+    try std.testing.expect(std.mem.find(u8, text, "coppiz head") != null);
+    try std.testing.expect(std.mem.find(u8, text, "coppiz status") != null);
+    try std.testing.expect(std.mem.find(u8, text, "coppiz members") != null);
+    try std.testing.expect(std.mem.find(u8, text, "coppiz doctor") != null);
+    try std.testing.expect(std.mem.find(u8, text, "settings schema") != null);
+    try std.testing.expect(std.mem.find(u8, text, "settings set") != null);
+    try std.testing.expect(std.mem.find(u8, text, "coppiz admit") != null);
 }
 
 test "all public declarations analyze" {
@@ -921,7 +921,8 @@ test "flag helpers pick values and presence" {
 }
 
 test "hex key parsing round-trips" {
-    const key = [_]u8{ 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89 } ** 4;
+    const pattern = [_]u8{ 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89 };
+    const key = pattern ++ pattern ++ pattern ++ pattern;
     var hex: [64]u8 = undefined;
     const digits = "0123456789abcdef";
     for (key, 0..) |byte, i| {
@@ -1080,10 +1081,10 @@ test "the coppiz binary runs the single-member journal end to end" {
 
     const read = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
     defer test_alloc.free(read);
-    try std.testing.expect(std.mem.indexOf(u8, read, "hello") != null);
-    try std.testing.expect(std.mem.indexOf(u8, read, "world") != null);
-    try std.testing.expect(std.mem.indexOf(u8, read, "1:1 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, read, "1:2 ") != null);
+    try std.testing.expect(std.mem.find(u8, read, "hello") != null);
+    try std.testing.expect(std.mem.find(u8, read, "world") != null);
+    try std.testing.expect(std.mem.find(u8, read, "1:1 ") != null);
+    try std.testing.expect(std.mem.find(u8, read, "1:2 ") != null);
 
     const head = try bt.run(&.{ "head", "--dir", bt.dir, "--journal", "main" });
     defer test_alloc.free(head);
@@ -1130,9 +1131,9 @@ test "acknowledged appends survive a crash-like truncation (G4, process level)" 
     // third record is truncated away and the head reflects exactly that.
     const read = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
     defer test_alloc.free(read);
-    try std.testing.expect(std.mem.indexOf(u8, read, "one") != null);
-    try std.testing.expect(std.mem.indexOf(u8, read, "two") != null);
-    try std.testing.expect(std.mem.indexOf(u8, read, "three") == null);
+    try std.testing.expect(std.mem.find(u8, read, "one") != null);
+    try std.testing.expect(std.mem.find(u8, read, "two") != null);
+    try std.testing.expect(std.mem.find(u8, read, "three") == null);
 
     const head = try bt.run(&.{ "head", "--dir", bt.dir, "--journal", "main" });
     defer test_alloc.free(head);
@@ -1163,17 +1164,17 @@ test "members and doctor work locally on a single-member directory" {
     defer test_alloc.free(append_out);
     const doctor_out = try bt.run(&.{ "doctor", "--dir", bt.dir });
     defer test_alloc.free(doctor_out);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         doctor_out,
         "chain: epoch 1, 1 member(s), 1 journal(s)",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, doctor_out, "journal main: head") != null);
+    try std.testing.expect(std.mem.find(u8, doctor_out, "journal main: head") != null);
     // A directory nobody is serving is only worth naming when the chain has
     // peers to replicate to. At size 1 a stopped node is the ordinary
     // resting state, so the cluster warning must stay quiet here.
-    try std.testing.expect(std.mem.indexOf(u8, doctor_out, "nothing replicates") == null);
-    try std.testing.expect(std.mem.indexOf(u8, doctor_out, "FAIL") == null);
+    try std.testing.expect(std.mem.find(u8, doctor_out, "nothing replicates") == null);
+    try std.testing.expect(std.mem.find(u8, doctor_out, "FAIL") == null);
 }
 
 test "doctor warns when the local [genesis] table drifts from the chain" {
@@ -1190,26 +1191,26 @@ test "doctor warns when the local [genesis] table drifts from the chain" {
     // In agreement: one ok line, no genesis warning.
     const agreed = try bt.run(&.{ "doctor", "--dir", bt.dir });
     defer test_alloc.free(agreed);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         agreed,
         "ok   genesis: [genesis] matches the chain on all 1 key(s)",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, agreed, "warn genesis:") == null);
+    try std.testing.expect(std.mem.find(u8, agreed, "warn genesis:") == null);
 
     // Edited after init: the chain still says `prompt`, and doctor names
     // both sides rather than letting the edit look effective.
     try writeGenesisToml(&bt, "open");
     const drifted = try bt.run(&.{ "doctor", "--dir", bt.dir });
     defer test_alloc.free(drifted);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         drifted,
         "warn genesis: coppiz.toml says cluster.admission = open, " ++
             "the chain has prompt (the chain wins)",
     ) != null);
     // A drift is a warning, not a failure: the node is healthy.
-    try std.testing.expect(std.mem.indexOf(u8, drifted, "FAIL") == null);
+    try std.testing.expect(std.mem.find(u8, drifted, "FAIL") == null);
 }
 
 /// A `coppiz.toml` carrying only `[genesis] cluster.admission`, for the
@@ -1235,7 +1236,7 @@ test "doctor fails, naming the missing member key, on an empty directory" {
     const res = try bt.runRaw(&.{ "doctor", "--dir", bt.dir });
     defer test_alloc.free(res.out);
     try std.testing.expect(res.code != 0);
-    try std.testing.expect(std.mem.indexOf(u8, res.out, "FAIL member key: missing") != null);
+    try std.testing.expect(std.mem.find(u8, res.out, "FAIL member key: missing") != null);
 }
 
 // -- process-level cluster tests -------------------------------------------
@@ -1271,12 +1272,12 @@ const ServingProc = struct {
             // → ECHILD, "double-free"). Without the reap, the SIGKILL'd
             // child stays a zombie and the kill(0) poll below burns its full
             // 5 s (measured 2026-08-28).
-            if (std.posix.kill(pid, @enumFromInt(0))) |_| {
+            if (std.posix.kill(pid, @fromBackingInt(@intCast(0)))) |_| {
                 _ = child.wait(tio) catch {};
             } else |_| {}
             var tries: u32 = 0;
             while (tries < 500) : (tries += 1) {
-                std.posix.kill(pid, @enumFromInt(0)) catch break;
+                std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch break;
                 std.Io.sleep(tio, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
             }
         }
@@ -1325,7 +1326,7 @@ fn waitStatus(bt: *BinTest, needle: []const u8) !void {
             std.Io.sleep(tio, std.Io.Duration.fromMilliseconds(150), .awake) catch {};
             continue;
         };
-        if (res.code == 0 and std.mem.indexOf(u8, res.out, needle) != null) {
+        if (res.code == 0 and std.mem.find(u8, res.out, needle) != null) {
             test_alloc.free(res.out);
             return;
         }
@@ -1369,7 +1370,7 @@ fn leaderHex(bt: *BinTest) ![]u8 {
         };
         if (res.code == 0) {
             const prefix = "leader ";
-            if (std.mem.indexOf(u8, res.out, prefix)) |start| {
+            if (std.mem.find(u8, res.out, prefix)) |start| {
                 const hex = std.mem.trim(u8, res.out[start + prefix.len ..], " \n\r");
                 if (hex.len > 0) {
                     const out = try test_alloc.dupe(u8, hex);
@@ -1471,11 +1472,11 @@ test "process-level: a live cluster grows 1 → 2 → 3 members over TCP, founde
     // (warnings do not fail the command).
     const doc_b = try b.runRaw(&.{ "doctor", "--dir", b.dir });
     defer test_alloc.free(doc_b.out);
-    if (std.mem.indexOf(u8, doc_b.out, "nothing replicates") == null) {
+    if (std.mem.find(u8, doc_b.out, "nothing replicates") == null) {
         std.debug.print("doctor said (code {d}):\n{s}\n", .{ doc_b.code, doc_b.out });
         return error.DoctorDidNotNameTheSilentCluster;
     }
-    try std.testing.expect(std.mem.indexOf(u8, doc_b.out, "no node serving") != null);
+    try std.testing.expect(std.mem.find(u8, doc_b.out, "no node serving") != null);
     try std.testing.expectEqual(@as(u8, 0), doc_b.code);
 }
 
@@ -1487,7 +1488,7 @@ fn pollRead(bt: *BinTest, needle: []const u8) ![]u8 {
             std.Io.sleep(tio, std.Io.Duration.fromMilliseconds(150), .awake) catch {};
             continue;
         };
-        if (res.code == 0 and std.mem.indexOf(u8, res.out, needle) != null) {
+        if (res.code == 0 and std.mem.find(u8, res.out, needle) != null) {
             return res.out;
         }
         test_alloc.free(res.out);
@@ -1599,14 +1600,14 @@ test "process-level: members and doctor reach a serving node over the wire" {
     // The data dir is locked by serve, so both commands go over the wire.
     const members_out = try a.run(&.{ "members", "--dir", a.dir });
     defer test_alloc.free(members_out);
-    try std.testing.expect(std.mem.indexOf(u8, members_out, a_id) != null);
+    try std.testing.expect(std.mem.find(u8, members_out, a_id) != null);
     try std.testing.expect(std.mem.endsWith(u8, members_out, " leader\n"));
 
     const doctor_out = try a.run(&.{ "doctor", "--dir", a.dir });
     defer test_alloc.free(doctor_out);
-    try std.testing.expect(std.mem.indexOf(u8, doctor_out, "held by a serving node") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doctor_out, "wire: hello answered") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doctor_out, "FAIL") == null);
+    try std.testing.expect(std.mem.find(u8, doctor_out, "held by a serving node") != null);
+    try std.testing.expect(std.mem.find(u8, doctor_out, "wire: hello answered") != null);
+    try std.testing.expect(std.mem.find(u8, doctor_out, "FAIL") == null);
 }
 
 test "process-level: the sidecar binary pairs with a serving coppiz over TCP (G2)" {
@@ -1668,15 +1669,15 @@ test "process-level: the sidecar binary pairs with a serving coppiz over TCP (G2
         else => 1,
     };
     try std.testing.expectEqual(@as(u8, 0), code);
-    try std.testing.expect(std.mem.indexOf(u8, err_out.items, "sidecar:") != null);
+    try std.testing.expect(std.mem.find(u8, err_out.items, "sidecar:") != null);
     try std.testing.expect(
-        std.mem.indexOf(u8, err_out.items, "coppiz serve over TCP") != null,
+        std.mem.find(u8, err_out.items, "coppiz serve over TCP") != null,
     );
 
     // The sidecar's append landed in the serving node and reads back.
     const read_out = try a.run(&.{ "read", "--dir", a.dir, "--journal", "main" });
     defer test_alloc.free(read_out);
-    try std.testing.expect(std.mem.indexOf(u8, read_out, "via-wire") != null);
+    try std.testing.expect(std.mem.find(u8, read_out, "via-wire") != null);
 }
 
 test "an allowlist-only [[peers]] entry authorizes without becoming a dial target" {
@@ -1685,7 +1686,7 @@ test "an allowlist-only [[peers]] entry authorizes without becoming a dial targe
     // no address - the documented way an admitter authorizes a newcomer it
     // cannot dial (RFC 0016). The loop then re-dialed the empty address for
     // the life of the process.
-    const key_hex = "a" ** 64;
+    const key_hex = &@as([64]u8, @splat('a'));
     const peers = [_]config.Peer{
         .{ .address = "127.0.0.1:6401", .public_key = null },
         .{ .address = "", .public_key = key_hex },

@@ -12,14 +12,14 @@
 </p>
 
 <p align="center">
-  <img alt="Zig" src="https://img.shields.io/badge/Zig-0.16.0-%23f7a41d">
+  <img alt="Zig" src="https://img.shields.io/badge/Zig-0.17.1-%23f7a41d">
   <img alt="standard library only" src="https://img.shields.io/badge/std%20library%20only-no%20dependencies-%23f7a41d">
   <img alt="platforms" src="https://img.shields.io/badge/platform-linux%20%7C%20macOS-lightgrey">
 </p>
 
 ## Quick start
 
-The only prerequisite is a Zig 0.16 toolchain - its minimum version is pinned
+The only prerequisite is a Zig 0.17.1 toolchain - its minimum version is pinned
 in `build.zig.zon`; nothing else needs installing.
 
 **Run the node.** One process is a complete journal; `init` writes the member

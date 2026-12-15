@@ -68,19 +68,19 @@ pub const epoch_payload_len = 8 + 2 + 16;
 
 pub fn encodeEpochPayload(payload: EpochPayload, buf: *[epoch_payload_len]u8) void {
     std.mem.writeInt(u64, buf[0..8], payload.number, .little);
-    std.mem.writeInt(u16, buf[8..10], @intFromEnum(payload.reason), .little);
+    std.mem.writeInt(u16, buf[8..10], @backingInt(payload.reason), .little);
     buf[10..26].* = payload.leader;
 }
 
 pub fn decodeEpochPayload(bytes: []const u8) error{ InvalidLength, InvalidReason }!EpochPayload {
     if (bytes.len != epoch_payload_len) return error.InvalidLength;
     const reason_int = std.mem.readInt(u16, bytes[8..10], .little);
-    if (reason_int < @intFromEnum(Reason.leader_lost) or
-        reason_int > @intFromEnum(Reason.manual))
+    if (reason_int < @backingInt(Reason.leader_lost) or
+        reason_int > @backingInt(Reason.manual))
     {
         return error.InvalidReason;
     }
-    const reason: Reason = @enumFromInt(reason_int);
+    const reason: Reason = @fromBackingInt(@intCast(reason_int));
     return .{
         .number = std.mem.readInt(u64, bytes[0..8], .little),
         .reason = reason,
@@ -277,7 +277,7 @@ const Fix = struct {
     /// A control fold with genesis folded, the founder leading epoch 1, and
     /// the second member admitted.
     fn cluster(self: *const Fix) !chain.FoldState {
-        var fold = try chain.FoldState.init(test_alloc, true, [_]u8{0} ** 16);
+        var fold = try chain.FoldState.init(test_alloc, true, @as([16]u8, @splat(0)));
         errdefer fold.deinit();
         const g = try test_alloc.alloc(
             u8,
@@ -714,13 +714,13 @@ test "survivor: the branch whose leader ranks higher survives" {
 test "epoch and merge payload codecs round-trip" {
     var buf: [epoch_payload_len]u8 = undefined;
     encodeEpochPayload(
-        .{ .number = 3, .reason = .merge, .leader = [_]u8{5} ** 16 },
+        .{ .number = 3, .reason = .merge, .leader = @as([16]u8, @splat(5)) },
         &buf,
     );
     const epoch = try decodeEpochPayload(&buf);
     try std.testing.expectEqual(@as(u64, 3), epoch.number);
     try std.testing.expectEqual(Reason.merge, epoch.reason);
-    try std.testing.expectEqualSlices(u8, &[_]u8{5} ** 16, &epoch.leader);
+    try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(5)), &epoch.leader);
 
     var m: [16]u8 = undefined;
     encodeMergePayload(.{ .branch_epoch = 7, .branch_seq = 11 }, &m);

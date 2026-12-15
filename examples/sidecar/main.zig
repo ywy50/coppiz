@@ -109,7 +109,7 @@ fn runAgainstServe(
         address,
         identity.member_id,
         identity.public_key,
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         "",
     );
     defer wire.deinit();
@@ -180,7 +180,7 @@ fn runEmbeddedDemo(gpa: std.mem.Allocator, io: std.Io) !void {
         "node-a",
         node.member_id,
         keypair.public_key.toBytes(),
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         "",
     );
     defer wire.deinit();

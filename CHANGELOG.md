@@ -5,6 +5,18 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
+### Changed
+
+- **Breaking toolchain change**. Upgrade to Zig 0.17.1 before building the
+  node or embedding the library. The on-disk and wire formats are unchanged.
+
+### Fixed
+
+- Opening a journal after interrupted compaction now frees the original
+  segment list correctly when recovery selects a later generation.
+
 ### Added
 
 - The wire client bounds its reads: `net.client.Client` grows

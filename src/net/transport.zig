@@ -1013,8 +1013,8 @@ test "a dropped edge with a long address pair still refuses dials" {
     // proceeded through the partition.
     var hub = Hub.init(test_alloc);
     defer hub.deinit(tio);
-    const long_a = "a" ** 300;
-    const long_b = "b" ** 300;
+    const long_a = &@as([300]u8, @splat('a'));
+    const long_b = &@as([300]u8, @splat('b'));
     var listener = try hub.listen(tio, test_alloc, long_a);
     defer listener.close(tio);
     var dialer = try hub.dialer(test_alloc, long_b);

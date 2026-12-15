@@ -275,7 +275,7 @@ fn encodeRecord(en: *const entry.Entry, buf: []u8) void {
     entry.encodeHeader(en, &header);
     @memcpy(buf[record_prefix_len .. record_prefix_len + entry.header_len], &header);
     @memcpy(buf[record_prefix_len + entry.header_len ..], en.payload);
-    const crc = std.hash.crc.Crc32.hash(buf[record_prefix_len..]);
+    const crc = std.hash.Crc32.hash(buf[record_prefix_len..]);
     std.mem.writeInt(u32, buf[4..8], crc, .little);
 }
 
@@ -306,7 +306,7 @@ fn scanRecord(bytes: []const u8) error{ Truncated, BadCrc }!usize {
     if (total > bytes.len) return error.Truncated;
     const body = bytes[record_prefix_len..total];
     const want_crc = std.mem.readInt(u32, bytes[4..8], .little);
-    if (std.hash.crc.Crc32.hash(body) != want_crc) return error.BadCrc;
+    if (std.hash.Crc32.hash(body) != want_crc) return error.BadCrc;
     return total;
 }
 
@@ -340,7 +340,7 @@ fn testEntry(payload: []const u8) entry.Entry {
         .payload_hash = entry.payloadHash(payload),
         .payload_len = @intCast(payload.len),
         .payload_omitted = false,
-        .signature = [_]u8{0} ** 64,
+        .signature = @as([64]u8, @splat(0)),
         .payload = payload,
     };
 }
@@ -389,7 +389,7 @@ test "the queue bound refuses with queue_full and a test trips it (G6)" {
     var queue = try Queue.open(test_alloc, tio, env.tmp.dir, 250, .every);
     defer queue.deinit();
 
-    var big_payload = [_]u8{0x41} ** 70;
+    var big_payload = @as([70]u8, @splat(0x41));
     const one = testEntry(&big_payload);
     try queue.append(&one);
     const two = testEntry(&big_payload);

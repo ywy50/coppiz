@@ -360,9 +360,9 @@ for this reason). The count of journals is itself bounded by settings
 
 **Dependencies.**
 
-- Zig 0.16 standard library only: `std.crypto.sign.Ed25519`,
+- Zig 0.17.1 standard library only: `std.crypto.sign.Ed25519`,
   `std.crypto.hash.sha2.Sha256`, `std.hash.crc`, `std.Io`. No fetched
-  dependencies in the core ([ADR 0001](../adrs/0001-zig-0-16-standard-library-only-for-the-core.md)).
+  dependencies in the core ([ADR 0009](../adrs/0009-zig-0-17-1.md)).
 - PRD 0003 for who is leader; PRD 0004 for where settings come from. The
   core can be built and tested single-member before either exists.
 

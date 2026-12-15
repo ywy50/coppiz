@@ -111,7 +111,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, config: *Config) Pa
             section = try parseSection(allocator, trimmed, config);
             continue;
         }
-        const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse
+        const eq = std.mem.findScalar(u8, trimmed, '=') orelse
             return error.Syntax;
         const key = std.mem.trim(u8, trimmed[0..eq], " \t");
         const value = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
@@ -637,13 +637,13 @@ test "a malformed peer public_key is refused at parse time" {
     var config2 = Config{ .allocator = test_alloc };
     defer config2.deinit();
     const wrong_len = "[[peers]]\naddress = \"10.0.0.2:6400\"\npublic_key = \"" ++
-        "abcd" ** 16 ++ "a" ++ "\"\n";
+        "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd" ++ "a" ++ "\"\n";
     try std.testing.expectError(error.InvalidValue, parse(test_alloc, wrong_len, &config2));
 
     var config3 = Config{ .allocator = test_alloc };
     defer config3.deinit();
     const non_hex = "[[peers]]\naddress = \"10.0.0.2:6400\"\npublic_key = \"" ++
-        "gg" ** 32 ++ "\"\n";
+        "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg" ++ "\"\n";
     try std.testing.expectError(error.InvalidValue, parse(test_alloc, non_hex, &config3));
 
     // Bug 2026-08-29-parse-peer-key-double-free: a valid key followed by a
@@ -652,7 +652,8 @@ test "a malformed peer public_key is refused at parse time" {
     var config4 = Config{ .allocator = test_alloc };
     defer config4.deinit();
     const dup = "[[peers]]\naddress = \"10.0.0.2:6400\"\npublic_key = \"" ++
-        "ab" ** 32 ++ "\"\npublic_key = \"bad\"\n";
+        "abababababababababababababababababababababababababababababababab" ++
+        "\"\npublic_key = \"bad\"\n";
     try std.testing.expectError(error.InvalidValue, parse(test_alloc, dup, &config4));
 }
 

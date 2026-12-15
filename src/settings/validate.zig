@@ -237,7 +237,7 @@ test "authority entries must be non-empty and bounded" {
     try state.set(test_authorities, .{ .string_list = entries });
     try std.testing.expectError(error.EmptyAuthorityEntry, validateState(&state, 2, &.{}));
 
-    const long = "a" ** (authority_entry_max + 1);
+    const long = &@as([(authority_entry_max + 1)]u8, @splat('a'));
     entries[0] = long;
     try state.set(test_authorities, .{ .string_list = entries });
     try std.testing.expectError(error.AuthorityEntryTooLong, validateState(&state, 2, &.{}));
@@ -261,8 +261,8 @@ test "a non-empty authority list naming no member is refused when it would stran
     try state.set(test_authorities, .{ .string_list = entries });
 
     const members = [_]MemberView{
-        .{ .id = [_]u8{1} ** 16, .address = "10.0.0.1:3939" },
-        .{ .id = [_]u8{2} ** 16, .address = "10.0.0.2:3939" },
+        .{ .id = @as([16]u8, @splat(1)), .address = "10.0.0.1:3939" },
+        .{ .id = @as([16]u8, @splat(2)), .address = "10.0.0.2:3939" },
     };
     try std.testing.expectError(
         error.AuthoritiesMatchNoMember,

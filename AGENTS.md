@@ -1,7 +1,7 @@
 # coppiz - project conventions
 
-coppiz is a replicated, append-only store in **Zig 0.16.0**, standard
-library only ([ADR 0001](docs/adrs/0001-zig-0-16-standard-library-only-for-the-core.md)).
+coppiz is a replicated, append-only store in **Zig 0.17.1**, standard
+library only ([ADR 0009](docs/adrs/0009-zig-0-17-1.md)).
 It is in the design phase: read [docs/README.md](docs/README.md) before
 touching anything, and the open [RFCs](docs/rfcs/) before deciding anything.
 
@@ -21,7 +21,7 @@ one ([PRD 0005](docs/prds/0005-embedding-the-library-as-the-product.md),
   fetched as a dependency, never for a tree built directly; the build script
   enforces the floor itself, so the gates always run under declared
   toolchain semantics.
-- Zig 0.16 collects `test` blocks from every module a test root
+- Zig 0.17.1 collects `test` blocks from every module a test root
   (`src/root.zig`, `src/main.zig`, `build.zig` - each compiles as its own
   test binary) reaches through *analyzed* imports -
   transitively, so a helper imported only by another module has its tests

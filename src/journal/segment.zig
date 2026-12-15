@@ -82,7 +82,7 @@ pub fn encodeHeaderOnlyRecord(sl: *const slot.Slot, en: *const entry.Entry, buf:
     var tmp_header: [entry.header_len]u8 = undefined;
     entry.encodeHeader(en, &tmp_header);
     @memcpy(buf[8 + slot.encoded_len ..], &tmp_header);
-    const crc = std.hash.crc.Crc32.hash(buf[8..]);
+    const crc = std.hash.Crc32.hash(buf[8..]);
     std.mem.writeInt(u32, buf[4..8], crc, .little);
 }
 
@@ -93,7 +93,7 @@ pub fn encodeSlotOnlyRecord(sl: *const slot.Slot, buf: []u8) void {
     var tmp_slot: [slot.encoded_len]u8 = undefined;
     slot.encode(sl, &tmp_slot);
     @memcpy(buf[8..], &tmp_slot);
-    const crc = std.hash.crc.Crc32.hash(buf[8..]);
+    const crc = std.hash.Crc32.hash(buf[8..]);
     std.mem.writeInt(u32, buf[4..8], crc, .little);
 }
 
@@ -111,7 +111,7 @@ pub fn encodeRecord(sl: *const slot.Slot, en: *const entry.Entry, buf: []u8) voi
     @memcpy(buf[8 + slot.encoded_len .. 8 + slot.encoded_len + entry.header_len], &tmp_header);
     const payload_off = 8 + slot.encoded_len + entry.header_len;
     @memcpy(buf[payload_off..], en.payload);
-    const crc = std.hash.crc.Crc32.hash(buf[8..]);
+    const crc = std.hash.Crc32.hash(buf[8..]);
     std.mem.writeInt(u32, buf[4..8], crc, .little);
 }
 
@@ -151,7 +151,7 @@ pub fn decodeRecord(bytes: []const u8) RecordError!Record {
     if (total > bytes.len) return error.Truncated;
     const body = bytes[record_prefix_len..total];
     const want_crc = std.mem.readInt(u32, bytes[4..8], .little);
-    if (std.hash.crc.Crc32.hash(body) != want_crc) return error.BadCrc;
+    if (std.hash.Crc32.hash(body) != want_crc) return error.BadCrc;
     const sl = slot.decode(body[0..slot.encoded_len]);
     if (body_len == slot.encoded_len) {
         return .{ .slot = sl, .entry = null, .next_offset = total };
@@ -192,10 +192,10 @@ fn testSlot(seq: u64) slot.Slot {
         .epoch = 1,
         .seq = seq,
         .slot_ts_ms = 1000,
-        .entry_hash = [_]u8{0xAB} ** 32,
-        .prev_slot_hash = [_]u8{0} ** 32,
+        .entry_hash = @as([32]u8, @splat(0xAB)),
+        .prev_slot_hash = @as([32]u8, @splat(0)),
         .leader = "fedcba9876543210".*,
-        .signature = [_]u8{0} ** 64,
+        .signature = @as([64]u8, @splat(0)),
     };
 }
 
@@ -210,14 +210,17 @@ fn testEntry(payload: []const u8) entry.Entry {
         .payload_hash = entry.payloadHash(payload),
         .payload_len = @intCast(payload.len),
         .payload_omitted = false,
-        .signature = [_]u8{0} ** 64,
+        .signature = @as([64]u8, @splat(0)),
         .payload = payload,
     };
 }
 
 test "header round-trips and refuses wrong magic or version" {
     var buf: [header_len]u8 = undefined;
-    const header = Header{ .journal_id = [_]u8{1} ** 16, .group_id = [_]u8{2} ** 32 };
+    const header = Header{
+        .journal_id = @as([16]u8, @splat(1)),
+        .group_id = @as([32]u8, @splat(2)),
+    };
     encodeHeader(header, &buf);
     const got = try decodeHeader(&buf);
     try std.testing.expectEqualSlices(u8, &header.journal_id, &got.journal_id);
@@ -274,7 +277,7 @@ test "record round-trips and the CRC pins the body" {
 
 test "seal round-trips and version-gates" {
     var buf: [seal_len]u8 = undefined;
-    const hash = [_]u8{0x42} ** 32;
+    const hash = @as([32]u8, @splat(0x42));
     encodeSeal(hash, &buf);
     try std.testing.expectEqualSlices(u8, &hash, &(try decodeSeal(&buf)));
 

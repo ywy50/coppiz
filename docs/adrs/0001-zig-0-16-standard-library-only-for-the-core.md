@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted - 2026-08-21.
+Superseded by [ADR 0009](0009-zig-0-17-1.md) on 2026-12-15. Accepted 2026-08-21.
 
 ## Context
 

@@ -122,7 +122,7 @@ pub const SettingsTooLargeError = error{SettingsTooLarge};
 
 /// Encodes a payload into `buf`, which must hold `payloadLen`.
 pub fn encodePayload(payload: SettingsPayload, buf: []u8) SettingsTooLargeError!void {
-    buf[0] = @intFromEnum(payload.scope);
+    buf[0] = @backingInt(payload.scope);
     buf[1..17].* = payload.journal_id;
     try encodeChanges(payload.changes, buf[17..]);
 }
@@ -146,9 +146,9 @@ pub fn decodePayload(
 ) DecodeError!SettingsPayload {
     if (bytes.len < 1 + 16 + 2) return error.InvalidLength;
     const scope_int = bytes[0];
-    const max_scope = @intFromEnum(schema.Scope.federation);
-    const scope: schema.Scope =
-        if (scope_int > max_scope) return error.InvalidScope else @enumFromInt(scope_int);
+    const max_scope = @backingInt(schema.Scope.federation);
+    if (scope_int > max_scope) return error.InvalidScope;
+    const scope: schema.Scope = @fromBackingInt(@intCast(scope_int));
     const journal_id: [16]u8 = bytes[1..17].*;
     const id_is_zero = std.mem.allEqual(u8, &journal_id, 0);
     if (scope == .journal and id_is_zero) return error.InvalidScope;
@@ -233,7 +233,7 @@ test "settings payload round-trips" {
     };
     const payload = SettingsPayload{
         .scope = .cluster,
-        .journal_id = [_]u8{0} ** 16,
+        .journal_id = @as([16]u8, @splat(0)),
         .changes = &built,
     };
 
@@ -259,24 +259,24 @@ test "settings payload round-trips" {
 test "payload decode refuses bad scopes, unknown keys, and scope mismatches" {
     const mode = schema.keyIndex("leadership.mode").?;
     const ttl = schema.keyIndex("ttl.enforce").?;
-    var buf = [_]u8{0} ** 64;
+    var buf = @as([64]u8, @splat(0));
 
     // Unknown scope byte.
     buf[0] = 9;
     try std.testing.expectError(error.InvalidScope, decodePayload(test_alloc, &buf));
 
     // Journal scope with a zero id.
-    buf[0] = @intFromEnum(schema.Scope.journal);
+    buf[0] = @backingInt(schema.Scope.journal);
     try std.testing.expectError(error.InvalidScope, decodePayload(test_alloc, &buf));
 
     // Cluster scope with a non-zero id.
-    buf[0] = @intFromEnum(schema.Scope.cluster);
+    buf[0] = @backingInt(schema.Scope.cluster);
     buf[1] = 1;
     try std.testing.expectError(error.InvalidScope, decodePayload(test_alloc, &buf));
     buf[1] = 0;
 
     // One change, key beyond the table.
-    buf[0] = @intFromEnum(schema.Scope.cluster);
+    buf[0] = @backingInt(schema.Scope.cluster);
     std.mem.writeInt(u16, buf[17..19], 1, .little);
     std.mem.writeInt(u16, buf[19..21], 9999, .little);
     try std.testing.expectError(error.UnknownKey, decodePayload(test_alloc, &buf));
@@ -310,7 +310,7 @@ test "applySettings clones-before-commit: a refusal leaves the state intact" {
     };
     var payload = SettingsPayload{
         .scope = .cluster,
-        .journal_id = [_]u8{0} ** 16,
+        .journal_id = @as([16]u8, @splat(0)),
         .changes = &changes,
     };
     try std.testing.expectError(
@@ -342,7 +342,7 @@ test "applySettings refuses leadership changes while reconfigurable=false" {
     };
     const payload = SettingsPayload{
         .scope = .cluster,
-        .journal_id = [_]u8{0} ** 16,
+        .journal_id = @as([16]u8, @splat(0)),
         .changes = &changes,
     };
     try std.testing.expectError(error.NotLiveChangeable, applySettings(&state, payload, 1, &.{}));
@@ -410,7 +410,7 @@ test "applySettings commit is atomic: an OOM on the second change leaves the sta
     };
     const payload = SettingsPayload{
         .scope = .cluster,
-        .journal_id = [_]u8{0} ** 16,
+        .journal_id = @as([16]u8, @splat(0)),
         .changes = &changes,
     };
 

@@ -159,7 +159,7 @@ pub fn payloadHash(payload: []const u8) [32]u8 {
 pub fn encodeHeader(entry: *const Entry, header: *[header_len]u8) void {
     header[0..4].* = magic;
     std.mem.writeInt(u16, header[4..6], version, .little);
-    std.mem.writeInt(u16, header[6..8], @intFromEnum(entry.kind), .little);
+    std.mem.writeInt(u16, header[6..8], @backingInt(entry.kind), .little);
     header[8..24].* = entry.journal;
     header[24..40].* = entry.author;
     std.mem.writeInt(u64, header[40..48], entry.author_seq, .little);
@@ -227,9 +227,9 @@ pub fn decode(
     const v = std.mem.readInt(u16, bytes[4..6], .little);
     if (v != version) return error.UnsupportedVersion;
     const kind_int = std.mem.readInt(u16, bytes[6..8], .little);
-    const max_kind = @intFromEnum(std.meta.tags(Kind)[std.meta.tags(Kind).len - 1]);
+    const max_kind = @backingInt(std.meta.tags(Kind)[std.meta.tags(Kind).len - 1]);
     const kind: Kind =
-        if (kind_int > max_kind) return error.UnknownKind else @enumFromInt(kind_int);
+        if (kind_int > max_kind) return error.UnknownKind else @fromBackingInt(@intCast(kind_int));
     const payload_len = std.mem.readInt(u32, bytes[64..68], .little);
     if (bytes.len == header_len and payload_len > 0) {
         // The compacted shape: header only, payload dropped by a checkpoint.
@@ -285,7 +285,7 @@ fn testEntry(comptime kind: Kind, payload: []const u8) Entry {
         .payload_hash = payloadHash(payload),
         .payload_len = @intCast(payload.len),
         .payload_omitted = false,
-        .signature = [_]u8{0} ** 64,
+        .signature = @as([64]u8, @splat(0)),
         .payload = payload,
     };
 }
@@ -392,7 +392,7 @@ test "unsupported version, wrong magic, and bad lengths are refused by name" {
     try std.testing.expectError(error.BadMagic, decode(&bad_magic));
 
     try std.testing.expectError(error.Truncated, decode(buf[0 .. header_len - 1]));
-    var trailing = [_]u8{0} ** 2;
+    var trailing = @as([2]u8, @splat(0));
     try std.testing.expectError(error.TrailingBytes, decode(buf ++ &trailing));
 }
 
@@ -400,7 +400,7 @@ test "unknown kind value is refused, not misread" {
     const payload = "x";
     var buf: [header_len + 1]u8 = undefined;
     try encode(&testEntry(.data, payload), &buf);
-    const max_kind = @intFromEnum(std.meta.tags(Kind)[std.meta.tags(Kind).len - 1]);
+    const max_kind = @backingInt(std.meta.tags(Kind)[std.meta.tags(Kind).len - 1]);
     std.mem.writeInt(u16, buf[6..8], max_kind + 1, .little);
     try std.testing.expectError(error.UnknownKind, decode(&buf));
 }

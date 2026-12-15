@@ -892,12 +892,11 @@ pub const Store = struct {
                     sub.deleteFile(self.io, n) catch {};
                 }
             }
-            for (names.items[0..winner_start]) |n| self.allocator.free(n);
-            for (names.items[winner_end..]) |n| self.allocator.free(n);
-            names.items = names.items[winner_start..winner_end];
         }
 
-        for (names.items, 0..) |seg_name, i| {
+        // Keep the original allocation intact for deferred cleanup.
+        const winning_names = names.items[winner_start..winner_end];
+        for (winning_names, 0..) |seg_name, i| {
             // Read-write: the open scan may need to truncate a torn tail.
             const file = try sub.openFile(self.io, seg_name, .{ .mode = .read_write });
             errdefer file.close(self.io);
@@ -953,12 +952,12 @@ pub const Store = struct {
                 .records_len = good,
                 .sealed = sealed,
             });
-            if (i == names.items.len - 1) jd.head_records_len = good;
+            if (i == winning_names.len - 1) jd.head_records_len = good;
         }
 
         // Fresh segment names start one past the highest loaded ordinal.
 
-        const last_name = names.items[names.items.len - 1];
+        const last_name = winning_names[winning_names.len - 1];
         jd.next_ordinal =
             (try std.fmt.parseUnsigned(u64, last_name["seg-".len..], 10)) + 1;
 
@@ -1159,13 +1158,13 @@ fn testSlot(seq: u64) slot.Slot {
         .epoch = 1,
         .seq = seq,
         .slot_ts_ms = 1000,
-        .entry_hash = [_]u8{0xAB} ** 32,
+        .entry_hash = @as([32]u8, @splat(0xAB)),
         .prev_slot_hash = if (seq > 1) blk: {
             const prev = testSlot(seq - 1);
             break :blk slot.slotHash(&prev);
         } else slot.genesis_prev,
         .leader = "fedcba9876543210".*,
-        .signature = [_]u8{0} ** 64,
+        .signature = @as([64]u8, @splat(0)),
     };
 }
 
@@ -1180,7 +1179,7 @@ fn testEntry(seq: u64, payload: []const u8) entry.Entry {
         .payload_hash = entry.payloadHash(payload),
         .payload_len = @intCast(payload.len),
         .payload_omitted = false,
-        .signature = [_]u8{0} ** 64,
+        .signature = @as([64]u8, @splat(0)),
         .payload = payload,
     };
 }
@@ -1197,7 +1196,7 @@ test "appends survive reopen, in order, and read by position" {
     var env = TestEnv.init();
     defer env.deinit();
     const journal_id = "0123456789abcdef".*;
-    const group_id = [_]u8{0x77} ** 32;
+    const group_id = @as([32]u8, @splat(0x77));
 
     {
         const store = try env.openStore();
@@ -1230,7 +1229,7 @@ test "scanFrom starts at an indexed position" {
     const journal_id = "0123456789abcdef".*;
     const store = try env.openStore();
     defer store.deinit();
-    try store.createJournal(journal_id, [_]u8{0} ** 32);
+    try store.createJournal(journal_id, @as([32]u8, @splat(0)));
     try appendN(store, journal_id, 3);
 
     var seen = std.ArrayListUnmanaged(u64).empty;
@@ -1253,7 +1252,7 @@ test "an indexed record with a bad CRC is Corrupt, not missing" {
     const journal_id = "0123456789abcdef".*;
     const store = try env.openStore();
     defer store.deinit();
-    try store.createJournal(journal_id, [_]u8{0} ** 32);
+    try store.createJournal(journal_id, @as([32]u8, @splat(0)));
     try appendN(store, journal_id, 3);
 
     const jd = store.journals.get(journal_id).?;
@@ -1282,7 +1281,7 @@ test "a torn tail is truncated at open and the verified head survives (G4 unit h
     {
         const store = try env.openStore();
         defer store.deinit();
-        try store.createJournal(journal_id, [_]u8{0} ** 32);
+        try store.createJournal(journal_id, @as([32]u8, @splat(0)));
         try appendN(store, journal_id, 3);
     }
 
@@ -1318,7 +1317,7 @@ test "a sealed segment whose seal hash does not verify refuses to open" {
         const data_dir = try env.dataDir();
         const store = try Store.open(test_alloc, tio, data_dir, .{ .seal_threshold = 200 });
         defer store.deinit();
-        try store.createJournal(journal_id, [_]u8{0} ** 32);
+        try store.createJournal(journal_id, @as([32]u8, @splat(0)));
         try appendN(store, journal_id, 3); // the first two appends seal segments
     }
 
@@ -1349,15 +1348,15 @@ test "an entry payload ending in seal-trailer bytes does not brick the open" {
     defer env.deinit();
     const journal_id = "0123456789abcdef".*;
 
-    var payload = [_]u8{0} ** 64;
+    var payload = @as([64]u8, @splat(0));
     var seal_buf: [segment.seal_len]u8 = undefined;
-    segment.encodeSeal([_]u8{0xCD} ** 32, &seal_buf);
+    segment.encodeSeal(@as([32]u8, @splat(0xCD)), &seal_buf);
     @memcpy(payload[payload.len - segment.seal_len ..], &seal_buf);
 
     {
         const store = try env.openStore();
         defer store.deinit();
-        try store.createJournal(journal_id, [_]u8{0} ** 32);
+        try store.createJournal(journal_id, @as([32]u8, @splat(0)));
         const sl = testSlot(1);
         const en = testEntry(1, &payload);
         try store.append(journal_id, &sl, &en);
@@ -1388,7 +1387,7 @@ test "mid-file corruption refuses the open and names the journal (G3)" {
     {
         const store = try env.openStore();
         defer store.deinit();
-        try store.createJournal(journal_id, [_]u8{0} ** 32);
+        try store.createJournal(journal_id, @as([32]u8, @splat(0)));
         try appendN(store, journal_id, 3);
     }
 
@@ -1421,11 +1420,11 @@ test "a refused open frees the journal state it had already built" {
     {
         const store = try env.openStore();
         defer store.deinit();
-        try store.createJournal(bad_id, [_]u8{0} ** 32);
+        try store.createJournal(bad_id, @as([32]u8, @splat(0)));
         try appendN(store, bad_id, 3);
         // A second, healthy journal: whichever the directory scan reaches
         // first, one of the two error paths carries it.
-        try store.createJournal(good_id, [_]u8{0} ** 32);
+        try store.createJournal(good_id, @as([32]u8, @splat(0)));
         try appendN(store, good_id, 2);
     }
 
@@ -1459,7 +1458,7 @@ test "a newer segment version is refused, not misread (G5)" {
     {
         const store = try env.openStore();
         defer store.deinit();
-        try store.createJournal(journal_id, [_]u8{0} ** 32);
+        try store.createJournal(journal_id, @as([32]u8, @splat(0)));
         try appendN(store, journal_id, 1);
     }
 
@@ -1520,7 +1519,7 @@ test "a small seal threshold spans segments and reopens cleanly" {
 
     const data_dir = try env.dataDir();
     const store = try Store.open(test_alloc, tio, data_dir, .{ .seal_threshold = 200 });
-    try store.createJournal(journal_id, [_]u8{0} ** 32);
+    try store.createJournal(journal_id, @as([32]u8, @splat(0)));
     try appendN(store, journal_id, 5);
     store.deinit();
 
@@ -1549,7 +1548,7 @@ test "compact then seal and a second compact never collide with segment names" {
         const data_dir = try env.dataDir();
         const store = try Store.open(test_alloc, tio, data_dir, .{ .seal_threshold = 200 });
         defer store.deinit();
-        try store.createJournal(journal_id, [_]u8{0} ** 32);
+        try store.createJournal(journal_id, @as([32]u8, @splat(0)));
         try appendN(store, journal_id, 5);
         try store.compact(journal_id, &.{
             .{ .author = author, .author_seq = 3 },
@@ -1608,7 +1607,7 @@ test "open recovers a crashed compaction: the newer generation wins, stale files
         const data_dir = try env.dataDir();
         const store = try Store.open(test_alloc, tio, data_dir, .{ .seal_threshold = 200 });
         defer store.deinit();
-        try store.createJournal(journal_id, [_]u8{0} ** 32);
+        try store.createJournal(journal_id, @as([32]u8, @splat(0)));
         try appendN(store, journal_id, 5);
         // Snapshot the pre-compaction generation (ordinals 1..k).
         const jd = store.journals.get(journal_id).?;
@@ -1687,7 +1686,7 @@ test "open drops a segment file left shorter than its header by a crashed create
             const data_dir = try env.dataDir();
             const store = try Store.open(test_alloc, tio, data_dir, .{ .seal_threshold = 200 });
             defer store.deinit();
-            try store.createJournal(journal_id, [_]u8{0} ** 32);
+            try store.createJournal(journal_id, @as([32]u8, @splat(0)));
             try appendN(store, journal_id, 5);
             next_ordinal = store.journals.get(journal_id).?.next_ordinal;
         }
@@ -1708,7 +1707,7 @@ test "open drops a segment file left shorter than its header by a crashed create
             // `partial` bytes of a header that never finished being written.
             var header_buf: [segment.header_len]u8 = undefined;
             segment.encodeHeader(
-                .{ .journal_id = journal_id, .group_id = [_]u8{0} ** 32 },
+                .{ .journal_id = journal_id, .group_id = @as([32]u8, @splat(0)) },
                 &header_buf,
             );
             if (partial > 0) try file.writePositionalAll(tio, header_buf[0..partial], 0);
@@ -1744,7 +1743,7 @@ test "a segment header naming another journal refuses the open once" {
         const data_dir = try env.dataDir();
         const store = try Store.open(test_alloc, tio, data_dir, .{ .seal_threshold = 200 });
         defer store.deinit();
-        try store.createJournal(journal_id, [_]u8{0} ** 32);
+        try store.createJournal(journal_id, @as([32]u8, @splat(0)));
         try appendN(store, journal_id, 2);
     }
 
@@ -1772,12 +1771,12 @@ test "open keeps the older generation when the newer one is still being written"
     const journal_id = "0123456789abcdef".*;
 
     var next_ordinal: u64 = undefined;
-    const group_id = [_]u8{0} ** 32;
+    const group_id = @as([32]u8, @splat(0));
     {
         const data_dir = try env.dataDir();
         const store = try Store.open(test_alloc, tio, data_dir, .{ .seal_threshold = 200 });
         defer store.deinit();
-        try store.createJournal(journal_id, [_]u8{0} ** 32);
+        try store.createJournal(journal_id, @as([32]u8, @splat(0)));
         try appendN(store, journal_id, 5);
         next_ordinal = store.journals.get(journal_id).?.next_ordinal;
     }
@@ -1834,7 +1833,7 @@ test "open keeps the complete old generation when a crash left only the new one'
         const data_dir = try env.dataDir();
         const store = try Store.open(test_alloc, tio, data_dir, .{ .seal_threshold = 200 });
         defer store.deinit();
-        try store.createJournal(journal_id, [_]u8{0} ** 32);
+        try store.createJournal(journal_id, @as([32]u8, @splat(0)));
         try appendN(store, journal_id, 5);
         const jd = store.journals.get(journal_id).?;
         // Snapshot the old generation (ordinals 1..k).
@@ -1927,7 +1926,7 @@ test "truncate drops the tail and keeps the prefix readable across a sealed segm
     var env = TestEnv.init();
     defer env.deinit();
     const journal_id = "0123456789abcdef".*;
-    const group_id = [_]u8{0x77} ** 32;
+    const group_id = @as([32]u8, @splat(0x77));
 
     {
         // A tiny seal threshold makes segments seal after every couple of

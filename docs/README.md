@@ -43,8 +43,8 @@ shipped narrative (that is the roadmap).
 
 ## Architecture (implemented down to the node loop and the embedded write path; federation is next)
 
-coppiz is a replicated, append-only store written in Zig 0.16 with the
-standard library only ([ADR 0001](adrs/0001-zig-0-16-standard-library-only-for-the-core.md)),
+coppiz is a replicated, append-only store written in Zig 0.17.1 with the
+standard library only ([ADR 0009](adrs/0009-zig-0-17-1.md)),
 and everything a cluster needs ships inside the library
 ([ADR 0003](adrs/0003-batteries-included-no-external-infrastructure-at-any-size.md)).
 Every member of a group holds the group's journals in full (past one

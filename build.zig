@@ -34,12 +34,14 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
+    // Fetched packages omit the examples and repository-only lint inputs.
+    if (!b.isRoot()) return;
 
     // addRunArtifact already ties the run to the freshly built binary; no
     // step here needs the install performed first.
     const run_step = b.step("run", "Build and run the coppiz node");
     const run_cmd = b.addRunArtifact(exe);
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
     // `zig build docs` regenerates docs/configuration.md from the settings
@@ -130,31 +132,31 @@ fn meetsZigFloor(running: std.SemanticVersion, floor_text: []const u8) bool {
 }
 
 test "meetsZigFloor accepts the floor itself and newer, rejects older" {
-    const floor = "0.16.0";
-    try std.testing.expect(meetsZigFloor(try std.SemanticVersion.parse("0.16.0"), floor));
-    try std.testing.expect(meetsZigFloor(try std.SemanticVersion.parse("0.17.0"), floor));
-    try std.testing.expect(!meetsZigFloor(try std.SemanticVersion.parse("0.15.9"), floor));
+    const floor = "0.17.1";
+    try std.testing.expect(meetsZigFloor(try std.SemanticVersion.parse("0.17.1"), floor));
+    try std.testing.expect(meetsZigFloor(try std.SemanticVersion.parse("0.17.2"), floor));
+    try std.testing.expect(!meetsZigFloor(try std.SemanticVersion.parse("0.17.0"), floor));
 
     // Semver orders a prerelease before its own release, so a dev toolchain
     // below the named release is rejected too.
     try std.testing.expect(
-        !meetsZigFloor(try std.SemanticVersion.parse("0.16.0-dev.1+abc"), floor),
+        !meetsZigFloor(try std.SemanticVersion.parse("0.17.1-dev.1+abc"), floor),
     );
 
     // The mirror side: a release toolchain satisfies a prerelease floor of
     // the same release — the boundary where the floor itself is a dev tag.
     try std.testing.expect(
-        meetsZigFloor(try std.SemanticVersion.parse("0.16.0"), "0.16.0-dev.1"),
+        meetsZigFloor(try std.SemanticVersion.parse("0.17.1"), "0.17.1-dev.1"),
     );
 
     // Build metadata orders equal, so it neither admits nor rejects — on
     // either side: a tagged toolchain satisfies a plain floor, and a plain
     // toolchain satisfies a tagged floor.
     try std.testing.expect(
-        meetsZigFloor(try std.SemanticVersion.parse("0.16.0+rust"), floor),
+        meetsZigFloor(try std.SemanticVersion.parse("0.17.1+rust"), floor),
     );
     try std.testing.expect(
-        meetsZigFloor(try std.SemanticVersion.parse("0.16.0"), "0.16.0+rust"),
+        meetsZigFloor(try std.SemanticVersion.parse("0.17.1"), "0.17.1+rust"),
     );
 
     // A floor that does not parse cannot be satisfied by any toolchain —
@@ -174,7 +176,7 @@ fn addChecks(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) void {
-    // Zig 0.16 collects `test` blocks from a test module's root file and
+    // Zig 0.17 collects `test` blocks from a test module's root file and
     // from every module its analyzed imports reach, so every gated Zig file
     // must be reachable from a test-module root — src/root.zig's comptime
     // reference block, src/main.zig, or build.zig itself (a root in its own
@@ -246,7 +248,7 @@ fn addChecks(
     // as the column cap, coverage and registration gates, so every
     // file-covering surface can never drift apart about what is analyzed.
     const fmt_check = b.addSystemCommand(fmtArgs(
-        b.build_root.handle,
+        b.root.root_dir.handle,
         b.graph.io,
         b.allocator,
         b.graph.zig_exe,
@@ -259,9 +261,16 @@ fn addChecks(
     fmt_check.setCwd(b.path("."));
     lint_step.dependOn(&fmt_check.step);
 
-    lint_step.dependOn(&LineLengthStep.create(b).step);
-    lint_step.dependOn(&TestRegistrationStep.create(b).step);
-    lint_step.dependOn(&GateCoverageStep.create(b).step);
+    const gates = b.addExecutable(.{
+        .name = "coppiz-lint",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const run_gates = b.addRunArtifact(gates);
+    run_gates.setCwd(b.path("."));
+    lint_step.dependOn(&run_gates.step);
     test_step.dependOn(lint_step);
 
     // `zig build docs-check` runs the project-kit documentation checks (the
@@ -693,7 +702,7 @@ test "symLinkOrSkip creates the link, and skips only where links cannot be made"
 fn setUnreadableOrSkip(dir: std.Io.Dir, io: std.Io, sub_path: []const u8) !void {
     // Mode 0o000 — every bit cleared; legal because Permissions is
     // non-exhaustive (`_`), and unreadable wherever a mode can deny a read.
-    const unreadable: std.Io.File.Permissions = @enumFromInt(0);
+    const unreadable: std.Io.File.Permissions = @fromBackingInt(@intCast(0));
     try dir.setFilePermissions(io, sub_path, unreadable, .{});
     if (dir.openFile(io, sub_path, .{})) |file| {
         file.close(io);
@@ -801,7 +810,7 @@ test "fmtArgs falls back to the raw gate paths when expansion fails" {
 /// checkedFiles reports through this one copy, so the wording and the
 /// unnamed-path fallback cannot drift apart between the gates.
 fn failEnumeration(
-    step: *std.Build.Step,
+    step: *Gate,
     err: anyerror,
     failed_path: ?[]const u8,
 ) error{ OutOfMemory, MakeFailed } {
@@ -818,18 +827,17 @@ fn failEnumeration(
 /// their wiring cannot drift apart, the same rule failEnumeration and
 /// loadCheckedSources follow for their shared plumbing.
 fn newCustomStep(
-    b: *std.Build,
+    b: *GateContext,
     comptime T: type,
     name: []const u8,
 ) *T {
     const self = b.allocator.create(T) catch @panic("OOM");
     self.* = .{
-        .step = std.Build.Step.init(.{
-            .id = .custom,
+        .step = Gate{
             .name = name,
             .owner = b,
             .makeFn = T.make,
-        }),
+        },
     };
     return self;
 }
@@ -841,7 +849,7 @@ fn newCustomStep(
 /// path named. One copy serves both steps so the report wording and the
 /// fallback for an unnamed path cannot drift apart.
 fn loadCheckedSources(
-    step: *std.Build.Step,
+    step: *Gate,
     root_dir: std.Io.Dir,
     io: std.Io,
     arena: std.mem.Allocator,
@@ -864,11 +872,11 @@ fn loadCheckedSources(
 /// Fails the build when any checked source line exceeds `columns_max`.
 /// Columns are Unicode code points; invalid UTF-8 falls back to byte count.
 const LineLengthStep = struct {
-    step: std.Build.Step,
+    step: Gate,
 
     const columns_max = 100;
 
-    fn create(b: *std.Build) *LineLengthStep {
+    fn create(b: *GateContext) *LineLengthStep {
         return newCustomStep(
             b,
             LineLengthStep,
@@ -878,10 +886,9 @@ const LineLengthStep = struct {
         );
     }
 
-    fn make(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
-        _ = options;
+    fn make(step: *Gate) anyerror!void {
         const b = step.owner;
-        const io = b.graph.io;
+        const io = b.io;
         var arena_state = std.heap.ArenaAllocator.init(b.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -889,7 +896,7 @@ const LineLengthStep = struct {
         var report: std.ArrayListUnmanaged(u8) = .empty;
         const sources = try loadCheckedSources(
             step,
-            b.build_root.handle,
+            b.root,
             io,
             arena,
             &checked_paths,
@@ -934,7 +941,7 @@ test "column cap admits a line at exactly the limit" {
     const arena = arena_state.allocator();
     var report: std.ArrayListUnmanaged(u8) = .empty;
 
-    const exact = "a" ** LineLengthStep.columns_max;
+    const exact = &@as([LineLengthStep.columns_max]u8, @splat('a'));
     try LineLengthStep.checkLineLengths(
         arena,
         .{ .path = "f.zig", .text = exact ++ "\nsecond\n" },
@@ -950,7 +957,7 @@ test "column cap flags the first line past the limit, with path and line number"
     const arena = arena_state.allocator();
     var report: std.ArrayListUnmanaged(u8) = .empty;
 
-    const over = "a" ** (LineLengthStep.columns_max + 1);
+    const over = &@as([(LineLengthStep.columns_max + 1)]u8, @splat('a'));
     // Two violations, both reported in order: a checker that stops at the
     // first offense cannot pass. The second violation is also the file's
     // last line with no trailing '\n': a file not ending in a newline must
@@ -974,7 +981,7 @@ test "column cap measures code points, not bytes" {
     // 60 two-byte code points: 120 bytes, but only 60 columns.
     try LineLengthStep.checkLineLengths(
         arena,
-        .{ .path = "f.zig", .text = "\u{00e9}" ** 60 },
+        .{ .path = "f.zig", .text = std.mem.asBytes(&@as([60][2]u8, @splat("é".*))) },
         &report,
     );
     try std.testing.expectEqual(@as(usize, 0), report.items.len);
@@ -985,14 +992,17 @@ test "column cap measures code points, not bytes" {
     // a sub-cap byte line never reaches the decode at all.
     try LineLengthStep.checkLineLengths(
         arena,
-        .{ .path = "f.zig", .text = "\u{00e9}" ** LineLengthStep.columns_max },
+        .{
+            .path = "f.zig",
+            .text = std.mem.asBytes(&@as([LineLengthStep.columns_max][2]u8, @splat("é".*))),
+        },
         &report,
     );
     try std.testing.expectEqual(@as(usize, 0), report.items.len);
 
     // The invalid side of the same boundary: 101 code points is over the cap
     // whatever the encoding, so wide characters are not skipped wholesale.
-    const wide_over = "\u{00e9}" ** (LineLengthStep.columns_max + 1);
+    const wide_over = std.mem.asBytes(&@as([(LineLengthStep.columns_max + 1)][2]u8, @splat("é".*)));
     try LineLengthStep.checkLineLengths(
         arena,
         .{ .path = "f.zig", .text = wide_over },
@@ -1007,7 +1017,7 @@ test "column cap falls back to byte count on invalid UTF-8" {
     const arena = arena_state.allocator();
     var report: std.ArrayListUnmanaged(u8) = .empty;
 
-    const bad = "\xff" ** (LineLengthStep.columns_max + 1);
+    const bad = &@as([(LineLengthStep.columns_max + 1)]u8, @splat('\xff'));
     try LineLengthStep.checkLineLengths(
         arena,
         .{ .path = "f.zig", .text = bad },
@@ -1037,7 +1047,7 @@ const test_roots = [_][]const u8{
 
 /// Fails the build when no chain of real @imports reaches a gated Zig
 /// module from a test-module root (src/root.zig, src/main.zig or
-/// build.zig): only such a chain makes Zig 0.16 collect the module's `test`
+/// build.zig): only such a chain makes Zig 0.17 collect the module's `test`
 /// blocks, so an unreachable module's tests silently never run while
 /// `zig build test` stays green. The walk spans every gated Zig file, not
 /// only src/: a source directory added to checked_paths joins the
@@ -1061,16 +1071,15 @@ const test_roots = [_][]const u8{
 /// by letter case — it compiles on a case-insensitive filesystem and fails on
 /// a case-sensitive one, and hides behind any other chain reaching the module.
 const TestRegistrationStep = struct {
-    step: std.Build.Step,
+    step: Gate,
 
-    fn create(b: *std.Build) *TestRegistrationStep {
+    fn create(b: *GateContext) *TestRegistrationStep {
         return newCustomStep(b, TestRegistrationStep, "test registration and declaration analysis");
     }
 
-    fn make(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
-        _ = options;
+    fn make(step: *Gate) anyerror!void {
         const b = step.owner;
-        const io = b.graph.io;
+        const io = b.io;
         var arena_state = std.heap.ArenaAllocator.init(b.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -1088,7 +1097,7 @@ const TestRegistrationStep = struct {
         // coverage gate rejects one before it could settle here). build.zig
         // stays and counts as a test root: addChecks compiles it as its own
         // test module.
-        const loaded = try loadCheckedSources(step, b.build_root.handle, io, arena, &checked_paths);
+        const loaded = try loadCheckedSources(step, b.root, io, arena, &checked_paths);
         var sources: std.ArrayListUnmanaged(Source) = .empty;
         for (loaded) |source| {
             if (std.mem.endsWith(u8, source.path, ".zig")) try sources.append(arena, source);
@@ -1306,7 +1315,7 @@ const TestRegistrationStep = struct {
     };
 
     fn collectImports(arena: std.mem.Allocator, text: []const u8) ![]ImportRef {
-        const terminated = try arena.dupeZ(u8, text);
+        const terminated = try arena.dupeSentinel(u8, text, 0);
         var lexer = std.zig.Tokenizer.init(terminated);
         var prev_tags: [4]std.zig.Token.Tag = .{ .eof, .eof, .eof, .eof };
         var prev_slices: [4][]const u8 = .{ "", "", "", "" };
@@ -2495,16 +2504,15 @@ test "appendZigFilesUnder rejects a linked directory whose walk cannot descend" 
 /// misses and fails naming each uncovered file, so coverage can only change
 /// by editing `checked_paths`, never shrink silently.
 const GateCoverageStep = struct {
-    step: std.Build.Step,
+    step: Gate,
 
-    fn create(b: *std.Build) *GateCoverageStep {
+    fn create(b: *GateContext) *GateCoverageStep {
         return newCustomStep(b, GateCoverageStep, "gate coverage completeness");
     }
 
-    fn make(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
-        _ = options;
+    fn make(step: *Gate) anyerror!void {
         const b = step.owner;
-        const io = b.graph.io;
+        const io = b.io;
         var arena_state = std.heap.ArenaAllocator.init(b.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -2516,7 +2524,7 @@ const GateCoverageStep = struct {
         // failure reports through the same one copy they use.
         var failed_path: ?[]const u8 = null;
         const covered = checkedFiles(
-            b.build_root.handle,
+            b.root,
             io,
             arena,
             &checked_paths,
@@ -2532,7 +2540,7 @@ const GateCoverageStep = struct {
         // visited.
         var failed_entry: ?[]const u8 = null;
         appendProjectZigFiles(
-            b.build_root.handle,
+            b.root,
             io,
             arena,
             &candidates,
@@ -2626,7 +2634,7 @@ fn excludedFromGates(basename: []const u8, depth: usize) bool {
 fn zigNearMissName(basename: []const u8) bool {
     if (std.mem.endsWith(u8, basename, ".zig")) return false;
     if (std.mem.endsWith(u8, basename, ".zon")) return false;
-    return std.ascii.indexOfIgnoreCase(basename, ".zig") != null;
+    return std.ascii.findIgnoreCase(basename, ".zig") != null;
 }
 
 test "zigNearMissName catches every spelling a gate's filters skip" {
@@ -3109,55 +3117,12 @@ test "appendProjectZigFiles names a link that no longer resolves" {
     );
 }
 
-/// A real std.Build whose build root is `root_dir`, so the gate steps'
-/// make() functions and loadCheckedSources can run end-to-end over a
-/// temporary tree instead of only their extracted cores. The graph lives in
-/// the caller's frame because the Build borrows it; everything else is
-/// arena-allocated. Construction mirrors what the build runner does, in the
-/// shape std's own Build.Step.Options test uses: the test runner's io, a
-/// resolved native host, and throwaway cache roots the gates never read.
-fn makeTestBuilder(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    root_dir: std.Io.Dir,
-    graph: *std.Build.Graph,
-) anyerror!*std.Build {
-    // anyerror because cwd resolution and native-target detection report
-    // through host-OS error sets no gate ever names.
-    const cwd_path = try std.process.currentPathAlloc(io, arena);
-    graph.* = .{
-        .io = io,
-        .arena = arena,
-        .cache = .{
-            .io = io,
-            .gpa = arena,
-            .manifest_dir = root_dir,
-            .cwd = cwd_path,
-        },
-        .zig_exe = "zig",
-        .environ_map = std.process.Environ.Map.init(arena),
-        .global_cache_root = .{ .path = null, .handle = root_dir },
-        .host = .{
-            .query = .{},
-            .result = try std.zig.system.resolveTargetQuery(io, .{}),
-        },
-        .zig_lib_directory = .{ .path = null, .handle = root_dir },
-        .time_report = false,
-    };
-    return std.Build.create(
-        graph,
-        .{ .path = null, .handle = root_dir },
-        .{ .path = null, .handle = root_dir },
-        &.{},
-    );
-}
-
 /// The make function of the under-test step, never legitimately invoked:
-/// the step exists only so direct-call tests can hand a live *std.Build.Step
+/// the step exists only so direct-call tests can hand a live *Gate
 /// to loadCheckedSources and failEnumeration for failure reporting. The
 /// trapping body turns an accidental invocation into a loud crash instead
 /// of undefined behavior through an `undefined` function pointer.
-fn uninvokedMake(_: *std.Build.Step, _: std.Build.Step.MakeOptions) anyerror!void {
+fn uninvokedMake(_: *Gate) anyerror!void {
     unreachable;
 }
 
@@ -3165,30 +3130,11 @@ fn uninvokedMake(_: *std.Build.Step, _: std.Build.Step.MakeOptions) anyerror!voi
 /// direct-call tests report through, owned by a fresh test Build over
 /// `root_dir`. One copy serves all three so their wiring cannot drift apart,
 /// the same rule newCustomStep follows for the gate steps.
-fn makeUnderTestStep(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    root_dir: std.Io.Dir,
-    graph: *std.Build.Graph,
-) !std.Build.Step {
-    const b = try makeTestBuilder(arena, io, root_dir, graph);
-    return std.Build.Step.init(.{
-        .id = .custom,
+fn makeUnderTestStep(b: *GateContext) Gate {
+    return .{
         .name = "under test",
         .owner = b,
         .makeFn = uninvokedMake,
-    });
-}
-
-/// The MakeOptions a direct make() call needs: no progress reporting, no
-/// watch mode, no per-test timeout — the step bodies read none of it.
-fn testMakeOptions(arena: std.mem.Allocator) std.Build.Step.MakeOptions {
-    return .{
-        .progress_node = .none,
-        .watch = false,
-        .web_server = null,
-        .unit_test_timeout_ns = null,
-        .gpa = arena,
     };
 }
 
@@ -3197,11 +3143,10 @@ fn testMakeOptions(arena: std.mem.Allocator) std.Build.Step.MakeOptions {
 /// message was recorded, matching `expected` character for character. The
 /// exact-string form every gate's own tests use, applied one layer up.
 fn expectStepFailure(
-    step: *std.Build.Step,
-    options: std.Build.Step.MakeOptions,
+    step: *Gate,
     expected: []const u8,
 ) !void {
-    try std.testing.expectError(error.MakeFailed, step.makeFn(step, options));
+    try std.testing.expectError(error.MakeFailed, step.makeFn(step));
     try std.testing.expectEqual(@as(usize, 1), step.result_error_msgs.items.len);
     try std.testing.expectEqualStrings(expected, step.result_error_msgs.items[0]);
 }
@@ -3217,8 +3162,8 @@ test "loadCheckedSources reads each checked file whole, listed order preserved" 
     try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const a = 1;\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "hello" });
 
-    var graph: std.Build.Graph = undefined;
-    var step = try makeUnderTestStep(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    var step = makeUnderTestStep(&context);
 
     const paths = [_][]const u8{ "a.zig", "notes.txt" };
     const sources = try loadCheckedSources(&step, tmp.dir, io, arena, &paths);
@@ -3242,8 +3187,8 @@ test "loadCheckedSources names the gate path when enumeration fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var graph: std.Build.Graph = undefined;
-    var step = try makeUnderTestStep(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    var step = makeUnderTestStep(&context);
 
     // The shared front half of both analysis steps routes enumeration
     // failures through failEnumeration with the offending path attached —
@@ -3279,8 +3224,8 @@ test "loadCheckedSources names the covered file when its text cannot be read" {
     try setUnreadableOrSkip(tmp.dir, io, "a.zig");
     defer tmp.dir.setFilePermissions(io, "a.zig", .default_file, .{}) catch {};
 
-    var graph: std.Build.Graph = undefined;
-    var step = try makeUnderTestStep(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    var step = makeUnderTestStep(&context);
 
     const paths = [_][]const u8{"a.zig"};
     try std.testing.expectError(
@@ -3302,8 +3247,8 @@ test "failEnumeration falls back to a generic subject when no path owns the erro
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var graph: std.Build.Graph = undefined;
-    var step = try makeUnderTestStep(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    var step = makeUnderTestStep(&context);
 
     // An error belonging to no single gate path (allocation alone) leaves
     // failed_path unset, and the report still says what was being enumerated.
@@ -3336,7 +3281,10 @@ test "column-cap step fails over its build root naming the one offending line" {
     try tmp.dir.writeFile(io, .{ .sub_path = "src/ok.zig", .data = "" });
     try tmp.dir.writeFile(
         io,
-        .{ .sub_path = "src/big.zig", .data = "a" ** (LineLengthStep.columns_max + 1) },
+        .{
+            .sub_path = "src/big.zig",
+            .data = &@as([(LineLengthStep.columns_max + 1)]u8, @splat('a')),
+        },
     );
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
@@ -3345,12 +3293,11 @@ test "column-cap step fails over its build root naming the one offending line" {
     // derived from the report lines, and the header carries the count and
     // cap beside them.
     const sep_str = std.fs.path.sep_str;
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = LineLengthStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 line(s) exceed 100 columns:\n" ++
             "  src" ++ sep_str ++ "big.zig:1\n",
     );
@@ -3391,12 +3338,11 @@ test "test-registration step reports unreachable modules then analysis gaps" {
     // miscounted tally prints mangled gate output while every core stays
     // green.
     const sep_str = std.fs.path.sep_str;
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = TestRegistrationStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 module(s) whose tests never run:\n" ++
             "  src" ++ sep_str ++ "ghost.zig: not reachable from a test root\n" ++
             "\n" ++
@@ -3432,12 +3378,11 @@ test "test-registration step reports unreachable modules alone, with no trailing
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
 
     const sep_str = std.fs.path.sep_str;
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = TestRegistrationStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 module(s) whose tests never run:\n" ++
             "  src" ++ sep_str ++ "ghost.zig: not reachable from a test root\n",
     );
@@ -3474,12 +3419,11 @@ test "test-registration step owes build.zig's src imports the same refAllDecls p
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
 
     const sep_str = std.fs.path.sep_str;
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = TestRegistrationStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 module(s) whose public declarations are never analyzed:\n" ++
             "  src" ++ sep_str ++ "helper.zig: imported by build.zig " ++
             "without forced declaration analysis\n",
@@ -3508,10 +3452,10 @@ test "test-registration step does not mistake build.zig.zon for an unregistered 
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
 
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = TestRegistrationStep.create(b);
-    try gate.step.makeFn(&gate.step, testMakeOptions(arena));
+    try gate.step.makeFn(&gate.step);
 
     // Success records nothing on the step: a stray message appended beside
     // a pass would read as a failure to whoever reads the run's output.
@@ -3555,12 +3499,11 @@ test "test-registration step reports a wrong-case import beside its clean chain"
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
 
     const sep_str = std.fs.path.sep_str;
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = TestRegistrationStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 import(s) that resolve only on a case-insensitive filesystem:\n" ++
             "  src" ++ sep_str ++ "helper.zig: imported by src" ++ sep_str ++
             "root.zig as \"Helper.zig\"; only \"helper.zig\" resolves on every filesystem\n",
@@ -3597,12 +3540,11 @@ test "test-registration step reports analysis gaps alone, with no leading sectio
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
 
     const sep_str = std.fs.path.sep_str;
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = TestRegistrationStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 module(s) whose public declarations are never analyzed:\n" ++
             "  src" ++ sep_str ++ "a.zig: imported by src" ++ sep_str ++
             "root.zig without forced declaration analysis\n",
@@ -3663,12 +3605,11 @@ test "test-registration step reports all three sections in one failure" {
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
 
     const sep_str = std.fs.path.sep_str;
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = TestRegistrationStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 module(s) whose tests never run:\n" ++
             "  src" ++ sep_str ++ "orphan.zig: not reachable from a test root\n" ++
             "\n" ++
@@ -3724,12 +3665,11 @@ test "test-registration step joins the outer sections around a silent middle hal
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
 
     const sep_str = std.fs.path.sep_str;
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = TestRegistrationStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 module(s) whose tests never run:\n" ++
             "  src" ++ sep_str ++ "ghost.zig: not reachable from a test root\n" ++
             "\n" ++
@@ -3782,12 +3722,11 @@ test "test-registration step joins the last two sections around a silent first h
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
 
     const sep_str = std.fs.path.sep_str;
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = TestRegistrationStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 module(s) whose public declarations are never analyzed:\n" ++
             "  src" ++ sep_str ++ "a.zig: imported by src" ++ sep_str ++
             "root.zig without forced declaration analysis\n" ++
@@ -3821,12 +3760,11 @@ test "gate-coverage step fails naming a project file outside the checked paths" 
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "stray.zig", .data = "" });
 
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = GateCoverageStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 Zig source(s) no analysis gate covers:\n" ++
             "  stray.zig: not covered by any analysis gate\n",
     );
@@ -3859,12 +3797,11 @@ test "gate-coverage step fails naming a wrong-case .zig file no gate sees" {
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "Legacy.ZIG", .data = "" });
 
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = GateCoverageStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 Zig source(s) no analysis gate covers:\n" ++
             "  Legacy.ZIG: not covered by any analysis gate\n",
     );
@@ -3892,12 +3829,11 @@ test "gate-coverage step fails naming a backup-spelling .zig file no gate sees" 
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "root.zig~", .data = "" });
 
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = GateCoverageStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "1 Zig source(s) no analysis gate covers:\n" ++
             "  root.zig~: not covered by any analysis gate\n",
     );
@@ -3930,12 +3866,11 @@ test "gate-coverage step names the walked entry when the project walk fails" {
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
     try symLinkOrSkip(tmp.dir, io, .{ .target = "nowhere.zig", .link = "dangling.zig" }, .{});
 
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = GateCoverageStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "cannot walk 'dangling.zig': FileNotFound",
     );
 }
@@ -3965,12 +3900,11 @@ test "gate-coverage step names the checked path when its enumeration fails" {
     // covered expansion fails with that path named.
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
 
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const gate = GateCoverageStep.create(b);
     try expectStepFailure(
         &gate.step,
-        testMakeOptions(arena),
         "cannot enumerate 'build.zig': FileNotFound",
     );
 }
@@ -4009,16 +3943,15 @@ test "all three gate steps pass a conforming tree recording nothing" {
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = "" });
 
-    var graph: std.Build.Graph = undefined;
-    const b = try makeTestBuilder(arena, io, tmp.dir, &graph);
-    const options = testMakeOptions(arena);
+    var context = GateContext{ .allocator = arena, .io = io, .root = tmp.dir };
+    const b = &context;
     const column_gate = LineLengthStep.create(b);
     const registration_gate = TestRegistrationStep.create(b);
     const coverage_gate = GateCoverageStep.create(b);
 
-    try column_gate.step.makeFn(&column_gate.step, options);
-    try registration_gate.step.makeFn(&registration_gate.step, options);
-    try coverage_gate.step.makeFn(&coverage_gate.step, options);
+    try column_gate.step.makeFn(&column_gate.step);
+    try registration_gate.step.makeFn(&registration_gate.step);
+    try coverage_gate.step.makeFn(&coverage_gate.step);
 
     // Success records nothing on any step: a stray message appended beside
     // a pass would read as a failure to whoever reads the run's output.
@@ -4037,4 +3970,42 @@ test "all public declarations analyze" {
     // test root under src/ imports it — so this import is what registers it
     // for test collection and forces its declarations through the analyzer.
     std.testing.refAllDecls(@import("src/settings/docgen.zig"));
+}
+
+const GateContext = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: std.Io.Dir,
+};
+
+const Gate = struct {
+    owner: *GateContext,
+    name: []const u8,
+    makeFn: *const fn (*Gate) anyerror!void,
+    result_error_msgs: std.ArrayList([]const u8) = .empty,
+
+    fn fail(self: *Gate, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, MakeFailed } {
+        const arena = self.owner.allocator;
+        try self.result_error_msgs.append(arena, try std.fmt.allocPrint(arena, fmt, args));
+        return error.MakeFailed;
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    var context = GateContext{
+        .allocator = init.arena.allocator(),
+        .io = init.io,
+        .root = .cwd(),
+    };
+    var failed = false;
+    inline for (.{ LineLengthStep, TestRegistrationStep, GateCoverageStep }) |T| {
+        const gate = &T.create(&context).step;
+        gate.makeFn(gate) catch |err| {
+            if (err != error.MakeFailed) return err;
+            for (gate.result_error_msgs.items) |msg|
+                std.debug.print("{s}: {s}\n", .{ gate.name, msg });
+            failed = true;
+        };
+    }
+    if (failed) std.process.exit(1);
 }

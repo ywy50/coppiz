@@ -555,8 +555,8 @@ test "(PRD 0006 G3) the same election functions rank groups as they rank members
     // Distinct instantiations, so the ids really are different types.
     try std.testing.expect(Member.View != Group.View);
 
-    const g1 = [_]u8{0x11} ** 32;
-    const g2 = [_]u8{0x22} ** 32;
+    const g1 = @as([32]u8, @splat(0x11));
+    const g2 = @as([32]u8, @splat(0x22));
     const groups = [_]Group.View{
         .{
             .id = g2,

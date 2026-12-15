@@ -183,7 +183,7 @@ pub fn helloAckLen(h: HelloAck) usize {
 
 pub fn encodeHelloAck(h: HelloAck, buf: []u8) void {
     buf[0] = @intFromBool(h.admitted);
-    buf[1] = @intFromEnum(h.refusal);
+    buf[1] = @backingInt(h.refusal);
     buf[2..18].* = h.member_id;
     writeU16(buf[18..20], h.address.len);
     @memcpy(buf[20 .. 20 + h.address.len], h.address);
@@ -199,13 +199,13 @@ pub fn decodeHelloAck(allocator: std.mem.Allocator, bytes: []const u8) DecodeErr
     if (bytes.len < hello_ack_fixed_len + 2) return error.InvalidLength;
     if (bytes[0] > 1) return error.InvalidValue;
     const refusal_int = bytes[1];
-    if (refusal_int > @intFromEnum(Refusal.max_members)) return error.InvalidValue;
+    if (refusal_int > @backingInt(Refusal.max_members)) return error.InvalidValue;
     const addr_len: usize = std.mem.readInt(u16, bytes[18..20], .little);
     const off = 20 + addr_len;
     if (off + 32 + 8 + 16 != bytes.len) return error.InvalidLength;
     return .{
         .admitted = bytes[0] == 1,
-        .refusal = @enumFromInt(refusal_int),
+        .refusal = @fromBackingInt(@intCast(refusal_int)),
         .member_id = bytes[2..18].*,
         .address = try allocator.dupe(u8, bytes[20..off]),
         .genesis_hash = bytes[off .. off + 32][0..32].*,
@@ -835,7 +835,7 @@ pub fn encodedLen(m: Message) usize {
 /// Encodes a message body into `buf`, which must hold `encodedLen(m)`.
 pub fn encode(m: Message, buf: []u8) void {
     buf[0] = version;
-    buf[1] = @intFromEnum(m.kind());
+    buf[1] = @backingInt(m.kind());
     const out = buf[2..];
     switch (m) {
         .hello => |v| encodeHello(v, out),
@@ -866,12 +866,12 @@ pub fn decode(allocator: std.mem.Allocator, body: []const u8) DecodeError!Messag
     if (body.len < 2) return error.InvalidLength;
     if (body[0] != version) return error.BadVersion;
     const kind_int = body[1];
-    if (kind_int < @intFromEnum(Kind.hello) or
-        kind_int > @intFromEnum(Kind.members_page))
+    if (kind_int < @backingInt(Kind.hello) or
+        kind_int > @backingInt(Kind.members_page))
     {
         return error.UnknownKind;
     }
-    const kind: Kind = @enumFromInt(kind_int);
+    const kind: Kind = @fromBackingInt(@intCast(kind_int));
     const payload = body[2..];
     return switch (kind) {
         .hello => .{ .hello = try decodeHello(allocator, payload) },
@@ -900,8 +900,8 @@ pub fn decode(allocator: std.mem.Allocator, body: []const u8) DecodeError!Messag
 const test_alloc = std.testing.allocator;
 
 const test_id: [16]u8 = "0123456789abcdef".*;
-const test_key = [_]u8{0x42} ** 32;
-const test_hash = [_]u8{0x13} ** 32;
+const test_key = @as([32]u8, @splat(0x42));
+const test_hash = @as([32]u8, @splat(0x13));
 const test_pos = slot.Position{ .epoch = 2, .seq = 3 };
 
 fn roundTrip(m: Message) !Message {
@@ -969,7 +969,7 @@ test "ack round-trips, success and refusal" {
     try std.testing.expectEqual(@as(usize, 0), ok.ack.refusal.len);
 
     var refused = try roundTrip(.{ .ack = .{
-        .id = .{ .author = [_]u8{0} ** 16, .author_seq = 0 },
+        .id = .{ .author = @as([16]u8, @splat(0)), .author_seq = 0 },
         .position = .{ .epoch = 0, .seq = 0 },
         .refusal = "no_leader",
     } });
@@ -1150,7 +1150,7 @@ test "members_req and members_page round-trip" {
 
     var infos = [_]MemberInfo{
         .{ .id = test_id, .seniority = .{ .epoch = 1, .seq = 1 }, .address = "" },
-        .{ .id = [_]u8{7} ** 16, .seniority = test_pos, .address = "127.0.0.1:6402" },
+        .{ .id = @as([16]u8, @splat(7)), .seniority = test_pos, .address = "127.0.0.1:6402" },
     };
     var got = try roundTrip(.{ .members_page = .{
         .epoch = 3,
@@ -1178,9 +1178,9 @@ test "members_page refuses a count its body cannot hold, before allocating" {
     // What changed is that it now costs nothing to say so.
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(MemberInfo));
 
-    var body = [_]u8{0} ** 28;
+    var body = @as([28]u8, @splat(0));
     body[0] = version;
-    body[1] = @intFromEnum(Kind.members_page);
+    body[1] = @backingInt(Kind.members_page);
     std.mem.writeInt(u16, body[26..28], std.math.maxInt(u16), .little);
 
     var failing = std.testing.FailingAllocator.init(test_alloc, .{});
@@ -1231,7 +1231,7 @@ test "bad versions, kinds and lengths are refused by name" {
 
     var bad_kind = try test_alloc.dupe(u8, buf);
     defer test_alloc.free(bad_kind);
-    bad_kind[1] = @intFromEnum(Kind.members_page) + 1;
+    bad_kind[1] = @backingInt(Kind.members_page) + 1;
     try std.testing.expectError(error.UnknownKind, decode(test_alloc, bad_kind));
 
     var zero_kind = try test_alloc.dupe(u8, buf);
@@ -1284,7 +1284,7 @@ test "a length field at its type's maximum is refused, not overflowed" {
         defer test_alloc.free(body);
         @memset(body, 0);
         body[0] = version;
-        body[1] = @intFromEnum(c.kind);
+        body[1] = @backingInt(c.kind);
         // Max out the length field; every other byte stays zero, which keeps
         // the enum and boolean fields these decoders check in range.
         @memset(body[2 + c.field_off ..][0..c.field_bytes], 0xFF);
@@ -1313,7 +1313,7 @@ test "a members_page address at the u16 maximum decodes, not overflows the curso
     defer test_alloc.free(body);
     @memset(body, 0);
     body[0] = version;
-    body[1] = @intFromEnum(Kind.members_page);
+    body[1] = @backingInt(Kind.members_page);
     writeU16(body[2 + 24 ..][0..2], 1); // one member
     writeU16(body[2 + 26 + 32 ..][0..2], addr_len);
     @memset(body[2 + 26 + 34 ..], 'a');

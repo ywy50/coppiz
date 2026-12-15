@@ -210,7 +210,7 @@ const MemberState = struct {
     /// The address to dial (owned).
     address: []const u8,
     /// The public key last bound to this id (zeros until hello or fold).
-    public_key: [32]u8 = [_]u8{0} ** 32,
+    public_key: [32]u8 = @as([32]u8, @splat(0)),
     /// The live connection's id, when connected.
     conn_id: ?u64 = null,
     /// Liveness as this member sees the peer (election.State).
@@ -1661,7 +1661,7 @@ pub const ClusterNode = struct {
     const no_leader_refusal = "no_leader";
 
     fn leaderId(self: *ClusterNode) [16]u8 {
-        return if (self.node.control.epoch) |e| e.leader else [_]u8{0} ** 16;
+        return if (self.node.control.epoch) |e| e.leader else @as([16]u8, @splat(0));
     }
 
     // -- admission -----------------------------------------------------------
@@ -1769,9 +1769,9 @@ pub const ClusterNode = struct {
         // node's key): admit without a join, and never as a member peer.
         if (self.isSelfClient(h)) return self.ackFor(true, .none);
         const my_genesis = self.node.group_hash;
-        const have_chain = !std.mem.eql(u8, &my_genesis, &([_]u8{0} ** 32));
+        const have_chain = !std.mem.eql(u8, &my_genesis, &(@as([32]u8, @splat(0))));
         const cluster_mismatch = have_chain and
-            !std.mem.eql(u8, &h.genesis_hash, &([_]u8{0} ** 32)) and
+            !std.mem.eql(u8, &h.genesis_hash, &(@as([32]u8, @splat(0)))) and
             !std.mem.eql(u8, &h.genesis_hash, &my_genesis);
         if (cluster_mismatch) return self.ackFor(false, .wrong_genesis);
         // A member of the fold reconnecting is admitted by the chain itself,
@@ -1783,7 +1783,7 @@ pub const ClusterNode = struct {
             return self.ackFor(true, .none);
         }
         if (self.members.get(h.member_id)) |ms| {
-            const known = !std.mem.eql(u8, &ms.public_key, &([_]u8{0} ** 32));
+            const known = !std.mem.eql(u8, &ms.public_key, &(@as([32]u8, @splat(0))));
             if (known and std.mem.eql(u8, &ms.public_key, &h.public_key)) {
                 return self.ackFor(true, .none);
             }
@@ -1892,12 +1892,12 @@ pub const ClusterNode = struct {
         const known_key = if (self.node.control.memberById(a.member_id)) |m|
             m.public_key
         else
-            [_]u8{0} ** 32;
+            @as([32]u8, @splat(0));
         if (self.members.getPtr(a.member_id)) |ms| {
             const updated = try self.allocator.dupe(u8, a.address);
             self.allocator.free(ms.address);
             ms.address = updated;
-            if (!std.mem.eql(u8, &known_key, &([_]u8{0} ** 32))) ms.public_key = known_key;
+            if (!std.mem.eql(u8, &known_key, &(@as([32]u8, @splat(0))))) ms.public_key = known_key;
             ms.conn_id = conn_id;
             ms.last_heard_ms = self.elapsedMs();
             ms.state = .member;
@@ -2341,7 +2341,7 @@ pub const ClusterNode = struct {
         const body = try self.allocator.alloc(u8, 2 + 4 + entry_len);
         defer self.allocator.free(body);
         body[0] = message.version;
-        body[1] = @intFromEnum(message.Kind.forward);
+        body[1] = @backingInt(message.Kind.forward);
         std.mem.writeInt(u32, body[2..6], @intCast(entry_len), .little);
         try entry.encode(en, body[6..]);
         try cs.conn.send(self.io, body);
@@ -2376,7 +2376,7 @@ pub const ClusterNode = struct {
         scoped: ?entry.ScopedId,
         refusal: []const u8,
     ) !void {
-        const zero_id = entry.Id{ .author = [_]u8{0} ** 16, .author_seq = 0 };
+        const zero_id = entry.Id{ .author = @as([16]u8, @splat(0)), .author_seq = 0 };
         const position = if (scoped) |sc|
             self.positionOf(sc)
         else
@@ -2628,12 +2628,12 @@ pub const ClusterNode = struct {
         const journal_id: [16]u8 = if (std.mem.eql(
             u8,
             &r.journal_id,
-            &([_]u8{0} ** 16),
+            &(@as([16]u8, @splat(0))),
         ))
             self.node.control.journal_id
         else
             r.journal_id;
-        if (std.mem.eql(u8, &journal_id, &([_]u8{0} ** 16))) {
+        if (std.mem.eql(u8, &journal_id, &(@as([16]u8, @splat(0))))) {
             try self.sendMessage(conn_id, .{ .sync_page = .{
                 .journal_id = r.journal_id,
                 .next = r.from,
@@ -2887,7 +2887,7 @@ pub const ClusterNode = struct {
 
     /// The current head hash of a journal's fold (for the divergence check).
     fn headHashFor(self: *ClusterNode, journal_id: [16]u8) [32]u8 {
-        const fold = self.foldFor(journal_id) orelse return [_]u8{0} ** 32;
+        const fold = self.foldFor(journal_id) orelse return @as([32]u8, @splat(0));
         return fold.head_slot_hash;
     }
 
@@ -3493,7 +3493,7 @@ pub const ClusterNode = struct {
         }
         try self.sendMessage(conn_id, .{ .members_page = .{
             .epoch = if (fold.epoch) |e| e.number else 0,
-            .leader = if (fold.epoch) |e| e.leader else [_]u8{0} ** 16,
+            .leader = if (fold.epoch) |e| e.leader else @as([16]u8, @splat(0)),
             .members = infos,
         } });
     }
@@ -3532,7 +3532,7 @@ pub const ClusterNode = struct {
         const is_control = std.mem.eql(u8, &jid, &self.node.control.journal_id);
         const payload = settings_fold.SettingsPayload{
             .scope = if (is_control) .cluster else .journal,
-            .journal_id = if (is_control) [_]u8{0} ** 16 else jid,
+            .journal_id = if (is_control) @as([16]u8, @splat(0)) else jid,
             .changes = changes,
         };
         const buf = try self.allocator.alloc(u8, settings_fold.payloadLen(payload));
@@ -3740,7 +3740,7 @@ test "the loop serves a wire client over the hub: hello, append, read" {
         "node-a",
         node.member_id,
         node.keypair.public_key.toBytes(),
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         "",
     );
     defer client.deinit();
@@ -3870,7 +3870,7 @@ test "a compacted-shaped forward is refused: payload_omitted is never live" {
     const hello = message.Message{ .hello = .{
         .member_id = node.member_id,
         .public_key = node.keypair.public_key.toBytes(),
-        .genesis_hash = [_]u8{0} ** 32,
+        .genesis_hash = @as([32]u8, @splat(0)),
         .address = "node-a",
     } };
     const hbuf = try test_alloc.alloc(u8, message.encodedLen(hello));
@@ -3889,7 +3889,7 @@ test "a compacted-shaped forward is refused: payload_omitted is never live" {
         .author_seq = 1,
         .author_ts_ms = 0,
         .ttl_ms = 0,
-        .payload_hash = [_]u8{0xAB} ** 32,
+        .payload_hash = @as([32]u8, @splat(0xAB)),
         .signature = undefined,
         .payload_len = 0xffff_ffff,
         .payload_omitted = true,
@@ -3972,7 +3972,7 @@ test "the forward path's join exception admits nothing the leader's policy refus
     // 1. A forwarded `create_journal` still closes the connection.
     {
         try cn.conns.put(test_alloc, 1, .{ .conn = capture.conn() });
-        const jid = [_]u8{0x77} ** 16;
+        const jid = @as([16]u8, @splat(0x77));
         const payload = try test_alloc.alloc(u8, chain.createJournalPayloadLen(.{
             .journal_id = jid,
             .name = "sneaky",
@@ -3994,7 +3994,7 @@ test "the forward path's join exception admits nothing the leader's policy refus
     {
         try cn.conns.put(test_alloc, 2, .{ .conn = capture.conn() });
         const p = membership.JoinPayload{
-            .member_id = [_]u8{0xEE} ** 16,
+            .member_id = @as([16]u8, @splat(0xEE)),
             .public_key = newcomer_key,
             .address = "newcomer",
         };
@@ -4078,7 +4078,7 @@ test "hello whose member id does not derive from the key is refused" {
         "node-a",
         spoofed_id,
         node.keypair.public_key.toBytes(),
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         "",
     );
     defer client.deinit();
@@ -4184,7 +4184,7 @@ test "e2e (b): partition a 2-member seniority cluster, write on both sides, heal
         "a",
         node_a.member_id,
         node_a.keypair.public_key.toBytes(),
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         "",
     );
     defer client_a.deinit();
@@ -4195,7 +4195,7 @@ test "e2e (b): partition a 2-member seniority cluster, write on both sides, heal
         "b",
         node_b.member_id,
         node_b.keypair.public_key.toBytes(),
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         "",
     );
     defer client_b.deinit();
@@ -4446,7 +4446,7 @@ fn triNodeInit(
         listen_addr,
         node.member_id,
         node.keypair.public_key.toBytes(),
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         "",
     );
     // Consume the connect-time hello reply; the first request must see its
@@ -5457,7 +5457,7 @@ test "embedded host reads through the loop from its own thread (PRD 0005)" {
     const main_id = b.node.journalIdByName("main").?;
     const Seen = struct {
         payloads: [2][]const u8 = .{ "via-follower", "via-leader" },
-        found: [2]bool = [_]bool{false} ** 2,
+        found: [2]bool = @as([2]bool, @splat(false)),
         ids: [2]entry.Id = undefined,
         count: usize = 0,
     };
@@ -6299,7 +6299,7 @@ test "a compacted slot on a sync page advances the fold head, not the connection
         .epoch = head.epoch,
         .seq = head.seq + 1,
         .slot_ts_ms = cn.nowMs(),
-        .entry_hash = [_]u8{0xAB} ** 32,
+        .entry_hash = @as([32]u8, @splat(0xAB)),
         .prev_slot_hash = cn.headHashFor(control_id),
         .leader = node.member_id,
         .signature = undefined,
@@ -6411,7 +6411,7 @@ test "a replicated slot whose store write is refused stops the member" {
     cn.stopped.store(false, .release);
     const dup = try cn.signedEntry(.data, data_id, "one-again", 0);
     var dup_sl = sl2;
-    dup_sl.leader = [_]u8{0} ** 16; // not the leader: `NotLeader`
+    dup_sl.leader = @as([16]u8, @splat(0)); // not the leader: `NotLeader`
     dup_sl.entry_hash = entry.entryHash(&dup);
     try cn.onSlot(3, .{ .reslotted = false, .record = &.{}, .sl = dup_sl, .en = dup });
     try std.testing.expect(!cn.stopped.load(.acquire));
@@ -6452,10 +6452,10 @@ test "a member's redial backoff resets when its connection comes back" {
         cn.deinit();
     }
 
-    const peer_id = [_]u8{7} ** 16;
+    const peer_id = @as([16]u8, @splat(7));
     try cn.members.put(test_alloc, peer_id, .{
         .address = try test_alloc.dupe(u8, "peer"),
-        .public_key = [_]u8{0} ** 32,
+        .public_key = @as([32]u8, @splat(0)),
     });
 
     // Three failed dials widen the delay: 250 -> 500 -> 1000 -> 2000.
@@ -6547,10 +6547,10 @@ test "a suspected member's scheduled redial is not pushed out by the suspect bra
         .{ .u64 = 1 },
     );
 
-    const peer_id = [_]u8{7} ** 16;
+    const peer_id = @as([16]u8, @splat(7));
     try cn.members.put(test_alloc, peer_id, .{
         .address = try test_alloc.dupe(u8, "peer"),
-        .public_key = [_]u8{0} ** 32,
+        .public_key = @as([32]u8, @splat(0)),
     });
     const now = cn.elapsedMs();
     const ms = cn.members.getPtr(peer_id).?;
@@ -6635,12 +6635,12 @@ test "a chainless member drops a peer's merge_offer instead of aborting" {
     // The offer names a branch leader this member has never heard of, which
     // is all a chainless member can ever see.
     try cn.onMergeOffer(9, .{
-        .branch_leader = [_]u8{9} ** 16,
+        .branch_leader = @as([16]u8, @splat(9)),
         .branch_head = .{ .epoch = 2, .seq = 7 },
     });
 
     // Dropped, not acted on: no merge state, still no chain, loop alive.
-    try std.testing.expect(cn.survivorVs([_]u8{9} ** 16) == null);
+    try std.testing.expect(cn.survivorVs(@as([16]u8, @splat(9))) == null);
     try std.testing.expectEqual(@as(?u64, null), cn.merging_from);
     try std.testing.expectEqual(@as(?u64, null), cn.merging_to);
     try std.testing.expect(cn.node.control.epoch == null);
@@ -6739,7 +6739,7 @@ test "a merge_offer naming my own leader is dropped, not begun as a merge" {
     // has never folded is still a forged chain, and still costs the
     // connection.
     try cn.onMergeOffer(11, .{
-        .branch_leader = [_]u8{0xC3} ** 16,
+        .branch_leader = @as([16]u8, @splat(0xC3)),
         .branch_head = .{ .epoch = 2, .seq = 1 },
     });
     try std.testing.expect(cn.conns.getPtr(11).?.closing);
@@ -6827,14 +6827,14 @@ test "a merge data re-slot is broadcast as a re-slot, not as a live record" {
             .shutdown_fn = Recorder.nop,
             .close_fn = Recorder.nop,
         },
-        .member_id = [_]u8{5} ** 16,
+        .member_id = @as([16]u8, @splat(5)),
     });
 
     // One record waiting to be re-slotted, in the shape the branch fetch
     // leaves it: an on-disk record in `merge_buffers`.
     const en = try cn.signedEntry(.data, data_id, "from the losing branch", 0);
     try cn.noteBuilt(data_id, en.author_seq);
-    const branch_sl = try cn.reslot(&en, [_]u8{0} ** 32, 1, 0);
+    const branch_sl = try cn.reslot(&en, @as([32]u8, @splat(0)), 1, 0);
     {
         // Ownership passes to `merge_buffers`, which `cn.deinit` frees; the
         // errdefer covers only the window before the put succeeds.
@@ -7408,7 +7408,7 @@ test "one un-slotable queued entry refuses that entry, not the whole node" {
 
     // A queued entry naming a journal this member does not have: the slot
     // step refuses it with `UnknownJournal` every time it is swept.
-    const unknown_jid = [_]u8{0xAB} ** 16;
+    const unknown_jid = @as([16]u8, @splat(0xAB));
     const bad = try cn.signedEntry(.data, unknown_jid, "bad", 0);
     try cn.node.queue.append(&bad);
     var bad_waiter = LocalCompletion{};
@@ -7519,8 +7519,8 @@ test "a cancelled localReadRange frees the records the loop already copied" {
             .author_seq = 1,
             .author_ts_ms = 0,
             .ttl_ms = 0,
-            .payload_hash = [_]u8{0} ** 32,
-            .signature = [_]u8{0} ** 64,
+            .payload_hash = @as([32]u8, @splat(0)),
+            .signature = @as([64]u8, @splat(0)),
             .payload_len = 1,
             .payload_omitted = false,
             .payload = try read.completion.allocator.dupe(u8, "x"),
@@ -7575,7 +7575,7 @@ test "two journals' appends by one author do not share a pending-completion key"
 
     // A follower with a leader it cannot reach: both appends are queued
     // durably and parked, which is the state that holds two waiters at once.
-    cn.node.control.epoch.?.leader = [_]u8{0x5A} ** 16;
+    cn.node.control.epoch.?.leader = @as([16]u8, @splat(0x5A));
     try std.testing.expect(!cn.isLeader());
     try std.testing.expect(!try cn.electsNobody());
 
@@ -7608,8 +7608,8 @@ test "two journals' appends by one author do not share a pending-completion key"
         .author_seq = 1,
         .author_ts_ms = 0,
         .ttl_ms = 0,
-        .payload_hash = [_]u8{0} ** 32,
-        .signature = [_]u8{0} ** 64,
+        .payload_hash = @as([32]u8, @splat(0)),
+        .signature = @as([64]u8, @splat(0)),
         .payload_len = 0,
         .payload_omitted = false,
         .payload = "",

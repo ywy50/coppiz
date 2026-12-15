@@ -131,7 +131,7 @@ fn spawnNode(
         address,
         node.member_id,
         node.keypair.public_key.toBytes(),
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         "",
     );
     _ = try client_ptr.helloAck();
@@ -167,7 +167,7 @@ fn allReplicated(
     for (nodes_list) |n| {
         const Ctx = struct {
             wanted: []const []const u8,
-            found: [4]bool = [_]bool{false} ** 4,
+            found: [4]bool = @as([4]bool, @splat(false)),
         };
         var ctx = Ctx{ .wanted = payloads_list };
         try n.cn.localReadRange(n.cn.io, main_id, null, null, false, false, &ctx, struct {
