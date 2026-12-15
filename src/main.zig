@@ -11,6 +11,7 @@
 //!   coppiz serve --dir DIR [--config FILE]
 //!   coppiz append --dir DIR --journal NAME [--ttl MS]
 //!                 (--payload TEXT | --payload-file PATH|-)
+//!   coppiz append-batch --dir DIR --journal NAME --payload-file PATH|-
 //!   coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
 //!               [--include-stale] [--include-expired]
 //!              [--length-prefixed] [--limit N]
@@ -67,6 +68,7 @@ pub fn main(init: std.process.Init) !void {
                 .version = std.fmt.comptimePrint("{f}", .{coppiz.version}),
                 .features = &[_][]const u8{
                     "append.stdin",
+                    "append.batch",
                     "read.length-prefixed",
                     "follow",
                     "follow.length-prefixed",
@@ -84,6 +86,7 @@ pub fn main(init: std.process.Init) !void {
     const args_tail = argv.items[2..];
     if (std.mem.eql(u8, cmd, "follow")) return cmdRead(gpa, io, args_tail, true);
     if (std.mem.eql(u8, cmd, "read")) return cmdRead(gpa, io, args_tail, false);
+    if (std.mem.eql(u8, cmd, "append-batch")) return cmdAppendBatch(gpa, io, args_tail);
     if (std.mem.eql(u8, cmd, "append")) return cmdAppend(gpa, io, args_tail);
     const guard = if (getArg(args_tail, "--dir")) |path| try cliLock(io, path) else null;
     defer if (guard) |file| file.close(io);
@@ -126,6 +129,7 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\  coppiz serve --dir DIR [--config FILE]
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload TEXT
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload-file PATH|-
+        \\  coppiz append-batch --dir DIR --journal NAME --payload-file PATH|-
         \\  coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
         \\               [--include-stale] [--include-expired]
         \\               [--length-prefixed] [--limit N]
@@ -428,11 +432,55 @@ fn cmdAppend(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
     const enforce = settings.getEnum(schema.keyIndex("ttl.enforce").?);
     if (ttl != 0 and std.mem.eql(u8, enforce, "off")) return error.TtlDisabled;
     const id = try node.append(jid, payload, ttl);
+    try writeAck(io, id);
+}
+
+fn writeAck(io: std.Io, id: entry.Id) !void {
     var buf: [128]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buf, "{x}:{d}\n", .{ id.author, id.author_seq });
-    var out_writer = std.Io.File.stdout().writer(io, &stderr_buf);
-    try out_writer.interface.writeAll(text);
-    try out_writer.interface.flush();
+    var out = std.Io.File.stdout().writer(io, &buf);
+    try out.interface.print("{x}:{d}\n", .{ id.author, id.author_seq });
+    try out.interface.flush();
+}
+
+// One local owner for the lifetime of the stream. Each complete frame is a
+// normal append with its own durability barrier and immediately flushed ID.
+// Never buffer an incomplete payload into the journal or retry a failed write.
+fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
+    const dir = getArg(argv, "--dir") orelse return error.MissingDir;
+    const name = getArg(argv, "--journal") orelse return error.MissingJournal;
+    const path = getArg(argv, "--payload-file") orelse return error.MissingPayload;
+    if (argv.len != 6) return error.BadBatchArguments;
+    const stdin = std.mem.eql(u8, path, "-");
+    const file = if (stdin) std.Io.File.stdin() else try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer if (!stdin) file.close(io);
+    var buf: [8192]u8 = undefined;
+    var input = file.readerStreaming(io, &buf);
+
+    const guard = try cliLock(io, dir);
+    defer guard.close(io);
+    const node = try openNode(gpa, io, dir);
+    defer node.deinit();
+    if (node.control.members.items.len != 1) return error.RequiresSingleMember;
+    const leader = node.leader() orelse return error.NoLeader;
+    if (!std.mem.eql(u8, &leader, &node.member_id)) return error.NotLeader;
+    const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
+    const settings = node.journalSettings(jid) orelse return error.UnknownJournal;
+    const max_bytes = settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
+    while (true) {
+        var prefix: [4]u8 = undefined;
+        const n = try input.interface.readSliceShort(&prefix);
+        if (n == 0) return;
+        if (n != prefix.len) return error.TruncatedBatchHeader;
+        const len = std.mem.readInt(u32, &prefix, .big);
+        if (len > max_bytes) return error.TooLarge;
+        const payload = input.interface.readAllocAll(gpa, len) catch |err| switch (err) {
+            error.EndOfStream => return error.TruncatedBatchPayload,
+            else => return err,
+        };
+        defer gpa.free(payload);
+        const id = try node.append(jid, payload, 0);
+        try writeAck(io, id);
+    }
 }
 
 fn appendViaWire(
@@ -452,11 +500,7 @@ fn appendViaWire(
         try stderr_writer.interface.flush();
         return error.Refused;
     }
-    var buf: [128]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buf, "{x}:{d}\n", .{ reply.id.author, reply.id.author_seq });
-    var out_writer = std.Io.File.stdout().writer(io, &stderr_buf);
-    try out_writer.interface.writeAll(text);
-    try out_writer.interface.flush();
+    try writeAck(io, reply.id);
 }
 
 // -- read / head -----------------------------------------------------------
@@ -2044,9 +2088,46 @@ test "hosts can probe version, usage and capabilities without a journal" {
     }, test_alloc, out, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try std.testing.expectEqualStrings(version, parsed.value.version);
-    for ([_][]const u8{ "append.stdin", "read.length-prefixed" }) |required| {
+    for ([_][]const u8{ "append.stdin", "append.batch", "read.length-prefixed" }) |required| {
         for (parsed.value.features) |feature| {
             if (std.mem.eql(u8, required, feature)) break;
         } else return error.MissingCapability;
     }
+}
+
+test "append-batch acknowledges only complete frames and stops on the first bad frame" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const path = try std.fs.path.join(test_alloc, &.{ bt.dir, "batch" });
+    defer test_alloc.free(path);
+    const args = [_][]const u8{
+        "append-batch", "--dir", bt.dir, "--journal", "main", "--payload-file", path,
+    };
+    const binary = "\x00\x00\x00\x04a\x00b\n";
+    const empty = "\x00\x00\x00\x00";
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = path, .data = binary ++ empty });
+    const acks = try bt.run(&args);
+    defer test_alloc.free(acks);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, acks, "\n"));
+    try std.testing.expect(std.mem.endsWith(u8, acks, ":2\n"));
+    const read = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
+    defer test_alloc.free(read);
+    try std.testing.expect(std.mem.find(u8, read, " data a\x00b\n\n1:2 ") != null);
+    try std.testing.expect(std.mem.endsWith(u8, read, " data \n"));
+
+    for ([_][]const u8{
+        binary ++ "\x00\x00",
+        binary ++ "\x00\x00\x00\x03ab",
+        binary ++ "\xff\xff\xff\xff" ++ empty,
+    }) |input| {
+        try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = path, .data = input });
+        const result = try bt.runRaw(&args);
+        defer test_alloc.free(result.out);
+        try std.testing.expect(result.code != 0);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, result.out, "\n"));
+    }
+    const head = try bt.run(&.{ "head", "--dir", bt.dir, "--journal", "main" });
+    defer test_alloc.free(head);
+    try std.testing.expectEqualStrings("1:5\n", head);
 }

@@ -5,6 +5,21 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+### Added
+
+- `append-batch --dir DIR --journal NAME --payload-file PATH|-` opens a
+  local single-member journal once. Send a four-byte big-endian unsigned
+  length followed by each raw payload. The command flushes one entry ID
+  per append and can stay open between frames. Check for `append.batch`
+  in `--capabilities`.
+- The batch holds the directory locks until exit. Each record commits
+  independently. A truncated or oversized frame stops ingestion before
+  appending that frame. Earlier entries remain. If an acknowledgement
+  is lost, reconcile by reading the journal before retrying. No storage
+  or wire changes.
+
 ## [0.4.0] - 2026-12-15
 
 ### Added

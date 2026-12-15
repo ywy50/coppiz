@@ -94,6 +94,7 @@ of trying an append and retrying it.
 | Feature | CLI behavior |
 | --- | --- |
 | `append.stdin` | `append --payload-file -` reads standard input |
+| `append.batch` | `append-batch` accepts framed payloads and flushes one ID per entry |
 | `read.length-prefixed` | `read --length-prefixed` writes binary frames |
 | `follow` | `follow` streams new records |
 | `follow.length-prefixed` | `follow --length-prefixed` writes binary frames |
@@ -133,6 +134,37 @@ separated by single spaces. Split only at the first three spaces. There is
 no trailing delimiter. A removed record may have just a position and
 `(removed)`. Check the kind for `data` before decoding application bytes.
 Settings and stale records can contain arbitrary binary payloads.
+
+### Appending a batch or keeping a writer open
+
+Check for `append.batch` in `--capabilities`. The local single-member
+command opens the journal once and holds its locks until exit. Stop
+`serve` first. Other local CLI commands wait while the writer is open.
+
+Send two records to the quick-start journal on standard input.
+
+```sh
+printf '\000\000\000\003one\000\000\000\003two' | zig-out/bin/coppiz append-batch --dir ./data --journal main --payload-file -
+```
+
+For a file, replace the final dash with its path. Each frame starts with a
+four-byte unsigned big-endian payload length followed by exactly that many
+raw bytes. Zero means an empty entry. Strip any position, ID and kind
+from framed read output before encoding the payload. Each entry uses the
+journal's configured durability and no explicit TTL.
+
+For a long-lived writer, send a frame, flush stdin and read one newline-ended
+`AUTHOR:SEQ` from stdout. The process flushes each ID before reading another
+frame. Drain stdout as you write to avoid filling the pipe. Close stdin at
+a frame boundary and check the exit status. Empty input succeeds with no IDs.
+
+**Recovery.** Each complete frame commits independently. A short header,
+short body or excessive length stops the command with a nonzero exit
+before that record is appended. Earlier appends remain. An I/O failure
+or lost acknowledgement can leave the last attempted entry committed.
+Reconcile against a fresh read before retrying. For a restore, write to
+a fresh staging directory, verify every entry and publish only on success.
+Discard a failed staging directory instead of replaying into it.
 
 ### Retention
 
