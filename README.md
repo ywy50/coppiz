@@ -96,6 +96,7 @@ of trying an append and retrying it.
 | `append.stdin` | `append --payload-file -` reads standard input |
 | `append.batch` | `append-batch` accepts framed payloads and flushes one ID per entry |
 | `append.batch.ready` | `append-batch --ready` signals completed startup |
+| `append.batch.group` | `append-batch --group` shares durability barriers across frames |
 | `append.batch.prefix` | `append-batch --prefix` and `verify-prefix` check live history |
 | `append.batch.read-first` | `--ready --read-first` streams history before readiness |
 | `read.length-prefixed` | `read --length-prefixed` writes binary frames |
@@ -168,6 +169,33 @@ or lost acknowledgement can leave the last attempted entry committed.
 Reconcile against a fresh read before retrying. For a restore, write to
 a fresh staging directory, verify every entry and publish only on success.
 Discard a failed staging directory instead of replaying into it.
+
+### Sharing durability costs across a burst
+
+Check for `append.batch.group` and enable `append-batch --group` on a
+single-member writer with the default `storage.fsync = every`. Other sync
+policies are refused before readiness. The option works alongside
+`--ready`, `--read-first` and `--prefix`.
+
+Send the four bytes `ff ff ff fe`, a four-byte unsigned big-endian count
+(1 to 1,024), then that many ordinary length-prefixed frames. Limit total
+payload to 16 MiB. Each entry must fit the journal limit and the encoded
+group must fit the unslotted queue. Send the entire group before waiting
+for IDs. Control requests are only valid between groups.
+
+The writer validates all input, syncs the queued group, slots the entries
+in order and syncs the journal before returning one ID per line in input
+order. Ordinary frames outside a group still commit individually. For a
+time-sensitive grant, drain all preceding replies, sample a fresh clock
+and send the grant as an ordinary frame.
+
+**Recovery.** A short group ends the command without writing that group.
+Earlier commits stand. A group shares syncs but can recover partially.
+After a write failure or lost reply, stop the writer and reopen so queue
+replay finishes. Read from the last confirmed position and compare IDs,
+order and payloads against the proposed sequence. Resume only after an
+exact prefix match, sending just the missing suffix. Stop on a mismatch
+or a failed read. Even zero replies can mean the full group landed.
 
 ### Waiting for a writer to open
 

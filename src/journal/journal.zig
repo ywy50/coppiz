@@ -340,7 +340,28 @@ pub const Node = struct {
         const max_bytes = fold.settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
         if (payload.len > max_bytes) return error.TooLarge;
 
-        const author_seq = self.nextAuthorSeq(fold);
+        const en = try self.signData(journal_id, payload, ttl_ms, self.nextAuthorSeq(fold));
+
+        // 1. Durable local queue (bounded; refuses queue_full, OQ 55).
+        try self.queue.append(&en);
+        errdefer self.queue.remove(journal_id, en.id()) catch {};
+
+        // 2. Slot as leader and append to the store.
+        const sl = try self.slotFor(fold, &en);
+        try self.store.append(journal_id, &sl, &en);
+        try fold.applyData(&self.control, &sl, &en);
+        try self.queue.clear();
+        self.notifyFollowers(journal_id, &sl, &en);
+        return en.id();
+    }
+
+    fn signData(
+        self: *Node,
+        journal_id: [16]u8,
+        payload: []const u8,
+        ttl_ms: u64,
+        author_seq: u64,
+    ) !entry.Entry {
         var en = entry.Entry{
             .kind = .data,
             .journal = journal_id,
@@ -356,17 +377,45 @@ pub const Node = struct {
         };
         en.signature = (try entry.sign(self.keypair, &en)).toBytes();
 
-        // 1. Durable local queue (bounded; refuses queue_full, OQ 55).
-        try self.queue.append(&en);
-        errdefer self.queue.remove(journal_id, en.id()) catch {};
+        return en;
+    }
 
-        // 2. Slot as leader and append to the store.
-        const sl = try self.slotFor(fold, &en);
-        try self.store.append(journal_id, &sl, &en);
-        try fold.applyData(&self.control, &sl, &en);
+    /// Exclusive single-member CLI only. On failure close the node and
+    /// reopen for queue recovery before accepting further input.
+    pub fn appendGroup(
+        self: *Node,
+        jid: [16]u8,
+        payloads: []const []const u8,
+        ids: []entry.Id,
+    ) !void {
+        if (self.control.members.items.len != 1) return error.RequiresSingleMember;
+        const owner = self.leader() orelse return error.NoLeader;
+        if (!std.mem.eql(u8, &owner, &self.member_id)) return error.NotLeader;
+        if (self.store.fsync != .every) return error.RequiresEvery;
+        if (payloads.len == 0 or ids.len != payloads.len) return error.BadGroup;
+        const js = self.journals.get(jid) orelse return error.UnknownJournal;
+        const fold = &js.fold;
+        if (!fold.settings.getBool(schema.keyIndex("journal.allow_append").?))
+            return error.JournalFrozen;
+        const limit = fold.settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
+        const entries = try self.allocator.alloc(entry.Entry, ids.len);
+        defer self.allocator.free(entries);
+        const first = self.nextAuthorSeq(fold);
+        for (payloads, entries, 0..) |payload, *en, i| {
+            if (payload.len > limit) return error.TooLarge;
+            en.* = try self.signData(jid, payload, 0, try std.math.add(u64, first, i));
+        }
+        try self.queue.stageGroup(entries);
+        self.store.fsync = .batched;
+        defer self.store.fsync = .every;
+        for (entries, ids) |*en, *result| {
+            const sl = try self.slotFor(fold, en);
+            try self.store.append(jid, &sl, en);
+            try fold.applyData(&self.control, &sl, en);
+            result.* = en.id();
+        }
+        try self.store.syncHead(jid);
         try self.queue.clear();
-        self.notifyFollowers(journal_id, &sl, &en);
-        return en.id();
     }
 
     /// Creates a journal: a leader-authored `create_journal` entry in the
@@ -2468,4 +2517,32 @@ test "settingsAt reads the settings in force at a slot, not the ones in force no
         @as(?schema.SettingsState, null),
         try node.journalSettingsAt(@as([16]u8, @splat(7)), after_ttl),
     );
+}
+
+test "group recovery skips the slotted prefix and drains the remaining queue in order" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    var jid: [16]u8 = undefined;
+    {
+        const node = try openNode(&env);
+        defer node.deinit();
+        jid = node.journalIdByName("main").?;
+        const entries = [_]entry.Entry{
+            try node.signData(jid, "one", 0, 1),
+            try node.signData(jid, "two", 0, 2),
+            try node.signData(jid, "three", 0, 3),
+        };
+        try node.queue.stageGroup(&entries);
+        const sl = try node.slotFor(&node.journals.get(jid).?.fold, &entries[0]);
+        try node.store.append(jid, &sl, &entries[0]);
+    }
+    for (0..2) |_| {
+        const node = try openNode(&env);
+        defer node.deinit();
+        try std.testing.expectEqual(3, node.head(jid).?.seq);
+        try std.testing.expectEqual(0, node.queue.queued_bytes);
+        try std.testing.expectEqual(4, node.nextAuthorSeq(&node.journals.get(jid).?.fold));
+    }
 }

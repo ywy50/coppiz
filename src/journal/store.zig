@@ -375,6 +375,12 @@ pub const Store = struct {
         jd.head_records_len = 0;
     }
 
+    /// sealHead syncs each closed segment under the batched policy.
+    pub fn syncHead(self: *Store, id: [16]u8) !void {
+        const jd = self.journals.get(id) orelse return error.UnknownJournal;
+        try jd.segments.items[jd.segments.items.len - 1].file.sync(self.io);
+    }
+
     /// Hash the initial file bytes once. Later appends extend the hash from
     /// the bytes written, so capturing a prefix never rescans old records.
     pub fn trackPrefix(self: *Store, id: [16]u8) !void {

@@ -70,6 +70,7 @@ pub fn main(init: std.process.Init) !void {
                     "append.stdin",
                     "append.batch",
                     "append.batch.ready",
+                    "append.batch.group",
                     "append.batch.prefix",
                     "append.batch.read-first",
                     "read.length-prefixed",
@@ -134,7 +135,7 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload TEXT
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload-file PATH|-
         \\  coppiz append-batch --dir DIR --journal NAME --payload-file PATH|-
-        \\                       [--ready [--read-first]] [--prefix]
+        \\                       [--ready [--read-first]] [--prefix] [--group]
         \\  coppiz verify-prefix --dir DIR --journal NAME --token-file PATH|-
         \\  coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
         \\               [--include-stale] [--include-expired]
@@ -448,7 +449,7 @@ fn writeAck(io: std.Io, id: entry.Id) !void {
     try out.interface.flush();
 }
 
-// One local owner for the lifetime of the stream. Each complete frame is a
+// One local owner for the lifetime of the stream. Each ordinary frame is a
 // normal append with its own durability barrier and immediately flushed ID.
 // Never buffer an incomplete payload into the journal or retry a failed write.
 fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
@@ -459,6 +460,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     var ready = false;
     var read_first = false;
     var prefix_mode = false;
+    var group = false;
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
@@ -468,6 +470,8 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
             read_first = true;
         } else if (std.mem.eql(u8, arg, "--prefix") and !prefix_mode) {
             prefix_mode = true;
+        } else if (std.mem.eql(u8, arg, "--group") and !group) {
+            group = true;
         } else {
             const dest = if (std.mem.eql(u8, arg, "--dir"))
                 &dir_arg
@@ -502,6 +506,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
     const settings = node.journalSettings(jid) orelse return error.UnknownJournal;
     const max_bytes = settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
+    if (group and node.store.fsync != .every) return error.RequiresEvery;
     if (prefix_mode) {
         try node.store.trackPrefix(node.control.journal_id);
         try node.store.trackPrefix(jid);
@@ -532,6 +537,10 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         if (n == 0) return;
         if (n != prefix.len) return error.TruncatedBatchHeader;
         const len = std.mem.readInt(u32, &prefix, .big);
+        if (group and len == 0xfffffffe) {
+            try readGroup(gpa, io, &input.interface, node, jid, max_bytes);
+            continue;
+        }
         if (prefix_mode and len == std.math.maxInt(u32)) {
             try writePrefix(gpa, io, node, jid);
             continue;
@@ -545,6 +554,34 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         const id = try node.append(jid, payload, 0);
         try writeAck(io, id);
     }
+}
+
+fn readGroup(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    input: *std.Io.Reader,
+    node: *journal.Node,
+    jid: [16]u8,
+    max_bytes: u64,
+) !void {
+    const count = try input.takeInt(u32, .big);
+    if (count == 0 or count > 1024) return error.BadGroup;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const payloads = try alloc.alloc([]const u8, count);
+    var remaining: usize = 16 * 1024 * 1024;
+    for (payloads) |*payload| {
+        const len = try input.takeInt(u32, .big);
+        if (len > max_bytes or len > remaining) return error.TooLarge;
+        remaining -= len;
+        const bytes = try alloc.alloc(u8, len);
+        try input.readSliceAll(bytes);
+        payload.* = bytes;
+    }
+    const ids = try alloc.alloc(entry.Id, count);
+    try node.appendGroup(jid, payloads, ids);
+    for (ids) |id| try writeAck(io, id);
 }
 
 const Part = journal.store.PrefixSegment;
@@ -2444,4 +2481,36 @@ test "a captured prefix verifies after another append and refuses truncation" {
     try std.testing.expect(failed.code != 0);
     try std.testing.expectEqual(@as(u64, 60), try file.length(tio));
     try std.testing.expect(std.mem.find(u8, failed.out, "VERIFIED") == null);
+}
+
+test "group commit orders replies, permits singles and rejects short groups before writing" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const path = try std.fs.path.join(test_alloc, &.{ bt.dir, "input" });
+    defer test_alloc.free(path);
+    const args = [_][]const u8{
+        "append-batch", "--group", "--dir", bt.dir, "--journal", "main", "--payload-file", path,
+    };
+    const pair = "\xff\xff\xff\xfe\x00\x00\x00\x02";
+    const frame = "\x00\x00\x00\x01x";
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = path, .data = pair ++ frame ++ "\x00" });
+    const bad = try bt.runRaw(&args);
+    defer test_alloc.free(bad.out);
+    try std.testing.expect(bad.code != 0);
+    try std.testing.expectEqualStrings("", bad.out);
+    try std.Io.Dir.cwd().writeFile(tio, .{
+        .sub_path = path,
+        .data = pair ++ frame ++ "\x00\x00\x00\x00" ++ frame,
+    });
+    const result = try bt.run(&args);
+    defer test_alloc.free(result);
+    var lines = std.mem.splitScalar(u8, result, '\n');
+    for ([_][]const u8{ ":1", ":2", ":3" }) |suffix| {
+        try std.testing.expect(std.mem.endsWith(u8, lines.next().?, suffix));
+    }
+    try std.testing.expectEqualStrings("", lines.rest());
+    const history = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
+    defer test_alloc.free(history);
+    try std.testing.expectEqual(3, std.mem.count(u8, history, " data "));
 }

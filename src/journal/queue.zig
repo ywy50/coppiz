@@ -162,6 +162,26 @@ pub const Queue = struct {
         if (self.fsync != .never) try self.file.sync(self.io);
     }
 
+    /// Stage a complete group before any slot is written. A crash after
+    /// this barrier is handled by the same ordered replay as single writes.
+    pub fn stageGroup(self: *Queue, entries: []const entry.Entry) !void {
+        if (self.queued_bytes != 0) return error.PendingEntries;
+        var total: usize = 0;
+        for (entries) |*en| total = try std.math.add(usize, total, recordSize(en));
+        if (total > self.max_bytes) return error.QueueFull;
+        const bytes = try self.allocator.alloc(u8, total);
+        defer self.allocator.free(bytes);
+        var offset: usize = 0;
+        for (entries) |*en| {
+            const size = recordSize(en);
+            encodeRecord(en, bytes[offset..][0..size]);
+            offset += size;
+        }
+        try self.file.writePositionalAll(self.io, bytes, header_len);
+        self.queued_bytes = total;
+        try self.file.sync(self.io);
+    }
+
     /// Iterates the queued entries (for replay at open and after a crash).
     pub fn scan(
         self: *Queue,

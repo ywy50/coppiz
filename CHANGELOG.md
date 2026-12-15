@@ -5,6 +5,16 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-15
+
+### Added
+
+- `append-batch --group` shares queue and journal syncs across up to 1,024
+  frames and 16 MiB of payload. The writer returns ordered IDs only after
+  durability. Discover the option with `append.batch.group`.
+- Ordinary frames keep individual acknowledgements. After a failed group
+  or a lost reply, reopen and compare the recovered prefix before retrying.
+
 ## [0.7.0] - 2026-12-15
 
 ### Added
