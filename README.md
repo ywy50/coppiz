@@ -75,6 +75,32 @@ detail.
 
 ## Using coppiz from another language
 
+Check the installed CLI before opening a journal. Each probe exits with
+status zero and writes only its result to stdout. Help also accepts `-h`
+or `help`. The version is a single SemVer line without a leading `v`.
+
+```sh
+zig-out/bin/coppiz --help
+zig-out/bin/coppiz --version
+zig-out/bin/coppiz --capabilities
+```
+
+The capability probe returns one JSON object. `version` is the same version
+string and `features` is an array of stable, case-sensitive identifiers.
+Ignore unknown fields and feature names. Check membership before writing.
+If discovery fails or the feature is missing, use a regular file instead
+of trying an append and retrying it.
+
+| Feature | CLI behavior |
+| --- | --- |
+| `append.stdin` | `append --payload-file -` reads standard input |
+| `read.length-prefixed` | `read --length-prefixed` writes binary frames |
+| `follow` | `follow` streams new records |
+| `follow.length-prefixed` | `follow --length-prefixed` writes binary frames |
+| `mark-stale` | `mark-stale` can retire an author's entry |
+| `settings.local-journal` | Journal settings can change offline |
+| `status.local` | `status` can read an offline directory |
+
 Append one binary payload from standard input to the quick-start journal.
 Coppiz reads until EOF before acquiring the CLI lock. An empty input appends
 an empty payload. Use `--payload-file ./-` for a file literally named `-`.

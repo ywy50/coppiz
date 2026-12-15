@@ -5,6 +5,18 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
+### Added
+
+- `coppiz --version` and `coppiz version` print the bare semantic version.
+- `coppiz --capabilities` reports a JSON object with `version` and `features`.
+  Check for `append.stdin` before passing `--payload-file -`. Hosts can
+  detect backports without attempting a write.
+- `coppiz --help`, `coppiz -h` and `coppiz help` print usage. All discovery
+  commands exit successfully on stdout without opening a data directory.
+  No storage or wire changes.
+
 ## [0.3.0] - 2026-12-15
 
 ### Fixed

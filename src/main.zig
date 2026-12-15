@@ -51,6 +51,34 @@ pub fn main(init: std.process.Init) !void {
         return error.MissingCommand;
     }
     const cmd = argv.items[1];
+    // Discovery must never acquire a journal lock or perform a trial write.
+    const help = std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h") or
+        std.mem.eql(u8, cmd, "help");
+    const version = std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "version");
+    if (help or version or std.mem.eql(u8, cmd, "--capabilities")) {
+        var buf: [2048]u8 = undefined;
+        var out = std.Io.File.stdout().writer(io, &buf);
+        if (help) {
+            try printUsage(&out.interface);
+        } else if (version) {
+            try out.interface.print("{f}\n", .{coppiz.version});
+        } else {
+            try std.json.Stringify.value(.{
+                .version = std.fmt.comptimePrint("{f}", .{coppiz.version}),
+                .features = &[_][]const u8{
+                    "append.stdin",
+                    "read.length-prefixed",
+                    "follow",
+                    "follow.length-prefixed",
+                    "mark-stale",
+                    "settings.local-journal",
+                    "status.local",
+                },
+            }, .{}, &out.interface);
+            try out.interface.writeByte('\n');
+        }
+        return out.interface.flush();
+    }
     if (std.mem.eql(u8, cmd, "init")) return cmdInit(gpa, io, argv.items[2..]);
     if (std.mem.eql(u8, cmd, "serve")) return cmdServe(gpa, io, argv.items[2..]);
     const args_tail = argv.items[2..];
@@ -88,6 +116,11 @@ fn printUsage(writer: *std.Io.Writer) !void {
     try writer.writeAll(
         \\coppiz — a replicated, append-only store.
         \\
+        \\DISCOVERY
+        \\  coppiz --help           Print usage (also -h or help)
+        \\  coppiz --version        Print the release version (also version)
+        \\  coppiz --capabilities   Print version and supported features as JSON
+        \\
         \\USAGE
         \\  coppiz init --dir DIR [--journal NAME] [--config FILE]
         \\  coppiz serve --dir DIR [--config FILE]
@@ -95,7 +128,7 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload-file PATH|-
         \\  coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
         \\               [--include-stale] [--include-expired]
-        \\             [--length-prefixed] [--limit N]
+        \\               [--length-prefixed] [--limit N]
         \\  coppiz follow --dir DIR --journal NAME [same options as read]
         \\  coppiz mark-stale --dir DIR --journal NAME --id AUTHOR:SEQ
         \\  coppiz head --dir DIR --journal NAME
@@ -1983,4 +2016,37 @@ test "payload-file reads a binary pipe to EOF and preserves empty regular files"
     const read = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
     defer test_alloc.free(read);
     try std.testing.expect(std.mem.endsWith(u8, read, " data \n"));
+}
+
+test "hosts can probe version, usage and capabilities without a journal" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    const version = try std.fmt.allocPrint(test_alloc, "{f}", .{coppiz.version});
+    defer test_alloc.free(version);
+    for ([_][]const u8{ "--version", "version" }) |arg| {
+        const out = try bt.run(&.{arg});
+        defer test_alloc.free(out);
+        try std.testing.expectEqual(version.len + 1, out.len);
+        try std.testing.expectEqualStrings(version, out[0..version.len]);
+        try std.testing.expectEqual(@as(u8, '\n'), out[version.len]);
+    }
+    for ([_][]const u8{ "--help", "-h", "help" }) |arg| {
+        const out = try bt.run(&.{arg});
+        defer test_alloc.free(out);
+        try std.testing.expect(std.mem.find(u8, out, "coppiz --capabilities") != null);
+        try std.testing.expect(std.mem.find(u8, out, " --payload-file PATH|-\n") != null);
+    }
+    const out = try bt.run(&.{"--capabilities"});
+    defer test_alloc.free(out);
+    const parsed = try std.json.parseFromSlice(struct {
+        version: []const u8,
+        features: []const []const u8,
+    }, test_alloc, out, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(version, parsed.value.version);
+    for ([_][]const u8{ "append.stdin", "read.length-prefixed" }) |required| {
+        for (parsed.value.features) |feature| {
+            if (std.mem.eql(u8, required, feature)) break;
+        } else return error.MissingCapability;
+    }
 }

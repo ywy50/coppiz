@@ -8,9 +8,9 @@ dated `CHANGELOG.md` section exist for the same commit.
 `build.zig.zon` is the single source of truth for the program version.
 `build.zig` reads it and hands the raw value to the library, which parses it
 into `coppiz.version` (`src/root.zig`) and fails the build for values that are
-not valid Semantic Versioning; the node binary imports the library
-(`src/main.zig`), so the value is reachable from it - there is no startup
-banner and no `--version` flag yet.
+not valid Semantic Versioning. The node prints that same version with
+`coppiz --version` or `coppiz version` as a single SemVer line with no
+prefix. The Git tag adds the leading `v`. There is no startup banner.
 
 ## Compatibility contract
 
