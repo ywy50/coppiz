@@ -13,8 +13,11 @@
 //!                 (--payload TEXT | --payload-file PATH)
 //!   coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
 //!               [--include-stale] [--include-expired]
+//!              [--length-prefixed] [--limit N]
+//!   coppiz follow --dir DIR --journal NAME [same options as read]
+//!   coppiz mark-stale --dir DIR --journal NAME --id AUTHOR:SEQ
 //!   coppiz head --dir DIR --journal NAME
-//!   coppiz status --dir DIR
+//!   coppiz status --dir DIR [--served]
 //!   coppiz members --dir DIR
 //!   coppiz doctor --dir DIR
 //!   coppiz settings schema
@@ -50,8 +53,13 @@ pub fn main(init: std.process.Init) !void {
     const cmd = argv.items[1];
     if (std.mem.eql(u8, cmd, "init")) return cmdInit(gpa, io, argv.items[2..]);
     if (std.mem.eql(u8, cmd, "serve")) return cmdServe(gpa, io, argv.items[2..]);
+    const args_tail = argv.items[2..];
+    if (std.mem.eql(u8, cmd, "follow")) return cmdRead(gpa, io, args_tail, true);
+    if (std.mem.eql(u8, cmd, "read")) return cmdRead(gpa, io, args_tail, false);
+    const guard = if (getArg(args_tail, "--dir")) |path| try cliLock(io, path) else null;
+    defer if (guard) |file| file.close(io);
     if (std.mem.eql(u8, cmd, "append")) return cmdAppend(gpa, io, argv.items[2..]);
-    if (std.mem.eql(u8, cmd, "read")) return cmdRead(gpa, io, argv.items[2..]);
+    if (std.mem.eql(u8, cmd, "mark-stale")) return cmdMarkStale(gpa, io, args_tail);
     if (std.mem.eql(u8, cmd, "head")) return cmdHead(gpa, io, argv.items[2..]);
     if (std.mem.eql(u8, cmd, "status")) return cmdStatus(gpa, io, argv.items[2..]);
     if (std.mem.eql(u8, cmd, "members")) return cmdMembers(gpa, io, argv.items[2..]);
@@ -61,6 +69,17 @@ pub fn main(init: std.process.Init) !void {
     var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buf);
     try printUsage(&stderr_writer.interface);
     return error.UnknownCommand;
+}
+
+// Serialize temporary CLI owners. A busy store lock then means a long-lived
+// owner, not another read or append racing us to open the directory.
+fn cliLock(io: std.Io, path: []const u8) !std.Io.File {
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    const file = try dir.createFile(io, "CLI.LOCK", .{ .truncate = false });
+    errdefer file.close(io);
+    try file.lock(io, .exclusive);
+    return file;
 }
 
 var stderr_buf: [256]u8 = undefined;
@@ -76,8 +95,11 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload-file PATH
         \\  coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
         \\               [--include-stale] [--include-expired]
+        \\             [--length-prefixed] [--limit N]
+        \\  coppiz follow --dir DIR --journal NAME [same options as read]
+        \\  coppiz mark-stale --dir DIR --journal NAME --id AUTHOR:SEQ
         \\  coppiz head --dir DIR --journal NAME
-        \\  coppiz status --dir DIR
+        \\  coppiz status --dir DIR [--served]
         \\  coppiz members --dir DIR
         \\  coppiz doctor --dir DIR
         \\  coppiz settings schema
@@ -347,6 +369,7 @@ fn cmdAppend(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
         try readFile(gpa, io, path)
     else
         return error.MissingPayload;
+    defer if (getArg(argv, "--payload") == null) gpa.free(payload);
     const ttl: u64 = if (getArg(argv, "--ttl")) |t|
         std.fmt.parseInt(u64, t, 10) catch return error.BadTtl
     else
@@ -363,6 +386,9 @@ fn cmdAppend(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
     };
     defer node.deinit();
     const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
+    const settings = node.journalSettings(jid) orelse return error.UnknownJournal;
+    const enforce = settings.getEnum(schema.keyIndex("ttl.enforce").?);
+    if (ttl != 0 and std.mem.eql(u8, enforce, "off")) return error.TtlDisabled;
     const id = try node.append(jid, payload, ttl);
     var buf: [128]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "{x}:{d}\n", .{ id.author, id.author_seq });
@@ -381,7 +407,7 @@ fn appendViaWire(
 ) !void {
     var session = try wireHello(gpa, io, dir);
     defer session.client.deinit();
-    const reply = try session.client.append(name, payload, ttl);
+    const reply = try session.client.appendChecked(name, payload, ttl);
     if (reply.refusal.len > 0) {
         var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buf);
         try stderr_writer.interface.print("coppiz: {s}\n", .{reply.refusal});
@@ -397,7 +423,7 @@ fn appendViaWire(
 
 // -- read / head -----------------------------------------------------------
 
-fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
+fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow: bool) !void {
     const dir = getArg(argv, "--dir") orelse return error.MissingDir;
     const from: ?slot.Position = if (getArg(argv, "--from")) |pos| blk: {
         var parts = std.mem.splitScalar(u8, pos, ':');
@@ -414,54 +440,102 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
 
     var out_buf: [4096]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writer(io, &out_buf);
-    const writer = &stdout_writer.interface;
+    var records = Records{
+        .writer = &stdout_writer.interface,
+        .framed = hasFlag(argv, "--length-prefixed"),
+        .next = from,
+        .remaining = if (getArg(argv, "--limit")) |n|
+            try std.fmt.parseInt(u64, n, 10)
+        else
+            std.math.maxInt(u64),
+    };
+    while (records.remaining != 0) {
+        records.scan(gpa, io, dir, name, include_stale, include_expired) catch |err| {
+            if (err != error.LimitReached) return err;
+        };
+        try records.writer.flush();
+        if (!follow or records.remaining == 0) return;
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+}
 
+const Records = struct {
+    writer: *std.Io.Writer,
+    framed: bool,
+    next: ?slot.Position,
+    remaining: u64,
+
+    fn scan(
+        self: *Records,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        dir: []const u8,
+        name: []const u8,
+        stale: bool,
+        expired: bool,
+    ) !void {
+        const guard = try cliLock(io, dir);
+        defer guard.close(io);
+        const node = openNode(gpa, io, dir) catch |err| switch (err) {
+            error.AlreadyOpen => {
+                var session = try wireHello(gpa, io, dir);
+                defer session.client.deinit();
+                return session.client.read(name, self.next, stale, expired, self, emit);
+            },
+            else => return err,
+        };
+        defer node.deinit();
+        const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
+        try node.readRange(jid, self.next, null, stale, expired, self, emit);
+    }
+
+    fn emit(self: *Records, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+        var buf: [256]u8 = undefined;
+        var header = std.Io.Writer.fixed(&buf);
+        try header.print("{f} ", .{sl.position()});
+        const payload = if (en) |e| blk: {
+            try header.print("{x}:{d} {s} ", .{ e.author, e.author_seq, e.kind.name() });
+            break :blk e.payload;
+        } else "(removed)";
+        if (self.framed) {
+            const len = std.math.cast(u32, header.end + payload.len) orelse
+                return error.RecordTooLarge;
+            try self.writer.writeInt(u32, len, .big);
+        }
+        try self.writer.writeAll(header.buffered());
+        try self.writer.writeAll(payload);
+        if (!self.framed) try self.writer.writeByte('\n');
+        self.next = .{ .epoch = sl.epoch, .seq = sl.seq +| 1 };
+        self.remaining -= 1;
+        if (self.remaining == 0) return error.LimitReached;
+    }
+};
+
+fn cmdMarkStale(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
+    const dir = getArg(argv, "--dir") orelse return error.MissingDir;
+    const name = getArg(argv, "--journal") orelse return error.MissingJournal;
+    const id = getArg(argv, "--id") orelse return error.MissingId;
+    if (id.len < 34 or id[32] != ':') return error.BadId;
+    const target = entry.Id{
+        .author = parseHexId(id[0..32]) orelse return error.BadId,
+        .author_seq = std.fmt.parseInt(u64, id[33..], 10) catch return error.BadId,
+    };
     const node = openNode(gpa, io, dir) catch |err| switch (err) {
         error.AlreadyOpen => {
-            try readViaWire(gpa, io, dir, name, from, include_stale, include_expired, writer);
-            try stdout_writer.interface.flush();
+            var session = try wireHello(gpa, io, dir);
+            defer session.client.deinit();
+            const ack = try session.client.markStale(name, target);
+            if (ack.refusal.len != 0) {
+                std.debug.print("coppiz: {s}\n", .{ack.refusal});
+                return error.Refused;
+            }
             return;
         },
         else => return err,
     };
     defer node.deinit();
     const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
-    try node.readRange(jid, from, null, include_stale, include_expired, writer, struct {
-        fn cb(w: *std.Io.Writer, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-            try printRecord(w, sl, en);
-        }
-    }.cb);
-    try stdout_writer.interface.flush();
-}
-
-fn readViaWire(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    dir: []const u8,
-    name: []const u8,
-    from: ?slot.Position,
-    include_stale: bool,
-    include_expired: bool,
-    writer: *std.Io.Writer,
-) !void {
-    var session = try wireHello(gpa, io, dir);
-    defer session.client.deinit();
-    try session.client.read(name, from, include_stale, include_expired, writer, struct {
-        fn cb(w: *std.Io.Writer, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-            try printRecord(w, sl, en);
-        }
-    }.cb);
-}
-
-fn printRecord(w: *std.Io.Writer, sl: *const slot.Slot, en: ?*const entry.Entry) !void {
-    try w.print("{f} ", .{sl.position()});
-    if (en) |e| {
-        try w.print("{x}:{d} {s} ", .{ e.author, e.author_seq, e.kind.name() });
-        try w.writeAll(e.payload);
-    } else {
-        try w.writeAll("(removed)");
-    }
-    try w.writeByte('\n');
+    try node.markStale(jid, target);
 }
 
 fn cmdHead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
@@ -507,6 +581,19 @@ fn headViaWire(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, name: []cons
 
 fn cmdStatus(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const dir = getArg(argv, "--dir") orelse return error.MissingDir;
+    if (!hasFlag(argv, "--served")) {
+        const local = openNode(gpa, io, dir) catch |err| switch (err) {
+            error.AlreadyOpen => null,
+            else => return err,
+        };
+        if (local) |node| {
+            defer node.deinit();
+            const epoch = node.control.epoch orelse return error.NoEpoch;
+            var out = std.Io.File.stdout().writer(io, &stderr_buf);
+            try out.interface.print("epoch {d}\nleader {x}\n", .{ epoch.number, epoch.leader });
+            return out.interface.flush();
+        }
+    }
     var session = try wireHello(gpa, io, dir);
     defer session.client.deinit();
     const ack = session.ack;
@@ -785,6 +872,19 @@ fn cmdSettingsSet(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     const parsed = try config.parseValue(gpa, key, value_text);
     defer parsed.deinit(gpa);
     const change = [_]validate.Change{.{ .key = key, .value = parsed }};
+    // Journal settings use the same scope and fold as the embedded API.
+    // Cluster changes still require the live leader's handover logic.
+    if (!std.mem.eql(u8, name, "__cluster__")) {
+        const local = openNode(gpa, io, dir) catch |err| switch (err) {
+            error.AlreadyOpen => null,
+            else => return err,
+        };
+        if (local) |node| {
+            defer node.deinit();
+            const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
+            return node.changeSettings(jid, &change);
+        }
+    }
     const changes_len = settings_fold.changesLen(&change);
     const changes_buf = try gpa.alloc(u8, changes_len);
     defer gpa.free(changes_buf);
@@ -1322,7 +1422,7 @@ fn writeToml(
 fn waitStatus(bt: *BinTest, needle: []const u8) !void {
     const deadline = std.Io.Timestamp.now(tio, .real).toMilliseconds() + 30_000;
     while (std.Io.Timestamp.now(tio, .real).toMilliseconds() < deadline) {
-        const res = bt.runRaw(&.{ "status", "--dir", bt.dir }) catch {
+        const res = bt.runRaw(&.{ "status", "--dir", bt.dir, "--served" }) catch {
             std.Io.sleep(tio, std.Io.Duration.fromMilliseconds(150), .awake) catch {};
             continue;
         };
@@ -1364,7 +1464,7 @@ fn leaderHex(bt: *BinTest) ![]u8 {
     // 2026-08-28-sweep3-leaderhex-flaky-status). Poll it like waitStatus.
     const deadline = std.Io.Timestamp.now(tio, .real).toMilliseconds() + 10_000;
     while (std.Io.Timestamp.now(tio, .real).toMilliseconds() < deadline) {
-        const res = bt.runRaw(&.{ "status", "--dir", bt.dir }) catch {
+        const res = bt.runRaw(&.{ "status", "--dir", bt.dir, "--served" }) catch {
             std.Io.sleep(tio, std.Io.Duration.fromMilliseconds(150), .awake) catch {};
             continue;
         };
@@ -1735,4 +1835,85 @@ test "a [[peers]] entry with neither address nor key is refused, and a bad key n
         splitPeers(test_alloc, &short_key, &allowlist, &seeds, &bad),
     );
     try std.testing.expectEqual(@as(usize, 1), bad);
+}
+
+test "offline status, framed records and bounded follow" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const status = try bt.run(&.{ "status", "--dir", bt.dir });
+    defer test_alloc.free(status);
+    try std.testing.expect(std.mem.startsWith(u8, status, "epoch 1\nleader "));
+    for ([_][]const u8{ "before", "a\nb" }) |payload| {
+        test_alloc.free(try bt.run(&.{
+            "append", "--dir", bt.dir, "--journal", "main", "--payload", payload,
+        }));
+    }
+    for ([_][]const u8{ "read", "follow" }) |cmd| {
+        const out = try bt.run(&.{
+            cmd,                 "--dir",   bt.dir, "--journal", "main", "--from", "1:2",
+            "--length-prefixed", "--limit", "1",
+        });
+        defer test_alloc.free(out);
+        try std.testing.expect(out.len > 4);
+        try std.testing.expectEqual(out.len - 4, std.mem.readInt(u32, out[0..4], .big));
+        try std.testing.expect(std.mem.startsWith(u8, out[4..], "1:2 "));
+        try std.testing.expect(std.mem.endsWith(u8, out, " a\nb"));
+    }
+}
+
+fn checkRetention(bt: *BinTest) !void {
+    const rejected = try bt.runRaw(&.{
+        "append", "--dir", bt.dir, "--journal", "main", "--ttl", "5", "--payload", "ignored",
+    });
+    defer test_alloc.free(rejected.out);
+    try std.testing.expect(rejected.code != 0);
+    const id = try bt.run(&.{
+        "append", "--dir", bt.dir, "--journal", "main", "--ttl", "0", "--payload", "retire",
+    });
+    defer test_alloc.free(id);
+    const mark = [_][]const u8{
+        "mark-stale", "--dir", bt.dir, "--journal", "main", "--id", std.mem.trimEnd(u8, id, "\n"),
+    };
+    const disabled = try bt.runRaw(&mark);
+    defer test_alloc.free(disabled.out);
+    try std.testing.expect(disabled.code != 0);
+    test_alloc.free(try bt.run(&.{
+        "settings", "set",           "--dir",   bt.dir,   "--journal", "main",
+        "--key",    "stale.enforce", "--value", "author",
+    }));
+    test_alloc.free(try bt.run(&mark));
+    const read = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
+    defer test_alloc.free(read);
+    try std.testing.expect(std.mem.find(u8, read, "retire") == null);
+    try std.testing.expect(std.mem.find(u8, read, "ignored") == null);
+    const history = try bt.run(&.{
+        "read", "--dir", bt.dir, "--journal", "main", "--include-stale", "--length-prefixed",
+    });
+    defer test_alloc.free(history);
+    try std.testing.expect(std.mem.find(u8, history, "retire") != null);
+    test_alloc.free(try bt.run(&.{
+        "settings", "set",         "--dir",   bt.dir,      "--journal", "main",
+        "--key",    "ttl.enforce", "--value", "per_entry",
+    }));
+    test_alloc.free(try bt.run(&.{
+        "append", "--dir", bt.dir, "--journal", "main", "--ttl", "5", "--payload", "expires",
+    }));
+}
+
+test "retention controls work offline and while serving" {
+    for ([_]bool{ false, true }) |serve| {
+        var bt = try BinTest.init();
+        defer bt.deinit();
+        test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+        if (serve) {
+            const addr = try testAddr(15);
+            defer test_alloc.free(addr);
+            try writeToml(&bt, addr, &.{}, "open");
+            const proc = ServingProc{ .child = try bt.spawn(&.{ "serve", "--dir", bt.dir }) };
+            defer proc.stop();
+            try waitStatus(&bt, "epoch 1");
+            try checkRetention(&bt);
+        } else try checkRetention(&bt);
+    }
 }

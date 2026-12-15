@@ -12,6 +12,7 @@
 //! plus an entry (or a slot alone after compaction).
 
 const std = @import("std");
+const chain = @import("../journal/chain.zig");
 const entry = @import("../journal/entry.zig");
 const slot = @import("../journal/slot.zig");
 const segment = @import("../journal/segment.zig");
@@ -48,12 +49,16 @@ pub const Kind = enum(u8) {
     /// with a `members_page` from its control fold.
     members_req = 15,
     members_page = 16,
+    checked_append = 17,
+    mark_stale = 18,
 
     pub fn name(self: Kind) []const u8 {
         return switch (self) {
             .hello => "hello",
             .hello_ack => "hello_ack",
             .append => "append",
+            .checked_append => "checked_append",
+            .mark_stale => "mark_stale",
             .ack => "ack",
             .forward => "forward",
             .slot => "slot",
@@ -731,10 +736,30 @@ pub fn decodeMembersPage(
 
 // -- the message union ------------------------------------------------------
 
+/// The journal name occupies the bytes before the fixed-size stale payload.
+pub const MarkStale = struct {
+    journal: []const u8,
+    target: entry.Id,
+
+    fn encode(self: MarkStale, out: []u8) void {
+        @memcpy(out[0..self.journal.len], self.journal);
+        chain.encodeStalePayload(.{ .target = self.target }, out[self.journal.len..][0..24]);
+    }
+
+    fn decodeBody(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!MarkStale {
+        if (bytes.len < 24 or bytes.len - 24 > std.math.maxInt(u16)) return error.InvalidLength;
+        const end = bytes.len - 24;
+        const stale = try chain.decodeStalePayload(bytes[end..]);
+        return .{ .journal = try allocator.dupe(u8, bytes[0..end]), .target = stale.target };
+    }
+};
+
 pub const Message = union(enum) {
     hello: Hello,
     hello_ack: HelloAck,
     append: Append,
+    checked_append: Append,
+    mark_stale: MarkStale,
     ack: Ack,
     forward: Forward,
     slot: SlotMsg,
@@ -754,6 +779,8 @@ pub const Message = union(enum) {
             .hello => .hello,
             .hello_ack => .hello_ack,
             .append => .append,
+            .checked_append => .checked_append,
+            .mark_stale => .mark_stale,
             .ack => .ack,
             .forward => .forward,
             .slot => .slot,
@@ -775,7 +802,8 @@ pub const Message = union(enum) {
         switch (self.*) {
             .hello => |v| allocator.free(v.address),
             .hello_ack => |v| allocator.free(v.address),
-            .append => |v| {
+            .mark_stale => |v| allocator.free(v.journal),
+            .append, .checked_append => |v| {
                 allocator.free(v.journal);
                 allocator.free(v.payload);
             },
@@ -814,7 +842,8 @@ pub fn encodedLen(m: Message) usize {
     const payload: usize = switch (m) {
         .hello => |v| helloLen(v),
         .hello_ack => |v| helloAckLen(v),
-        .append => |v| appendLen(v),
+        .mark_stale => |v| v.journal.len + 24,
+        .append, .checked_append => |v| appendLen(v),
         .ack => |v| ackLen(v),
         .forward => |v| forwardLen(v),
         .slot => |v| 1 + 4 + segment.recordSize(&v.sl, &v.en.?),
@@ -840,7 +869,8 @@ pub fn encode(m: Message, buf: []u8) void {
     switch (m) {
         .hello => |v| encodeHello(v, out),
         .hello_ack => |v| encodeHelloAck(v, out),
-        .append => |v| encodeAppend(v, out),
+        .mark_stale => |v| v.encode(out),
+        .append, .checked_append => |v| encodeAppend(v, out),
         .ack => |v| encodeAck(v, out),
         .forward => |v| encodeForward(v, out),
         .slot => |v| if (v.record.len > 0)
@@ -867,7 +897,7 @@ pub fn decode(allocator: std.mem.Allocator, body: []const u8) DecodeError!Messag
     if (body[0] != version) return error.BadVersion;
     const kind_int = body[1];
     if (kind_int < @backingInt(Kind.hello) or
-        kind_int > @backingInt(Kind.members_page))
+        kind_int > @backingInt(Kind.mark_stale))
     {
         return error.UnknownKind;
     }
@@ -876,6 +906,8 @@ pub fn decode(allocator: std.mem.Allocator, body: []const u8) DecodeError!Messag
     return switch (kind) {
         .hello => .{ .hello = try decodeHello(allocator, payload) },
         .hello_ack => .{ .hello_ack = try decodeHelloAck(allocator, payload) },
+        .mark_stale => .{ .mark_stale = try MarkStale.decodeBody(allocator, payload) },
+        .checked_append => .{ .checked_append = try decodeAppend(allocator, payload) },
         .append => .{ .append = try decodeAppend(allocator, payload) },
         .ack => .{ .ack = try decodeAck(allocator, payload) },
         .forward => .{ .forward = try decodeForward(allocator, payload) },
@@ -1231,7 +1263,7 @@ test "bad versions, kinds and lengths are refused by name" {
 
     var bad_kind = try test_alloc.dupe(u8, buf);
     defer test_alloc.free(bad_kind);
-    bad_kind[1] = @backingInt(Kind.members_page) + 1;
+    bad_kind[1] = @backingInt(Kind.mark_stale) + 1;
     try std.testing.expectError(error.UnknownKind, decode(test_alloc, bad_kind));
 
     var zero_kind = try test_alloc.dupe(u8, buf);
@@ -1385,4 +1417,23 @@ test "a decoder that fails part-way frees what it had already taken" {
         // Not vacuous: the first allocation really happened.
         try std.testing.expectEqual(@as(usize, 1), failing.allocations);
     }
+}
+
+test "operator retention requests preserve their kind and validate the target length" {
+    const id = entry.Id{ .author = @splat(42), .author_seq = 123 };
+    var mark = try roundTrip(.{ .mark_stale = .{ .journal = "main", .target = id } });
+    defer mark.deinit(test_alloc);
+    try std.testing.expectEqualStrings("main", mark.mark_stale.journal);
+    try std.testing.expectEqualDeep(id, mark.mark_stale.target);
+    try std.testing.expectError(error.InvalidLength, decode(test_alloc, &.{
+        version, @backingInt(Kind.mark_stale), 0,
+    }));
+    var checked = try roundTrip(.{ .checked_append = .{
+        .journal = "main",
+        .payload = "a\nb",
+        .ttl_ms = 5,
+    } });
+    defer checked.deinit(test_alloc);
+    try std.testing.expectEqualStrings("a\nb", checked.checked_append.payload);
+    try std.testing.expectEqual(@as(u64, 5), checked.checked_append.ttl_ms);
 }

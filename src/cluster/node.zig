@@ -1113,6 +1113,8 @@ pub const ClusterNode = struct {
             .hello => |h| try self.onHello(conn_id, h),
             .hello_ack => |a| try self.onHelloAck(conn_id, a),
             .append => |a| try self.onAppend(conn_id, a),
+            .checked_append => |a| try self.onCheckedAppend(conn_id, a),
+            .mark_stale => |m| try self.onMarkStale(conn_id, m),
             .forward => |f| try self.onForward(conn_id, f),
             .slot => |m| try self.onSlot(conn_id, m),
             .sync_req => |r| try self.onSyncReq(conn_id, r),
@@ -1136,6 +1138,7 @@ pub const ClusterNode = struct {
         return switch (kind) {
             .hello => true,
             .hello_ack => outbound,
+            .checked_append, .mark_stale => role == .operator,
             .append, .read_req, .settings, .members_req => role == .operator,
             .forward, .slot, .sync_req, .sync_page, .heartbeat => role == .member,
             .merge_offer, .merge_ack => role == .member,
@@ -2033,6 +2036,31 @@ pub const ClusterNode = struct {
             return;
         };
         completeLocalRead(completion, self.io, null);
+    }
+
+    fn onCheckedAppend(self: *ClusterNode, conn_id: u64, a: message.Append) !void {
+        const jid = self.node.journalIdByName(a.journal) orelse
+            return self.ackClient(conn_id, null, "unknown_journal");
+        const settings = self.node.journalSettings(jid) orelse
+            return self.ackClient(conn_id, null, "unknown_journal");
+        const enforce = settings.getEnum(schema.keyIndex("ttl.enforce").?);
+        if (a.ttl_ms != 0 and std.mem.eql(u8, enforce, "off"))
+            return self.ackClient(conn_id, null, "ttl_disabled");
+        return self.onAppend(conn_id, a);
+    }
+
+    fn onMarkStale(self: *ClusterNode, conn_id: u64, m: message.MarkStale) !void {
+        const jid = self.node.journalIdByName(m.journal) orelse
+            return self.ackClient(conn_id, null, "unknown_journal");
+        const js = self.node.journals.get(jid) orelse
+            return self.ackClient(conn_id, null, "unknown_journal");
+        if (!self.isLeader()) return self.ackClient(conn_id, null, "not_leader");
+        if (try self.electsNobody()) return self.ackClient(conn_id, null, no_leader_refusal);
+        var buf: [24]u8 = undefined;
+        chain.encodeStalePayload(.{ .target = m.target }, &buf);
+        const authored = self.authorControlFold(&js.fold, .stale, &buf) catch |err|
+            return self.ackClient(conn_id, null, clientRefusalName(err));
+        try self.ackClient(conn_id, .{ .journal = jid, .id = authored.id }, "");
     }
 
     fn onAppend(self: *ClusterNode, conn_id: u64, a: message.Append) !void {

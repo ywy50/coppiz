@@ -212,8 +212,34 @@ pub const Client = struct {
             .payload = payload,
             .ttl_ms = ttl_ms,
         } });
-        const reply = try self.recvMessage();
-        return switch (reply) {
+        return self.receiveAck();
+    }
+
+    /// CLI writes opt into refusing a TTL when enforcement is disabled.
+    pub fn appendChecked(
+        self: *Client,
+        name: []const u8,
+        payload: []const u8,
+        ttl: u64,
+    ) !message.Ack {
+        if (ttl == 0) return self.append(name, payload, ttl);
+        try checkJournalName(name);
+        try self.send(.{ .checked_append = .{
+            .journal = name,
+            .payload = payload,
+            .ttl_ms = ttl,
+        } });
+        return self.receiveAck();
+    }
+
+    pub fn markStale(self: *Client, name: []const u8, target: entry.Id) !message.Ack {
+        try checkJournalName(name);
+        try self.send(.{ .mark_stale = .{ .journal = name, .target = target } });
+        return self.receiveAck();
+    }
+
+    fn receiveAck(self: *Client) !message.Ack {
+        return switch (try self.recvMessage()) {
             .ack => |a| a,
             else => error.ProtocolError,
         };
@@ -289,11 +315,7 @@ pub const Client = struct {
             .journal = journal_name,
             .changes = changes,
         } });
-        const reply = try self.recvMessage();
-        return switch (reply) {
-            .ack => |a| a,
-            else => error.ProtocolError,
-        };
+        return self.receiveAck();
     }
 };
 
