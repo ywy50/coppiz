@@ -10,7 +10,7 @@
 //!   coppiz init --dir DIR [--journal NAME] [--config FILE]
 //!   coppiz serve --dir DIR [--config FILE]
 //!   coppiz append --dir DIR --journal NAME [--ttl MS]
-//!                 (--payload TEXT | --payload-file PATH)
+//!                 (--payload TEXT | --payload-file PATH|-)
 //!   coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
 //!               [--include-stale] [--include-expired]
 //!              [--length-prefixed] [--limit N]
@@ -56,9 +56,9 @@ pub fn main(init: std.process.Init) !void {
     const args_tail = argv.items[2..];
     if (std.mem.eql(u8, cmd, "follow")) return cmdRead(gpa, io, args_tail, true);
     if (std.mem.eql(u8, cmd, "read")) return cmdRead(gpa, io, args_tail, false);
+    if (std.mem.eql(u8, cmd, "append")) return cmdAppend(gpa, io, args_tail);
     const guard = if (getArg(args_tail, "--dir")) |path| try cliLock(io, path) else null;
     defer if (guard) |file| file.close(io);
-    if (std.mem.eql(u8, cmd, "append")) return cmdAppend(gpa, io, argv.items[2..]);
     if (std.mem.eql(u8, cmd, "mark-stale")) return cmdMarkStale(gpa, io, args_tail);
     if (std.mem.eql(u8, cmd, "head")) return cmdHead(gpa, io, argv.items[2..]);
     if (std.mem.eql(u8, cmd, "status")) return cmdStatus(gpa, io, argv.items[2..]);
@@ -92,7 +92,7 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\  coppiz init --dir DIR [--journal NAME] [--config FILE]
         \\  coppiz serve --dir DIR [--config FILE]
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload TEXT
-        \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload-file PATH
+        \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload-file PATH|-
         \\  coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
         \\               [--include-stale] [--include-expired]
         \\             [--length-prefixed] [--limit N]
@@ -375,6 +375,11 @@ fn cmdAppend(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
     else
         0;
     const name = getArg(argv, "--journal") orelse return error.MissingJournal;
+
+    // Drain the input before taking the CLI lock. The producer may itself
+    // need to read this directory before it can finish writing to the pipe.
+    const guard = try cliLock(io, dir);
+    defer guard.close(io);
 
     // Local when the node is not serving; over the wire otherwise.
     const node = openNode(gpa, io, dir) catch |err| switch (err) {
@@ -971,14 +976,20 @@ fn parseHexId(text: []const u8) ?[16]u8 {
 }
 
 fn readFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    const len = try file.length(io);
-    const buf = try gpa.alloc(u8, @intCast(len));
-    errdefer gpa.free(buf);
-    const n = try file.readPositionalAll(io, buf, 0);
-    if (n != buf.len) return error.Truncated;
-    return buf;
+    const stdin = std.mem.eql(u8, path, "-");
+    const file = if (stdin) std.Io.File.stdin() else try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer if (!stdin) file.close(io);
+
+    // A pipe reports length zero regardless of its contents. Read to EOF
+    // with a hard ceiling even before we know the journal's tighter limit.
+    var buf: [8192]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    const limit: std.Io.Limit = .limited(net.framing.max_body_bytes);
+    return reader.interface.allocRemaining(gpa, limit) catch |err| switch (err) {
+        error.StreamTooLong => error.TooLarge,
+        error.ReadFailed => reader.err orelse error.ReadFailed,
+        else => err,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1936,4 +1947,40 @@ test "retention controls work offline and while serving" {
             try checkRetention(&bt);
         } else try checkRetention(&bt);
     }
+}
+
+test "payload-file reads a binary pipe to EOF and preserves empty regular files" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const payload = "stdin test\x00\nend";
+    for ([_][]const u8{ "/dev/stdin", "-" }) |path| {
+        if (@import("builtin").os.tag == .windows and path[0] == '/') continue;
+        var child = try std.process.spawn(tio, .{
+            .argv = &.{
+                "zig-out/bin/coppiz", "append", "--dir",          bt.dir,
+                "--journal",          "main",   "--payload-file", path,
+            },
+            .stdin = .pipe,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer child.kill(tio);
+        try child.stdin.?.writeStreamingAll(tio, payload);
+        child.stdin.?.close(tio);
+        child.stdin = null;
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(tio));
+        const read = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
+        defer test_alloc.free(read);
+        try std.testing.expect(std.mem.endsWith(u8, read, payload ++ "\n"));
+    }
+    const empty = try std.fs.path.join(test_alloc, &.{ bt.dir, "empty" });
+    defer test_alloc.free(empty);
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = empty, .data = "" });
+    test_alloc.free(try bt.run(&.{
+        "append", "--dir", bt.dir, "--journal", "main", "--payload-file", empty,
+    }));
+    const read = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
+    defer test_alloc.free(read);
+    try std.testing.expect(std.mem.endsWith(u8, read, " data \n"));
 }

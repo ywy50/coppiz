@@ -5,6 +5,23 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+### Fixed
+
+- `append --payload-file` now reads to EOF. Pipes and FIFOs previously
+  reported length zero and could produce an acknowledged empty record.
+  Input errors and oversized streams fail before append. Empty files and
+  empty streams remain valid. The CLI waits for input outside the journal
+  lock so the producer can read the same journal.
+
+### Changed
+
+- **Breaking CLI change**. `--payload-file -` now reads standard input.
+  Use `--payload-file ./-` for a file literally named `-`. No storage or
+  wire changes. Existing empty entries cannot be reconstructed from the
+  journal. Replay affected events from the original source if available.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

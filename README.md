@@ -75,6 +75,14 @@ detail.
 
 ## Using coppiz from another language
 
+Append one binary payload from standard input to the quick-start journal.
+Coppiz reads until EOF before acquiring the CLI lock. An empty input appends
+an empty payload. Use `--payload-file ./-` for a file literally named `-`.
+
+```sh
+printf 'first line\nsecond line' | zig-out/bin/coppiz append --dir ./data --journal main --payload-file -
+```
+
 For short commands, use one data directory per node. Concurrent CLI calls
 take turns through `CLI.LOCK`. The store still has one owner. Leave both lock
 files in place. If `serve` holds the store, commands use its configured
