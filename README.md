@@ -73,6 +73,74 @@ four host shapes are `examples/`, built and tested by `zig build examples`.
 Read the design, in order, with `cat docs/README.md`. Everything below is
 detail.
 
+## Using coppiz from another language
+
+For short commands, use one data directory per node. Concurrent CLI calls
+take turns through `CLI.LOCK`. The store still has one owner. Leave both lock
+files in place. If `serve` holds the store, commands use its configured
+operator connection. `status` works offline. Use `status --served` when
+checking that a server is ready.
+
+To stream the journal created in the quick start, run the following command.
+It starts at the beginning, prints existing records, and then checks for new
+ones every 100 ms. It closes the node between scans so a local writer can run.
+Interrupt it to stop, or pass `--limit N` to exit after N records.
+
+```sh
+zig-out/bin/coppiz follow --dir ./data --journal main --length-prefixed
+```
+
+Both `read` and `follow` accept an inclusive `--from EPOCH:SEQ`, a limit,
+`--include-stale`, `--include-expired` and `--length-prefixed`. The default
+text output ends each record with a newline. For arbitrary bytes, read four
+bytes as an unsigned big-endian length, then read exactly that many bytes.
+The body contains the position, author ID with sequence, kind and payload
+separated by single spaces. Split only at the first three spaces. There is
+no trailing delimiter. A removed record may have just a position and
+`(removed)`. Check the kind for `data` before decoding application bytes.
+Settings and stale records can contain arbitrary binary payloads.
+
+### Retention
+
+Enable per-entry expiry and author retirement on the quick-start journal.
+Journal settings work offline or on a serving leader. Cluster settings
+still go through a server.
+
+```sh
+zig-out/bin/coppiz settings set --dir ./data --journal main --key ttl.enforce --value per_entry
+zig-out/bin/coppiz settings set --dir ./data --journal main --key stale.enforce --value author
+```
+
+A positive `--ttl` now fails before append if the receiving node has TTL
+disabled. Omit it or pass zero for no explicit TTL. To retire an entry
+early, pass its append result back to the same author. A serving node must
+be the leader to issue the mark. History readers can use `--include-stale`.
+
+```sh
+id=$(zig-out/bin/coppiz append --dir ./data --journal main --ttl 60000 --payload "temporary")
+zig-out/bin/coppiz mark-stale --dir ./data --journal main --id "$id"
+```
+
+### Experimental single-member C adapter
+
+Build the shared library and header into `zig-out/lib` and `zig-out/include`.
+
+```sh
+zig build embed-c -Doptimize=ReleaseSafe
+```
+
+The [header](examples/embed-c/coppiz.h) describes lifetime and ownership.
+The adapter uses default storage options, opens one journal per handle and
+returns only data entries. Serialize access to a handle. The handle keeps
+the store lock until close. The adapter has no network or cluster support.
+
+On Linux with Go and cgo installed, run the [Go smoke test](examples/embed-c/smoke.go)
+to exercise persistence and binary reads in process.
+
+```sh
+CGO_LDFLAGS="-L$PWD/zig-out/lib -lcoppiz" LD_LIBRARY_PATH="$PWD/zig-out/lib" go run examples/embed-c/smoke.go
+```
+
 ## Status
 
 Working today: a single process is a complete journal (append, read, follow,

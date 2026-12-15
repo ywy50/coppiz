@@ -5,6 +5,35 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- Concurrent short CLI commands take turns opening a directory. Local
+  status and journal settings work without a server.
+- `follow` streams existing and new records. Both read commands support
+  `--length-prefixed` for binary records and `--limit` for bounded reads.
+- `mark-stale` retires an author's entry with `stale.enforce=author`.
+- `zig build embed-c` builds an experimental single-member shared library
+  for C and Go hosts.
+
+### Changed
+
+- **Breaking CLI change**. A positive `--ttl` fails when TTL enforcement is
+  off. Enable `ttl.enforce=per_entry` or omit the TTL. To probe a running
+  service specifically, migrate from `status` to `status --served`.
+- **Breaking source change for exhaustive switches**. Handle the two new
+  operator messages `checked_append` and `mark_stale` in switches over
+  `net.message.Kind` and `net.message.Message`. Existing frame IDs and
+  persisted formats are unchanged.
+
+### Upgrade
+
+Upgrade followers one at a time, check `status --served` and replication
+after each restart, then upgrade the leader. Use the matching CLI with
+each server. Older servers cannot handle the two new operator messages.
+No data conversion is needed.
+
 ## [0.1.0] - 2026-12-15
 
 ### Changed
