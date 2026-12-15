@@ -95,6 +95,8 @@ of trying an append and retrying it.
 | --- | --- |
 | `append.stdin` | `append --payload-file -` reads standard input |
 | `append.batch` | `append-batch` accepts framed payloads and flushes one ID per entry |
+| `append.batch.ready` | `append-batch --ready` signals completed startup |
+| `append.batch.read-first` | `--ready --read-first` streams history before readiness |
 | `read.length-prefixed` | `read --length-prefixed` writes binary frames |
 | `follow` | `follow` streams new records |
 | `follow.length-prefixed` | `follow --length-prefixed` writes binary frames |
@@ -165,6 +167,29 @@ or lost acknowledgement can leave the last attempted entry committed.
 Reconcile against a fresh read before retrying. For a restore, write to
 a fresh staging directory, verify every entry and publish only on success.
 Discard a failed staging directory instead of replaying into it.
+
+### Waiting for a writer to open
+
+Check for `append.batch.ready` before passing `--ready` to `append-batch`.
+The writer acquires the locks, opens and replays the single-member node,
+checks leadership and verifies that the journal exists and allows appends.
+It then flushes exactly `READY` followed by LF to stdout before reading
+the first frame. Sample a lease clock after receiving this line. The signal
+writes no journal entry and makes no guarantee about a future write.
+Without `--ready`, stdout still contains only entry IDs.
+
+To read and then write without a second replay, check for
+`append.batch.read-first` and pass both `--ready --read-first`. Consume
+stdout before sending the first frame. The writer sends the same binary
+frames as `read --length-prefixed --include-stale --include-expired`,
+followed by four zero bytes and the readiness line. Read lengths and
+bodies exactly until the zero length. Never search payloads for the marker.
+Zero length here ends the history even for an empty journal. A zero-length
+**input** frame still appends an empty entry.
+
+If verification fails, close stdin without writing. If stdout ends before
+the readiness line, treat startup as failed and inspect stderr and the exit
+status. The writer holds both locks through the entire session.
 
 ### Retention
 

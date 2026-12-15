@@ -11,7 +11,7 @@
 //!   coppiz serve --dir DIR [--config FILE]
 //!   coppiz append --dir DIR --journal NAME [--ttl MS]
 //!                 (--payload TEXT | --payload-file PATH|-)
-//!   coppiz append-batch --dir DIR --journal NAME --payload-file PATH|-
+//!   coppiz append-batch --dir DIR --journal NAME --payload-file PATH|- [--ready [--read-first]]
 //!   coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
 //!               [--include-stale] [--include-expired]
 //!              [--length-prefixed] [--limit N]
@@ -69,6 +69,8 @@ pub fn main(init: std.process.Init) !void {
                 .features = &[_][]const u8{
                     "append.stdin",
                     "append.batch",
+                    "append.batch.ready",
+                    "append.batch.read-first",
                     "read.length-prefixed",
                     "follow",
                     "follow.length-prefixed",
@@ -130,6 +132,7 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload TEXT
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload-file PATH|-
         \\  coppiz append-batch --dir DIR --journal NAME --payload-file PATH|-
+        \\                       [--ready [--read-first]]
         \\  coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
         \\               [--include-stale] [--include-expired]
         \\               [--length-prefixed] [--limit N]
@@ -446,10 +449,37 @@ fn writeAck(io: std.Io, id: entry.Id) !void {
 // normal append with its own durability barrier and immediately flushed ID.
 // Never buffer an incomplete payload into the journal or retry a failed write.
 fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
-    const dir = getArg(argv, "--dir") orelse return error.MissingDir;
-    const name = getArg(argv, "--journal") orelse return error.MissingJournal;
-    const path = getArg(argv, "--payload-file") orelse return error.MissingPayload;
-    if (argv.len != 6) return error.BadBatchArguments;
+    // Only options, never their values, may change the stdout protocol.
+    var dir_arg: ?[]const u8 = null;
+    var journal_arg: ?[]const u8 = null;
+    var file_arg: ?[]const u8 = null;
+    var ready = false;
+    var read_first = false;
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "--ready") and !ready) {
+            ready = true;
+        } else if (std.mem.eql(u8, arg, "--read-first") and !read_first) {
+            read_first = true;
+        } else {
+            const dest = if (std.mem.eql(u8, arg, "--dir"))
+                &dir_arg
+            else if (std.mem.eql(u8, arg, "--journal"))
+                &journal_arg
+            else if (std.mem.eql(u8, arg, "--payload-file"))
+                &file_arg
+            else
+                return error.BadBatchArguments;
+            i += 1;
+            if (i == argv.len or dest.* != null) return error.BadBatchArguments;
+            dest.* = argv[i];
+        }
+    }
+    if (read_first and !ready) return error.BadBatchArguments;
+    const dir = dir_arg orelse return error.MissingDir;
+    const name = journal_arg orelse return error.MissingJournal;
+    const path = file_arg orelse return error.MissingPayload;
     const stdin = std.mem.eql(u8, path, "-");
     const file = if (stdin) std.Io.File.stdin() else try std.Io.Dir.cwd().openFile(io, path, .{});
     defer if (!stdin) file.close(io);
@@ -466,6 +496,26 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
     const settings = node.journalSettings(jid) orelse return error.UnknownJournal;
     const max_bytes = settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
+    if (ready) {
+        if (!settings.getBool(schema.keyIndex("journal.allow_append").?))
+            return error.JournalFrozen;
+        var out_buf: [4096]u8 = undefined;
+        var out = std.Io.File.stdout().writer(io, &out_buf);
+        if (read_first) {
+            var records = Records{
+                .writer = &out.interface,
+                .framed = true,
+                .next = null,
+                .remaining = std.math.maxInt(u64),
+            };
+            try node.readRange(jid, null, null, true, true, &records, Records.emit);
+            // Every read frame contains at least a position, even for an
+            // empty payload. Zero unambiguously ends the history.
+            try out.interface.writeInt(u32, 0, .big);
+        }
+        try out.interface.writeAll("READY\n");
+        try out.interface.flush();
+    }
     while (true) {
         var prefix: [4]u8 = undefined;
         const n = try input.interface.readSliceShort(&prefix);
@@ -2088,7 +2138,13 @@ test "hosts can probe version, usage and capabilities without a journal" {
     }, test_alloc, out, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try std.testing.expectEqualStrings(version, parsed.value.version);
-    for ([_][]const u8{ "append.stdin", "append.batch", "read.length-prefixed" }) |required| {
+    for ([_][]const u8{
+        "append.stdin",
+        "append.batch",
+        "append.batch.ready",
+        "append.batch.read-first",
+        "read.length-prefixed",
+    }) |required| {
         for (parsed.value.features) |feature| {
             if (std.mem.eql(u8, required, feature)) break;
         } else return error.MissingCapability;
@@ -2130,4 +2186,42 @@ test "append-batch acknowledges only complete frames and stops on the first bad 
     const head = try bt.run(&.{ "head", "--dir", bt.dir, "--journal", "main" });
     defer test_alloc.free(head);
     try std.testing.expectEqualStrings("1:5\n", head);
+}
+
+test "batch readiness follows journal validation and optional framed history" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const path = try std.fs.path.join(test_alloc, &.{ bt.dir, "empty-batch" });
+    defer test_alloc.free(path);
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = path, .data = "" });
+    const args = [_][]const u8{
+        "append-batch", "--dir", bt.dir, "--journal", "main", "--payload-file", path,
+    };
+    const ready = try bt.run(&(args ++ .{"--ready"}));
+    defer test_alloc.free(ready);
+    try std.testing.expectEqualStrings("READY\n", ready);
+    const empty = try bt.run(&args);
+    defer test_alloc.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+    const missing = try bt.runRaw(&.{
+        "append-batch", "--ready", "--dir", bt.dir, "--journal", "no", "--payload-file", path,
+    });
+    defer test_alloc.free(missing.out);
+    try std.testing.expect(missing.code != 0);
+    try std.testing.expectEqualStrings("", missing.out);
+    const id = try bt.run(&.{
+        "append", "--dir", bt.dir, "--journal", "main", "--payload", "READY\n",
+    });
+    defer test_alloc.free(id);
+    try std.testing.expect(std.mem.endsWith(u8, id, ":1\n"));
+    const history = try bt.run(&.{
+        "read",            "--dir",             bt.dir, "--journal", "main", "--length-prefixed",
+        "--include-stale", "--include-expired",
+    });
+    defer test_alloc.free(history);
+    const combined = try bt.run(&(args ++ .{ "--ready", "--read-first" }));
+    defer test_alloc.free(combined);
+    try std.testing.expect(std.mem.startsWith(u8, combined, history));
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00READY\n", combined[history.len..]);
 }

@@ -5,6 +5,19 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+### Added
+
+- With `append.batch.ready`, `append-batch --ready` flushes a single
+  `READY` line after replay and journal validation, before consuming
+  input. Without the flag the writer still emits only IDs.
+- With `append.batch.read-first`, add `--read-first` to `--ready` to
+  receive length-prefixed history including stale and expired entries.
+  A four-byte zero length ends history before the readiness line. Keep
+  the same process open to append without a second replay. No changes
+  to persisted data or replication.
+
 ## [0.5.0] - 2026-12-15
 
 ### Added
