@@ -392,7 +392,8 @@ pub const Node = struct {
         const owner = self.leader() orelse return error.NoLeader;
         if (!std.mem.eql(u8, &owner, &self.member_id)) return error.NotLeader;
         if (self.store.fsync != .every) return error.RequiresEvery;
-        if (payloads.len == 0 or ids.len != payloads.len) return error.BadGroup;
+        if (payloads.len == 0 or payloads.len > 1024 or ids.len != payloads.len)
+            return error.BadGroup;
         const js = self.journals.get(jid) orelse return error.UnknownJournal;
         const fold = &js.fold;
         if (!fold.settings.getBool(schema.keyIndex("journal.allow_append").?))
@@ -405,15 +406,26 @@ pub const Node = struct {
             if (payload.len > limit) return error.TooLarge;
             en.* = try self.signData(jid, payload, 0, try std.math.add(u64, first, i));
         }
-        try self.queue.stageGroup(entries);
-        self.store.fsync = .batched;
-        defer self.store.fsync = .every;
-        for (entries, ids) |*en, *result| {
-            const sl = try self.slotFor(fold, en);
-            try self.store.append(jid, &sl, en);
-            try fold.applyData(&self.control, &sl, en);
+        const records = try self.allocator.alloc(@import("segment.zig").Record, ids.len);
+        defer self.allocator.free(records);
+        var cursor = SlotCursor.from(fold);
+        for (entries, ids, records) |*en, *result, *rec| {
+            const sl = try self.slotAfter(cursor, en);
+            rec.* = .{ .slot = sl, .entry = en.*, .next_offset = 0 };
+            cursor = .{
+                .head = sl.position(),
+                .last_slot_ts_ms = sl.slot_ts_ms,
+                .head_slot_hash = slot.slotHash(&sl),
+            };
             result.* = en.id();
         }
+        try self.queue.stageGroup(entries);
+        // Failure closes this exclusive writer. The synced queue recovers
+        // any suffix missing from the segment on the next open.
+        try fold.applyBatch(&self.control, records, .group);
+        self.store.fsync = .batched;
+        defer self.store.fsync = .every;
+        for (records, entries) |*rec, *en| try self.store.append(jid, &rec.slot, en);
         try self.store.syncHead(jid);
         try self.queue.clear();
     }
@@ -650,6 +662,24 @@ pub const Node = struct {
     /// slot_ts_ms (a backwards clock never moves the chain backwards). The
     /// cluster node's leader path slots forwarded entries with this.
     pub fn slotFor(self: *Node, fold: *chain.FoldState, en: *const entry.Entry) !slot.Slot {
+        return self.slotAfter(SlotCursor.from(fold), en);
+    }
+
+    const SlotCursor = struct {
+        head: ?slot.Position,
+        last_slot_ts_ms: u64,
+        head_slot_hash: [32]u8,
+
+        fn from(fold: *const chain.FoldState) SlotCursor {
+            return .{
+                .head = fold.head,
+                .last_slot_ts_ms = fold.last_slot_ts_ms,
+                .head_slot_hash = fold.head_slot_hash,
+            };
+        }
+    };
+
+    fn slotAfter(self: *Node, fold: SlotCursor, en: *const entry.Entry) !slot.Slot {
         const now_ms = @as(u64, @intCast(@max(@as(i64, 0), self.now(self.io))));
         // A member with a key and a queue but no folded epoch cannot slot
         // anything: there is no term to slot into, and unwrapping the epoch
@@ -867,7 +897,11 @@ pub const Node = struct {
             // own errdefer cannot reach because this one is not in the map
             // yet (bug 2026-08-31-journal-state-fold-leaks-before-the-put).
             errdefer js.fold.deinit();
-            try self.foldJournal(&js.fold, journal_id);
+            if (self.control.members.items.len == 1) {
+                try self.store.replayData(&js.fold, &self.control);
+            } else {
+                try self.foldJournal(&js.fold, journal_id);
+            }
             try self.journals.put(journal_id, js);
         }
     }

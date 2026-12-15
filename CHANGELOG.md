@@ -5,6 +5,15 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-16
+
+### Changed
+
+- Single-member journal replay, live prefix checks and grouped writes
+  verify signatures and payload hashes with up to eight threads including
+  the caller. The caller folds records in order and reports the first
+  failure in that order. No CLI, disk format or sync policy changes.
+
 ## [0.8.0] - 2026-12-15
 
 ### Added

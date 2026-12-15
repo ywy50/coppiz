@@ -19,6 +19,7 @@ const std = @import("std");
 const crypto = std.crypto;
 const entry = @import("entry.zig");
 const slot = @import("slot.zig");
+const segment = @import("segment.zig");
 const schema = @import("../settings/schema.zig");
 const validate = @import("../settings/validate.zig");
 const settings_fold = @import("../settings/fold.zig");
@@ -492,7 +493,7 @@ pub const FoldState = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
     ) ApplyError!void {
-        try self.applyDataChecked(cluster, sl, en, false);
+        try self.applyDataChecked(cluster, sl, en, false, false);
     }
 
     /// The merge re-slot rule for data journals (PRD 0003 *Partition and
@@ -512,7 +513,90 @@ pub const FoldState = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
     ) ApplyError!void {
-        try self.applyDataChecked(cluster, sl, en, true);
+        try self.applyDataChecked(cluster, sl, en, true, false);
+    }
+
+    const Mode = enum { reopen, prefix, group };
+    const window = 1024;
+
+    /// Decode only a bounded window. A later decode failure must not hide
+    /// an earlier refusal in the records already decoded.
+    pub fn replayData(
+        self: *FoldState,
+        cluster: *const FoldState,
+        bytes: []const u8,
+        mode: Mode,
+    ) !void {
+        if (bytes.len == 0) return;
+        const capacity = @min(window, 1 + bytes.len / segment.slotOnlyRecordSize());
+        const records = try self.allocator.alloc(segment.Record, capacity);
+        defer self.allocator.free(records);
+        var rest = bytes;
+        while (rest.len != 0) {
+            var n: usize = 0;
+            while (n < records.len and rest.len != 0) : (n += 1) {
+                records[n] = segment.decodeRecord(rest) catch |err| {
+                    try self.applyBatch(cluster, records[0..n], mode);
+                    return err;
+                };
+                rest = rest[records[n].next_offset..];
+            }
+            try self.applyBatch(cluster, records[0..n], mode);
+        }
+    }
+
+    fn verifyRange(cluster: *const FoldState, records: []const segment.Record, ok: []bool) void {
+        for (records, ok) |*rec, *valid| {
+            const en = if (rec.entry) |*e| e else continue;
+            const leader = cluster.memberById(rec.slot.leader) orelse continue;
+            verifySlotSignature(leader, &rec.slot) catch continue;
+            checkEntrySignature(cluster, en) catch continue;
+            valid.* = true;
+        }
+    }
+
+    /// Workers only read immutable records and membership. Each owns a
+    /// disjoint result slice. An unchecked or failed pair runs through
+    /// normal serial validation at its turn, preserving error precedence.
+    pub fn applyBatch(
+        self: *FoldState,
+        cluster: *const FoldState,
+        records: []const segment.Record,
+        mode: Mode,
+    ) !void {
+        if (records.len > window) return error.TooLarge;
+        var ok: [window]bool = @splat(false);
+        if (!@import("builtin").single_threaded and records.len >= 64 and
+            cluster.members.items.len == 1 and cluster.epoch != null)
+        {
+            const workers = @min(8, records.len / 32, std.Thread.getCpuCount() catch 1);
+            var threads: [7]std.Thread = undefined;
+            var started: usize = 0;
+            var begin: usize = 0;
+            while (started + 1 < workers) : (started += 1) {
+                const end = records.len * (started + 1) / workers;
+                threads[started] = std.Thread.spawn(.{}, verifyRange, .{
+                    cluster, records[begin..end], ok[begin..end],
+                }) catch break;
+                begin = end;
+            }
+            verifyRange(cluster, records[begin..], ok[begin..records.len]);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (records, 0..) |*rec, i| {
+            const sl = &rec.slot;
+            if (rec.entry) |*en| {
+                if (mode == .prefix and !std.mem.eql(u8, &sl.entry_hash, &entry.entryHash(en)))
+                    return error.Corrupt;
+                if (cluster.epoch == null or sl.epoch > cluster.epoch.?.number) {
+                    if (mode == .reopen) continue;
+                    return error.BadPosition;
+                }
+                try self.applyDataChecked(cluster, sl, en, false, ok[i]);
+            } else {
+                try self.advanceHead(sl);
+            }
+        }
     }
 
     fn applyDataChecked(
@@ -521,6 +605,7 @@ pub const FoldState = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
         reslotted: bool,
+        verified: bool,
     ) ApplyError!void {
         try self.checkChainContinuity(sl);
         // A journal's first record is written in the term that created it.
@@ -536,9 +621,9 @@ pub const FoldState = struct {
         // checked against the member table, so nothing a non-member could
         // sign gets in.
         const slot_leader = cluster.memberById(sl.leader) orelse return error.NotLeader;
-        try verifySlotSignature(slot_leader, sl);
+        if (!verified) try verifySlotSignature(slot_leader, sl);
         if (!std.mem.eql(u8, &en.journal, &self.journal_id)) return error.WrongJournal;
-        try checkEntrySignature(cluster, en);
+        if (!verified) try checkEntrySignature(cluster, en);
         try self.checkAuthorSeq(en);
         const max_bytes = self.settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
         if (en.payload.len > max_bytes) return error.TooLarge;
@@ -3024,4 +3109,41 @@ test "a control record offered to a fold with no epoch is refused, not a null un
     try std.testing.expectError(error.NoEpoch, fold.applyControl(&sl, &en));
     try std.testing.expectError(error.NoEpoch, fold.applyControlReslotted(&sl, &en));
     try std.testing.expectEqualStrings("no_epoch", refusalName(error.NoEpoch).?);
+}
+
+test "parallel verification folds the valid prefix and reports the first serial error" {
+    const fix = Fix.init();
+    var cluster = try clusterWithDataJournal(&fix);
+    defer cluster.control.deinit();
+    defer cluster.data.deinit();
+    var records: [80]segment.Record = undefined;
+    var prev = cluster.data.head_slot_hash;
+    for (&records, 1..) |*rec, i| {
+        const en = try fix.entryFor(.data, fix.data_id, i, 0, "ok");
+        const sl = try fix.slotFor(1, i, entry.entryHash(&en), prev, 1000 + i);
+        rec.* = .{ .slot = sl, .entry = en, .next_offset = 0 };
+        prev = slot.slotHash(&sl);
+    }
+    records[70].slot.signature[0] ^= 1;
+    records[7].entry.?.signature[0] ^= 1;
+    records[7].slot.prev_slot_hash[0] ^= 1;
+    const data = &cluster.data;
+    const control = &cluster.control;
+    try std.testing.expectError(error.BadPrevHash, data.applyBatch(control, &records, .group));
+    try std.testing.expectEqual(7, data.head.?.seq);
+    records[7].slot.prev_slot_hash[0] ^= 1;
+    try std.testing.expectError(error.BadSignature, data.applyBatch(control, records[7..], .group));
+    records[7].entry.?.signature[0] ^= 1;
+    records[7].entry.?.payload = "no";
+    try std.testing.expectError(
+        error.BadPayloadHash,
+        data.applyBatch(control, records[7..], .group),
+    );
+    records[7].entry.?.payload = "ok";
+    try std.testing.expectError(error.BadSignature, data.applyBatch(control, records[7..], .group));
+    try std.testing.expectEqual(70, data.head.?.seq);
+    records[70].slot.signature[0] ^= 1;
+    records[70].slot.entry_hash[0] ^= 1;
+    try std.testing.expectError(error.Corrupt, data.applyBatch(control, records[70..], .prefix));
+    try std.testing.expectEqual(70, data.head.?.seq);
 }

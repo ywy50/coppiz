@@ -644,23 +644,18 @@ const PrefixReader = struct {
             previous = part.ordinal;
             const bytes = try part.read(self.allocator, self.io, self.dir, boundary.id);
             defer self.allocator.free(bytes);
+            if (control) |cluster| {
+                try fold.replayData(cluster, Part.records(bytes), .prefix);
+                continue;
+            }
             var records = Part.records(bytes);
             while (records.len != 0) {
                 const rec = try Part.decode(records);
                 records = records[rec.next_offset..];
-                if (rec.entry) |*e| {
-                    if (!std.mem.eql(u8, &rec.slot.entry_hash, &entry.entryHash(e)))
-                        return error.Corrupt;
-                    if (control) |cluster| {
-                        if (rec.slot.epoch > cluster.epoch.?.number) return error.BadPosition;
-                        try fold.applyData(cluster, &rec.slot, e);
-                    } else {
-                        try fold.applyControl(&rec.slot, e);
-                    }
-                } else {
-                    if (control == null) return error.Corrupt;
-                    try fold.advanceHead(&rec.slot);
-                }
+                const e = rec.entry orelse return error.Corrupt;
+                if (!std.mem.eql(u8, &rec.slot.entry_hash, &entry.entryHash(&e)))
+                    return error.Corrupt;
+                try fold.applyControl(&rec.slot, &e);
             }
         }
         if (!std.mem.eql(u8, &fold.head_slot_hash, &boundary.hash)) return error.BadPrefix;

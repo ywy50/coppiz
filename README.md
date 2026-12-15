@@ -247,6 +247,19 @@ It neither locks nor repairs the live store. Later writes fall outside
 the check. Verification still costs a full replay and uses a separate
 process's memory. Keep the writer open and avoid compaction until done.
 
+### Verification on multicore machines
+
+When reopening a single-member journal, checking a live prefix or
+processing a group, Coppiz verifies up to 1,024 data journal records
+at a time. At 64 records or more it can split signature and payload
+checks across up to eight threads including the caller. If no workers
+can start, the caller completes all checks itself.
+
+Only the caller advances the chain. It applies results in journal order
+and rechecks any failed pair at its turn so the first error stays the
+same. Control records remain sequential. Group replies still wait for
+the durable journal and a live check still stops at the captured end.
+
 ### Retention
 
 Enable per-entry expiry and author retirement on the quick-start journal.

@@ -439,6 +439,20 @@ pub const Store = struct {
         return segment.decodeRecord(buf[0..total]) catch return error.Corrupt;
     }
 
+    /// Keep each region alive until the caller joins its verification workers.
+    pub fn replayData(
+        self: *const Store,
+        fold: *@import("chain.zig").FoldState,
+        control: *const @import("chain.zig").FoldState,
+    ) !void {
+        const jd = self.journals.get(fold.journal_id) orelse return error.UnknownJournal;
+        for (jd.segments.items) |seg| {
+            const records = try self.readRecordRegion(&seg, 0, seg.records_len);
+            defer self.allocator.free(records);
+            try fold.replayData(control, records, .reopen);
+        }
+    }
+
     /// Iterates every record of a journal in chain order, for the open fold.
     /// A compacted record under `retain = none` has no entry; the callback
     /// receives `null` then.
