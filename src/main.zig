@@ -1899,6 +1899,26 @@ fn checkRetention(bt: *BinTest) !void {
     test_alloc.free(try bt.run(&.{
         "append", "--dir", bt.dir, "--journal", "main", "--ttl", "5", "--payload", "expires",
     }));
+    try std.Io.sleep(tio, .fromMilliseconds(30), .awake);
+    const visible = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
+    defer test_alloc.free(visible);
+    try std.testing.expect(std.mem.find(u8, visible, "expires") == null);
+    const framed = try bt.run(&.{
+        "follow",            "--dir",   bt.dir, "--journal", "main", "--include-stale",
+        "--length-prefixed", "--limit", "5",
+    });
+    defer test_alloc.free(framed);
+    var rest: []const u8 = framed;
+    for (1..6) |seq| {
+        try std.testing.expect(rest.len >= 4);
+        const len = std.mem.readInt(u32, rest[0..4], .big);
+        rest = rest[4..];
+        try std.testing.expect(len <= rest.len);
+        try std.testing.expectEqual(@as(u8, @intCast(seq + 48)), rest[2]);
+        rest = rest[len..];
+    }
+    try std.testing.expectEqual(@as(usize, 0), rest.len);
+    try std.testing.expect(std.mem.endsWith(u8, framed, " expires"));
 }
 
 test "retention controls work offline and while serving" {
