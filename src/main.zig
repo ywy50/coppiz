@@ -70,6 +70,7 @@ pub fn main(init: std.process.Init) !void {
                     "append.stdin",
                     "append.batch",
                     "append.batch.ready",
+                    "append.batch.prefix",
                     "append.batch.read-first",
                     "read.length-prefixed",
                     "follow",
@@ -90,6 +91,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "read")) return cmdRead(gpa, io, args_tail, false);
     if (std.mem.eql(u8, cmd, "append-batch")) return cmdAppendBatch(gpa, io, args_tail);
     if (std.mem.eql(u8, cmd, "append")) return cmdAppend(gpa, io, args_tail);
+    if (std.mem.eql(u8, cmd, "verify-prefix")) return cmdVerifyPrefix(gpa, io, args_tail);
     const guard = if (getArg(args_tail, "--dir")) |path| try cliLock(io, path) else null;
     defer if (guard) |file| file.close(io);
     if (std.mem.eql(u8, cmd, "mark-stale")) return cmdMarkStale(gpa, io, args_tail);
@@ -132,7 +134,8 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload TEXT
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload-file PATH|-
         \\  coppiz append-batch --dir DIR --journal NAME --payload-file PATH|-
-        \\                       [--ready [--read-first]]
+        \\                       [--ready [--read-first]] [--prefix]
+        \\  coppiz verify-prefix --dir DIR --journal NAME --token-file PATH|-
         \\  coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
         \\               [--include-stale] [--include-expired]
         \\               [--length-prefixed] [--limit N]
@@ -455,6 +458,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     var file_arg: ?[]const u8 = null;
     var ready = false;
     var read_first = false;
+    var prefix_mode = false;
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
@@ -462,6 +466,8 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
             ready = true;
         } else if (std.mem.eql(u8, arg, "--read-first") and !read_first) {
             read_first = true;
+        } else if (std.mem.eql(u8, arg, "--prefix") and !prefix_mode) {
+            prefix_mode = true;
         } else {
             const dest = if (std.mem.eql(u8, arg, "--dir"))
                 &dir_arg
@@ -496,6 +502,10 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
     const settings = node.journalSettings(jid) orelse return error.UnknownJournal;
     const max_bytes = settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
+    if (prefix_mode) {
+        try node.store.trackPrefix(node.control.journal_id);
+        try node.store.trackPrefix(jid);
+    }
     if (ready) {
         if (!settings.getBool(schema.keyIndex("journal.allow_append").?))
             return error.JournalFrozen;
@@ -522,6 +532,10 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         if (n == 0) return;
         if (n != prefix.len) return error.TruncatedBatchHeader;
         const len = std.mem.readInt(u32, &prefix, .big);
+        if (prefix_mode and len == std.math.maxInt(u32)) {
+            try writePrefix(gpa, io, node, jid);
+            continue;
+        }
         if (len > max_bytes) return error.TooLarge;
         const payload = input.interface.readAllocAll(gpa, len) catch |err| switch (err) {
             error.EndOfStream => return error.TruncatedBatchPayload,
@@ -531,6 +545,156 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         const id = try node.append(jid, payload, 0);
         try writeAck(io, id);
     }
+}
+
+const Part = journal.store.PrefixSegment;
+const Boundary = struct {
+    id: [16]u8,
+    hash: [32]u8,
+    parts: []const Part,
+
+    fn capture(node: *journal.Node, fold: *const coppiz.chain.FoldState) !Boundary {
+        return .{
+            .id = fold.journal_id,
+            .hash = fold.head_slot_hash,
+            .parts = try node.store.capturePrefix(fold.journal_id),
+        };
+    }
+};
+
+const Prefix = struct {
+    control: Boundary,
+    data: Boundary,
+    through: slot.Position,
+};
+
+fn writePrefix(gpa: std.mem.Allocator, io: std.Io, node: *journal.Node, jid: [16]u8) !void {
+    const data = try Boundary.capture(node, &node.journals.get(jid).?.fold);
+    defer gpa.free(data.parts);
+    const control = try Boundary.capture(node, &node.control);
+    defer gpa.free(control.parts);
+    const token = Prefix{
+        .control = control,
+        .data = data,
+        .through = node.head(jid) orelse .{ .epoch = 0, .seq = 0 },
+    };
+    var buf: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writer(io, &buf);
+    try out.interface.print("PREFIX {f} ", .{token.through});
+    try std.json.Stringify.value(token, .{}, &out.interface);
+    try out.interface.writeByte('\n');
+    try out.interface.flush();
+}
+
+const PrefixReader = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+
+    // Replay from read-only files. Store.open would contend for LOCK and
+    // its torn-tail recovery must never run against a live writer.
+    fn replay(
+        self: PrefixReader,
+        boundary: Boundary,
+        control: ?*const coppiz.chain.FoldState,
+    ) !coppiz.chain.FoldState {
+        var fold = try coppiz.chain.FoldState.init(self.allocator, control == null, boundary.id);
+        errdefer fold.deinit();
+        if (boundary.parts.len == 0) return error.BadPrefix;
+        var previous: u64 = 0;
+        for (boundary.parts) |part| {
+            if (part.ordinal <= previous) return error.BadPrefix;
+            previous = part.ordinal;
+            const bytes = try part.read(self.allocator, self.io, self.dir, boundary.id);
+            defer self.allocator.free(bytes);
+            var records = Part.records(bytes);
+            while (records.len != 0) {
+                const rec = try Part.decode(records);
+                records = records[rec.next_offset..];
+                if (rec.entry) |*e| {
+                    if (!std.mem.eql(u8, &rec.slot.entry_hash, &entry.entryHash(e)))
+                        return error.Corrupt;
+                    if (control) |cluster| {
+                        if (rec.slot.epoch > cluster.epoch.?.number) return error.BadPosition;
+                        try fold.applyData(cluster, &rec.slot, e);
+                    } else {
+                        try fold.applyControl(&rec.slot, e);
+                    }
+                } else {
+                    if (control == null) return error.Corrupt;
+                    try fold.advanceHead(&rec.slot);
+                }
+            }
+        }
+        if (!std.mem.eql(u8, &fold.head_slot_hash, &boundary.hash)) return error.BadPrefix;
+        return fold;
+    }
+
+    // The final fold determines which entries have been removed. Check
+    // each immutable byte range again before emitting its framed history.
+    fn emit(
+        self: PrefixReader,
+        boundary: Boundary,
+        fold: *const coppiz.chain.FoldState,
+        out: *std.Io.Writer,
+    ) !void {
+        var frames = Records{
+            .writer = out,
+            .framed = true,
+            .next = null,
+            .remaining = std.math.maxInt(u64),
+        };
+        for (boundary.parts) |part| {
+            const bytes = try part.read(self.allocator, self.io, self.dir, boundary.id);
+            defer self.allocator.free(bytes);
+            var records = Part.records(bytes);
+            while (records.len != 0) {
+                const rec = try Part.decode(records);
+                records = records[rec.next_offset..];
+                const e = rec.entry orelse continue;
+                const info = fold.entries.get(e.id()) orelse return error.BadPrefix;
+                if (!info.removed) try frames.emit(&rec.slot, &e);
+            }
+        }
+    }
+};
+
+fn cmdVerifyPrefix(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
+    const dir = getArg(argv, "--dir") orelse return error.MissingDir;
+    const name = getArg(argv, "--journal") orelse return error.MissingJournal;
+    const path = getArg(argv, "--token-file") orelse return error.MissingToken;
+    const line = try readFile(gpa, io, path);
+    defer gpa.free(line);
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    if (!std.mem.eql(u8, fields.next().?, "PREFIX")) return error.BadPrefix;
+    const pos = fields.next() orelse return error.BadPrefix;
+    const parsed = try std.json.parseFromSlice(Prefix, gpa, fields.rest(), .{});
+    defer parsed.deinit();
+    const token = parsed.value;
+    var buf: [64]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&buf, "{f}", .{token.through});
+    if (!std.mem.eql(u8, pos, expected)) return error.BadPrefix;
+    const reader = PrefixReader{
+        .allocator = gpa,
+        .io = io,
+        .dir = try std.Io.Dir.cwd().openDir(io, dir, .{}),
+    };
+    defer reader.dir.close(io);
+    var control = try reader.replay(token.control, null);
+    defer control.deinit();
+    if (control.members.items.len != 1 or control.epoch == null) return error.BadPrefix;
+    const meta = control.journals.get(token.data.id) orelse return error.UnknownJournal;
+    if (!std.mem.eql(u8, meta.name, name)) return error.UnknownJournal;
+    var data = try reader.replay(token.data, &control);
+    defer data.deinit();
+    const end = data.head orelse slot.Position{ .epoch = 0, .seq = 0 };
+    if (end.order(token.through) != .eq) return error.BadPrefix;
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writer(io, &out_buf);
+    try reader.emit(token.data, &data, &out.interface);
+    try out.interface.writeInt(u32, 0, .big);
+    try out.interface.print("VERIFIED {f}\n", .{end});
+    try out.interface.flush();
 }
 
 fn appendViaWire(
@@ -2142,6 +2306,7 @@ test "hosts can probe version, usage and capabilities without a journal" {
         "append.stdin",
         "append.batch",
         "append.batch.ready",
+        "append.batch.prefix",
         "append.batch.read-first",
         "read.length-prefixed",
     }) |required| {
@@ -2224,4 +2389,59 @@ test "batch readiness follows journal validation and optional framed history" {
     defer test_alloc.free(combined);
     try std.testing.expect(std.mem.startsWith(u8, combined, history));
     try std.testing.expectEqualStrings("\x00\x00\x00\x00READY\n", combined[history.len..]);
+}
+
+test "a captured prefix verifies after another append and refuses truncation" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const path = try std.fs.path.join(test_alloc, &.{ bt.dir, "input" });
+    defer test_alloc.free(path);
+    try std.Io.Dir.cwd().writeFile(tio, .{
+        .sub_path = path,
+        .data = "\x00\x00\x00\x01a\xff\xff\xff\xff\x00\x00\x00\x01b",
+    });
+    const replies = try bt.run(&.{
+        "append-batch", "--prefix", "--dir", bt.dir, "--journal", "main", "--payload-file", path,
+    });
+    defer test_alloc.free(replies);
+    var lines = std.mem.splitScalar(u8, replies, '\n');
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, ":1"));
+    const token = lines.next().?;
+    try std.testing.expect(std.mem.startsWith(u8, token, "PREFIX 1:1 "));
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, ":2"));
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = path, .data = token });
+    const args = [_][]const u8{
+        "verify-prefix", "--dir", bt.dir, "--journal", "main", "--token-file", path,
+    };
+    const result = try bt.run(&args);
+    defer test_alloc.free(result);
+    const size = std.mem.readInt(u32, result[0..4], .big);
+    try std.testing.expect(std.mem.endsWith(u8, result[4..][0..size], " data a"));
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00VERIFIED 1:1\n", result[4 + size ..]);
+    const id = blk: {
+        const node = try openNode(test_alloc, tio, bt.dir);
+        defer node.deinit();
+        break :blk node.journalIdByName("main").?;
+    };
+    const file_name = try std.fmt.allocPrint(test_alloc, "{s}/{x}/seg-00000001", .{ bt.dir, id });
+    defer test_alloc.free(file_name);
+    const file = try std.Io.Dir.cwd().openFile(tio, file_name, .{ .mode = .read_write });
+    defer file.close(tio);
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(1, try file.readPositionalAll(tio, &byte, 59));
+    byte[0] ^= 1;
+    try file.writePositionalAll(tio, &byte, 59);
+    const corrupt = try bt.runRaw(&args);
+    defer test_alloc.free(corrupt.out);
+    try std.testing.expect(corrupt.code != 0);
+    try std.testing.expect(std.mem.find(u8, corrupt.out, "VERIFIED") == null);
+    byte[0] ^= 1;
+    try file.writePositionalAll(tio, &byte, 59);
+    try file.setLength(tio, 60);
+    const failed = try bt.runRaw(&args);
+    defer test_alloc.free(failed.out);
+    try std.testing.expect(failed.code != 0);
+    try std.testing.expectEqual(@as(u64, 60), try file.length(tio));
+    try std.testing.expect(std.mem.find(u8, failed.out, "VERIFIED") == null);
 }

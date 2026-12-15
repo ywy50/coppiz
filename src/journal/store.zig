@@ -63,9 +63,14 @@ pub const OpenError = error{
     InputOutput,
 } || std.Io.Dir.OpenError || std.Io.File.OpenError || std.Io.File.LockError;
 
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
 /// One open segment file.
 const Segment = struct {
     file: std.Io.File,
+    ordinal: u64 = 0,
+    // Enabled only for a local append-only writer exporting prefix tokens.
+    digest: ?Sha256 = null,
     /// Record region size; records start at `segment.header_len`.
     records_len: u64,
     sealed: bool,
@@ -247,6 +252,7 @@ pub const Store = struct {
         };
         try jd.segments.append(self.allocator, .{
             .file = first_file,
+            .ordinal = 1,
             .records_len = 0,
             .sealed = false,
         });
@@ -272,6 +278,7 @@ pub const Store = struct {
 
         const offset = segment.header_len + jd.head_records_len;
         try head.file.writePositionalAll(self.io, buf, offset);
+        if (head.digest) |*hash| hash.update(buf);
         try jd.index.put(sl.position(), .{
             .segment = jd.segments.items.len - 1,
             .offset = offset,
@@ -305,6 +312,7 @@ pub const Store = struct {
         const head = &jd.segments.items[jd.segments.items.len - 1];
         const offset = segment.header_len + jd.head_records_len;
         try head.file.writePositionalAll(self.io, record, offset);
+        if (head.digest) |*hash| hash.update(record);
         try jd.index.put(position, .{
             .segment = jd.segments.items.len - 1,
             .offset = offset,
@@ -352,12 +360,52 @@ pub const Store = struct {
         try file.writePositionalAll(self.io, &header_buf, 0);
         if (self.fsync != .never) try file.sync(self.io);
 
+        var digest: ?Sha256 = null;
+        if (head.digest != null) {
+            digest = Sha256.init(.{});
+            digest.?.update(&header_buf);
+        }
         try jd.segments.append(self.allocator, .{
             .file = file,
+            .ordinal = ordinal,
+            .digest = digest,
             .records_len = 0,
             .sealed = false,
         });
         jd.head_records_len = 0;
+    }
+
+    /// Hash the initial file bytes once. Later appends extend the hash from
+    /// the bytes written, so capturing a prefix never rescans old records.
+    pub fn trackPrefix(self: *Store, id: [16]u8) !void {
+        const jd = self.journals.get(id) orelse return error.UnknownJournal;
+        for (jd.segments.items) |*seg| {
+            const size = segment.header_len + seg.records_len;
+            const bytes = try self.allocator.alloc(u8, @intCast(size));
+            defer self.allocator.free(bytes);
+            if (try seg.file.readPositionalAll(self.io, bytes, 0) != size)
+                return error.Truncated;
+            var hash = Sha256.init(.{});
+            hash.update(bytes);
+            seg.digest = hash;
+        }
+    }
+
+    pub fn capturePrefix(self: *Store, id: [16]u8) ![]PrefixSegment {
+        const jd = self.journals.get(id) orelse return error.UnknownJournal;
+        const parts = try self.allocator.alloc(PrefixSegment, jd.segments.items.len);
+        errdefer self.allocator.free(parts);
+        for (jd.segments.items, parts) |seg, *part| {
+            // Finalize a copy so the writer can extend this segment.
+            var hash = seg.digest orelse return error.UntrackedSegment;
+            part.* = .{
+                .ordinal = seg.ordinal,
+                .size = segment.header_len + seg.records_len,
+                .sealed = seg.sealed,
+                .digest = hash.finalResult(),
+            };
+        }
+        return parts;
     }
 
     /// Reads one record by position, or null when the position is not
@@ -519,6 +567,7 @@ pub const Store = struct {
             // LATER iteration failed).
             try new_segments.append(self.allocator, .{
                 .file = file,
+                .ordinal = ordinal,
                 .records_len = 0,
                 .sealed = old.sealed,
             });
@@ -672,6 +721,7 @@ pub const Store = struct {
         var segments = std.ArrayListUnmanaged(Segment).empty;
         try segments.append(self.allocator, .{
             .file = file,
+            .ordinal = fresh_ordinal,
             .records_len = @intCast(kept.items.len),
             .sealed = false,
         });
@@ -949,6 +999,7 @@ pub const Store = struct {
 
             try jd.segments.append(self.allocator, .{
                 .file = file,
+                .ordinal = try std.fmt.parseUnsigned(u64, seg_name["seg-".len..], 10),
                 .records_len = good,
                 .sealed = sealed,
             });
@@ -1095,6 +1146,55 @@ fn findValidRecordAfter(records: []const u8, from: usize) bool {
     }
     return false;
 }
+
+/// An immutable boundary supplied by a trusted running writer. A head may
+/// grow or become sealed after capture. Only read its original byte range.
+/// Unlike Store.open this path never locks, repairs or truncates the store.
+pub const PrefixSegment = struct {
+    ordinal: u64,
+    size: u64,
+    sealed: bool,
+    digest: [32]u8,
+
+    pub fn read(
+        part: PrefixSegment,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+        id: [16]u8,
+    ) ![]u8 {
+        // The CLI seals before the first append past the threshold.
+        const max = seal_threshold_default + @as(u64, @import("../net/framing.zig").max_body_bytes);
+        if (part.size < segment.header_len or part.size > max) return error.BadPrefix;
+        var path_buf: [80]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{x}/seg-{d:0>8}", .{ id, part.ordinal });
+        const file = try dir.openFile(io, path, .{ .mode = .read_only });
+        defer file.close(io);
+        const bytes = try allocator.alloc(u8, @intCast(part.size));
+        errdefer allocator.free(bytes);
+        if (try file.readPositionalAll(io, bytes, 0) != part.size) return error.Truncated;
+        if (!std.mem.eql(u8, &segment.recordsHash(bytes), &part.digest)) return error.Corrupt;
+        const header = try segment.decodeHeader(bytes[0..segment.header_len]);
+        if (!std.mem.eql(u8, &id, &header.journal_id)) return error.JournalIdMismatch;
+        if (part.sealed) {
+            var trailer: [segment.seal_len]u8 = undefined;
+            if (try file.readPositionalAll(io, &trailer, part.size) != trailer.len)
+                return error.Truncated;
+            const seal = try segment.decodeSeal(&trailer);
+            const region = bytes[segment.header_len..];
+            if (!std.mem.eql(u8, &seal, &segment.recordsHash(region))) return error.Corrupt;
+        }
+        return bytes;
+    }
+
+    pub fn records(bytes: []const u8) []const u8 {
+        return bytes[segment.header_len..];
+    }
+
+    pub fn decode(bytes: []const u8) !segment.Record {
+        return segment.decodeRecord(bytes);
+    }
+};
 
 /// The journal's subdirectory name: its id in lowercase hex.
 pub fn journalDirName(allocator: std.mem.Allocator, journal_id: [16]u8) ![]u8 {

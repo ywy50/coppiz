@@ -5,6 +5,16 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+### Added
+
+- `append-batch --prefix` captures the exact journal position and segment
+  hashes on request. A separate `verify-prefix` process checks that history
+  from disk while the writer continues to acknowledge appends.
+- Discover both commands with `append.batch.prefix` in `--capabilities`.
+  Existing batch framing, readiness and storage formats are unchanged.
+
 ## [0.6.0] - 2026-12-15
 
 ### Added

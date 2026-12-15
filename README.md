@@ -96,6 +96,7 @@ of trying an append and retrying it.
 | `append.stdin` | `append --payload-file -` reads standard input |
 | `append.batch` | `append-batch` accepts framed payloads and flushes one ID per entry |
 | `append.batch.ready` | `append-batch --ready` signals completed startup |
+| `append.batch.prefix` | `append-batch --prefix` and `verify-prefix` check live history |
 | `append.batch.read-first` | `--ready --read-first` streams history before readiness |
 | `read.length-prefixed` | `read --length-prefixed` writes binary frames |
 | `follow` | `follow` streams new records |
@@ -176,7 +177,7 @@ checks leadership and verifies that the journal exists and allows appends.
 It then flushes exactly `READY` followed by LF to stdout before reading
 the first frame. Sample a lease clock after receiving this line. The signal
 writes no journal entry and makes no guarantee about a future write.
-Without `--ready`, stdout still contains only entry IDs.
+Without `--ready` or `--prefix`, stdout contains only entry IDs.
 
 To read and then write without a second replay, check for
 `append.batch.read-first` and pass both `--ready --read-first`. Consume
@@ -190,6 +191,33 @@ Zero length here ends the history even for an empty journal. A zero-length
 If verification fails, close stdin without writing. If stdout ends before
 the readiness line, treat startup as failed and inspect stderr and the exit
 status. The writer holds both locks through the entire session.
+
+### Checking a live writer's history
+
+A single-member host can keep appending during a fresh disk check. Check
+for `append.batch.prefix` and start `append-batch` with `--prefix`. Startup
+reads the existing segments to initialize rolling hashes. The readiness
+and initial history options work as before.
+
+1. Between frames, send four bytes of value `0xff` with no body. With
+   `--prefix` this reserved length requests a boundary without appending.
+   Read one flushed line beginning with `PREFIX EPOCH:SEQ `. The position
+   is inclusive (`0:0` for empty history). Save the entire line unchanged
+   and the corresponding host history. The writer can resume immediately.
+2. In a separate process run `verify-prefix` with the same `--dir` and
+   `--journal`. Pass the line via `--token-file PATH` or use
+   `--token-file -` and close stdin after the line. Use a token directly
+   from your trusted writer. The token itself is unsigned.
+3. Compare the length-prefixed records against the saved history, using
+   the same framing and visibility as `--read-first`. Require four zero
+   bytes, then `VERIFIED EPOCH:SEQ` with LF matching the requested position,
+   then EOF and exit status zero. Discard partial output on any failure.
+
+The verifier opens files read-only, checks segment hashes and replays
+the control and selected data journal through the captured boundaries.
+It neither locks nor repairs the live store. Later writes fall outside
+the check. Verification still costs a full replay and uses a separate
+process's memory. Keep the writer open and avoid compaction until done.
 
 ### Retention
 
