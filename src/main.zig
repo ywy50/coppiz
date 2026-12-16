@@ -71,6 +71,7 @@ pub fn main(init: std.process.Init) !void {
                     "append.batch",
                     "append.batch.ready",
                     "append.batch.checkpoint",
+                    "append.batch.checkpoint.prefix",
                     "append.batch.group",
                     "append.batch.prefix",
                     "append.batch.read-first",
@@ -507,7 +508,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         }
     }
     if (read_first and !ready) return error.BadBatchArguments;
-    if (checkpoint and (!read_first or prefix_mode)) return error.BadBatchArguments;
+    if (checkpoint and !read_first) return error.BadBatchArguments;
     if (!checkpoint and resume_file != null) return error.BadBatchArguments;
     const dir = dir_arg orelse return error.MissingDir;
     const name = journal_arg orelse return error.MissingJournal;
@@ -531,7 +532,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     if ((group or checkpoint) and node.store.fsync != .every) return error.RequiresEvery;
     if (prefix_mode) {
         try node.store.trackPrefix(node.control.journal_id);
-        try node.store.trackPrefix(jid);
+        if (!checkpoint) try node.store.trackPrefix(jid);
     }
     if (ready) {
         if (!settings.getBool(schema.keyIndex("journal.allow_append").?))
@@ -548,8 +549,12 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
             if (checkpoint) {
                 if (node.epoch() != 1) return error.UnsupportedHistory;
                 const js = node.journals.get(jid) orelse return error.UnknownJournal;
-                var tail = Tail{ .node = node, .fold = &js.fold, .frames = &records };
-                try tail.start(resume_file);
+                var tail = Tail{
+                    .control = &node.control,
+                    .fold = &js.fold,
+                    .frames = &records,
+                };
+                try tail.start(node, resume_file);
                 last = tail.last;
             } else {
                 try node.readRange(jid, null, null, true, true, &records, Records.emit);
@@ -691,17 +696,17 @@ const Checkpoint = struct {
 };
 
 const Tail = struct {
-    node: *journal.Node,
+    control: *const coppiz.chain.FoldState,
     fold: *coppiz.chain.FoldState,
     frames: *Records,
     last: [32]u8 = @splat(0),
 
-    fn start(self: *Tail, path: ?[]const u8) !void {
+    fn start(self: *Tail, node: *journal.Node, path: ?[]const u8) !void {
         const jid = self.fold.journal_id;
         var part: ?Part = null;
         var archive: [32]u8 = @splat(0);
         if (path) |file| {
-            const saved = try Checkpoint.read(self.node, jid, file);
+            const saved = try Checkpoint.read(node, jid, file);
             part = saved.part;
             archive = saved.archive;
             self.last = saved.entry_hash;
@@ -709,17 +714,17 @@ const Tail = struct {
                 self.fold.head = saved.through;
                 self.fold.head_slot_hash = saved.slot_hash;
                 self.fold.last_slot_ts_ms = saved.timestamp;
-                try self.fold.authors.put(self.node.member_id, .{ .last_seq = saved.through.seq });
+                try self.fold.authors.put(node.member_id, .{ .last_seq = saved.through.seq });
             }
         }
-        try self.node.store.streamTail(jid, self.node.group_hash, part, archive, self);
+        try node.store.streamTail(jid, node.group_hash, part, archive, self);
     }
 
     pub fn consume(self: *Tail, bytes: []const u8) !void {
         var rest = bytes;
         if (rest.len == 0) return;
-        const records = try self.node.allocator.alloc(journal.store.StreamRecord, 1024);
-        defer self.node.allocator.free(records);
+        const records = try self.fold.allocator.alloc(journal.store.StreamRecord, 1024);
+        defer self.fold.allocator.free(records);
         while (rest.len != 0) {
             var n: usize = 0;
             while (n < records.len and rest.len != 0) : (n += 1) {
@@ -727,14 +732,14 @@ const Tail = struct {
                 const en = r.entry orelse return error.UnsupportedHistory;
                 if (en.kind != .data or en.ttl_ms != 0 or en.payload_omitted or
                     r.slot.epoch != 1 or en.author_seq != r.slot.seq or
-                    !std.mem.eql(u8, &en.author, &self.node.member_id))
+                    !std.mem.eql(u8, &en.author, &self.control.members.items[0].id))
                     return error.UnsupportedHistory;
                 if (!std.mem.eql(u8, &r.slot.entry_hash, &entry.entryHash(&en)))
                     return error.Corrupt;
                 records[n] = r;
                 rest = rest[r.next_offset..];
             }
-            try self.fold.applyBatch(&self.node.control, records[0..n], .prefix);
+            try self.fold.applyBatch(self.control, records[0..n], .prefix);
             for (records[0..n]) |*r| try self.frames.emit(&r.slot, &r.entry.?);
             self.last = records[n - 1].slot.entry_hash;
             self.fold.entries.clearRetainingCapacity();
@@ -770,6 +775,7 @@ const Prefix = struct {
     control: Boundary,
     data: Boundary,
     through: slot.Position,
+    archive: ?journal.store.Archive = null,
 };
 
 fn writePrefix(gpa: std.mem.Allocator, io: std.Io, node: *journal.Node, jid: [16]u8) !void {
@@ -780,12 +786,16 @@ fn writePrefix(gpa: std.mem.Allocator, io: std.Io, node: *journal.Node, jid: [16
     const token = Prefix{
         .control = control,
         .data = data,
+        .archive = if (node.store.streaming) .{
+            .group = node.group_hash,
+            .digest = node.store.archive,
+        } else null,
         .through = node.head(jid) orelse .{ .epoch = 0, .seq = 0 },
     };
     var buf: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &buf);
     try out.interface.print("PREFIX {f} ", .{token.through});
-    try std.json.Stringify.value(token, .{}, &out.interface);
+    try std.json.Stringify.value(token, .{ .emit_null_optional_fields = false }, &out.interface);
     try out.interface.writeByte('\n');
     try out.interface.flush();
 }
@@ -884,15 +894,32 @@ fn cmdVerifyPrefix(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8)
     if (control.members.items.len != 1 or control.epoch == null) return error.BadPrefix;
     const meta = control.journals.get(token.data.id) orelse return error.UnknownJournal;
     if (!std.mem.eql(u8, meta.name, name)) return error.UnknownJournal;
-    var data = try reader.replay(token.data, &control);
-    defer data.deinit();
-    const end = data.head orelse slot.Position{ .epoch = 0, .seq = 0 };
-    if (end.order(token.through) != .eq) return error.BadPrefix;
     var out_buf: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
-    try reader.emit(token.data, &data, &out.interface);
+    if (token.archive) |archive| {
+        if (token.data.parts.len != 1 or control.epoch.?.number != 1) return error.BadPrefix;
+        var fold = try coppiz.chain.FoldState.init(gpa, false, token.data.id);
+        defer fold.deinit();
+        var frames = Records{
+            .writer = &out.interface,
+            .framed = true,
+            .next = null,
+            .remaining = std.math.maxInt(u64),
+        };
+        var tail = Tail{ .control = &control, .fold = &fold, .frames = &frames };
+        try archive.audit(gpa, io, reader.dir, token.data.id, token.data.parts[0], &tail);
+        if (!std.mem.eql(u8, &fold.head_slot_hash, &token.data.hash)) return error.BadPrefix;
+        const end = fold.head orelse slot.Position{ .epoch = 0, .seq = 0 };
+        if (end.order(token.through) != .eq) return error.BadPrefix;
+    } else {
+        var data = try reader.replay(token.data, &control);
+        defer data.deinit();
+        const end = data.head orelse slot.Position{ .epoch = 0, .seq = 0 };
+        if (end.order(token.through) != .eq) return error.BadPrefix;
+        try reader.emit(token.data, &data, &out.interface);
+    }
     try out.interface.writeInt(u32, 0, .big);
-    try out.interface.print("VERIFIED {f}\n", .{end});
+    try out.interface.print("VERIFIED {f}\n", .{token.through});
     try out.interface.flush();
 }
 
@@ -1844,15 +1871,14 @@ test "doctor fails, naming the missing member key, on an empty directory" {
 //
 // These spawn the real binary as long-lived `serve` processes on loopback
 // TCP and drive them through the CLI (which falls back to the wire when the
-// data dir is locked). Ports are derived from the test process pid (with a
-// distinct offset per node) so an aborted earlier run — whose serve children
-// may outlive stop()'s wait — or a parallel checkout cannot collide on fixed
-// ports; the suite runs the tests sequentially.
+// data dir is locked). Ask the OS for an available loopback port. The spawned
+// server must bind it itself, so release the probe before launching it.
 
-fn testAddr(offset: u16) ![]u8 {
-    const pid: u32 = @intCast(@as(i64, std.c.getpid()));
-    const port = 20000 + @as(u16, @intCast(pid % 40000)) + offset;
-    return std.fmt.allocPrint(test_alloc, "127.0.0.1:{d}", .{port});
+fn testAddr() ![]u8 {
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var probe = try addr.listen(tio, .{ .mode = .stream });
+    defer probe.deinit(tio);
+    return std.fmt.allocPrint(test_alloc, "127.0.0.1:{d}", .{probe.socket.address.getPort()});
 }
 
 const ServingProc = struct {
@@ -1999,7 +2025,7 @@ test "process-level: a live cluster grows 1 → 2 → 3 members over TCP, founde
     // A founds the cluster with open admission.
     var a = try BinTest.init();
     defer a.deinit();
-    const addr_a = try testAddr(0);
+    const addr_a = try testAddr();
     defer test_alloc.free(addr_a);
     try writeToml(&a, addr_a, &.{}, "open");
     _ = try a.run(&.{ "init", "--dir", a.dir, "--journal", "main" });
@@ -2014,7 +2040,7 @@ test "process-level: a live cluster grows 1 → 2 → 3 members over TCP, founde
     // B joins, backfills, and reads what A wrote.
     var b = try BinTest.init();
     defer b.deinit();
-    const addr_b = try testAddr(1);
+    const addr_b = try testAddr();
     defer test_alloc.free(addr_b);
     try writeToml(&b, addr_b, &.{addr_a}, null);
     const pb = try b.spawn(&.{ "serve", "--dir", b.dir });
@@ -2034,7 +2060,7 @@ test "process-level: a live cluster grows 1 → 2 → 3 members over TCP, founde
     // B (a follower) appends and C reads the replicated entry.
     var c = try BinTest.init();
     defer c.deinit();
-    const addr_c = try testAddr(2);
+    const addr_c = try testAddr();
     defer test_alloc.free(addr_c);
     try writeToml(&c, addr_c, &.{addr_a}, null);
     const pc = try c.spawn(&.{ "serve", "--dir", c.dir });
@@ -2101,7 +2127,7 @@ fn pollRead(bt: *BinTest, needle: []const u8) ![]u8 {
 test "process-level: live reconfiguration freezes leadership.* and refuses to unfreeze live" {
     var a = try BinTest.init();
     defer a.deinit();
-    const addr_a = try testAddr(3);
+    const addr_a = try testAddr();
     defer test_alloc.free(addr_a);
     try writeToml(&a, addr_a, &.{}, null);
     _ = try a.run(&.{ "init", "--dir", a.dir, "--journal", "main" });
@@ -2151,7 +2177,7 @@ test "process-level: live reconfiguration freezes leadership.* and refuses to un
 test "process-level: a chain from a different genesis is refused admission" {
     var a = try BinTest.init();
     defer a.deinit();
-    const addr_a = try testAddr(4);
+    const addr_a = try testAddr();
     defer test_alloc.free(addr_a);
     try writeToml(&a, addr_a, &.{}, "open");
     _ = try a.run(&.{ "init", "--dir", a.dir, "--journal", "main" });
@@ -2163,7 +2189,7 @@ test "process-level: a chain from a different genesis is refused admission" {
     // D founds its OWN chain, then dials A's cluster as a seed peer.
     var d = try BinTest.init();
     defer d.deinit();
-    const addr_d = try testAddr(5);
+    const addr_d = try testAddr();
     defer test_alloc.free(addr_d);
     try writeToml(&d, addr_d, &.{addr_a}, "open");
     _ = try d.run(&.{ "init", "--dir", d.dir, "--journal", "main" });
@@ -2187,7 +2213,7 @@ test "process-level: a chain from a different genesis is refused admission" {
 test "process-level: members and doctor reach a serving node over the wire" {
     var a = try BinTest.init();
     defer a.deinit();
-    const addr_a = try testAddr(7);
+    const addr_a = try testAddr();
     defer test_alloc.free(addr_a);
     try writeToml(&a, addr_a, &.{}, "open");
     const init_out = try a.run(&.{ "init", "--dir", a.dir, "--journal", "main" });
@@ -2219,7 +2245,7 @@ test "process-level: the sidecar binary pairs with a serving coppiz over TCP (G2
     // over loopback TCP, like any host that links the library would.
     var a = try BinTest.init();
     defer a.deinit();
-    const addr_a = try testAddr(6);
+    const addr_a = try testAddr();
     defer test_alloc.free(addr_a);
     try writeToml(&a, addr_a, &.{}, null);
     _ = try a.run(&.{ "init", "--dir", a.dir, "--journal", "main" });
@@ -2428,7 +2454,7 @@ test "retention controls work offline and while serving" {
         defer bt.deinit();
         test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
         if (serve) {
-            const addr = try testAddr(15);
+            const addr = try testAddr();
             defer test_alloc.free(addr);
             try writeToml(&bt, addr, &.{}, "open");
             const proc = ServingProc{ .child = try bt.spawn(&.{ "serve", "--dir", bt.dir }) };
@@ -2789,4 +2815,55 @@ test "restart streams only the verified suffix and refuses a changed checkpoint"
         byte[0] ^= 1;
         try file.writePositionalAll(tio, &byte, offset);
     }
+}
+
+test "resumed writer captures full audit through a position before later writes" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const path = try std.fs.path.join(test_alloc, &.{ bt.dir, "input" });
+    defer test_alloc.free(path);
+    const saved = try std.fs.path.join(test_alloc, &.{ bt.dir, "saved" });
+    defer test_alloc.free(saved);
+    const args = [_][]const u8{
+        "append-batch", "--ready", "--read-first", "--checkpoint", "--group",
+        "--dir",        bt.dir,    "--journal",    "main",         "--payload-file",
+        path,
+    };
+    const frame = "\x00\x00\x00\x01";
+    try std.Io.Dir.cwd().writeFile(tio, .{
+        .sub_path = path,
+        .data = frame ++ "a\xff\xff\xff\xfd" ++ frame ++ "b",
+    });
+    const first = try bt.run(&args);
+    defer test_alloc.free(first);
+    var lines = std.mem.splitScalar(u8, first, '\n');
+    _ = lines.next();
+    _ = lines.next();
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = saved, .data = lines.next().? });
+    try std.Io.Dir.cwd().writeFile(tio, .{
+        .sub_path = path,
+        .data = "\xff\xff\xff\xff" ++ frame ++ "c",
+    });
+    const replies = try bt.run(&(args ++ .{ "--resume-file", saved, "--prefix" }));
+    defer test_alloc.free(replies);
+    const n = std.mem.readInt(u32, replies[0..4], .big);
+    try std.testing.expect(std.mem.endsWith(u8, replies[4..][0..n], " data b"));
+    const start = replies[4 + n ..];
+    try std.testing.expect(std.mem.startsWith(u8, start, "\x00\x00\x00\x00READY\nPREFIX 1:2 "));
+    const token = std.mem.sliceTo(start[10..], '\n');
+    try std.testing.expect(token.len < 4096);
+    try std.testing.expect(std.mem.endsWith(u8, replies, ":3\n"));
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = saved, .data = token });
+    const audit = try bt.run(&.{
+        "verify-prefix", "--dir", bt.dir, "--journal", "main", "--token-file", saved,
+    });
+    defer test_alloc.free(audit);
+    var rest = audit;
+    for ([_][]const u8{ " data a", " data b" }) |suffix| {
+        const size = std.mem.readInt(u32, rest[0..4], .big);
+        try std.testing.expect(std.mem.endsWith(u8, rest[4..][0..size], suffix));
+        rest = rest[4 + size ..];
+    }
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00VERIFIED 1:2\n", rest);
 }

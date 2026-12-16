@@ -907,9 +907,7 @@ pub const Store = struct {
     }
 
     fn archiveSeal(self: *Store, hash: [32]u8, size: u64) void {
-        var length: [8]u8 = undefined;
-        std.mem.writeInt(u64, &length, size, .big);
-        self.archive = segment.recordsHash(&(self.archive ++ length ++ hash));
+        self.archive = extendArchive(self.archive, hash, size);
     }
 
     pub fn streamTail(
@@ -1341,6 +1339,58 @@ fn findValidRecordAfter(records: []const u8, from: usize) bool {
     }
     return false;
 }
+
+fn extendArchive(previous: [32]u8, hash: [32]u8, size: u64) [32]u8 {
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, size, .big);
+    return segment.recordsHash(&(previous ++ length ++ hash));
+}
+
+pub const Archive = struct {
+    group: [32]u8,
+    digest: [32]u8,
+
+    /// Read every sealed payload. Only the captured head may grow or
+    /// acquire a seal during this pass. Never enumerate later files.
+    pub fn audit(
+        self: Archive,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+        id: [16]u8,
+        head: PrefixSegment,
+        ctx: anytype,
+    ) !void {
+        if (head.ordinal == 0 or head.sealed) return error.BadPrefix;
+        var digest: [32]u8 = @splat(0);
+        var ordinal: u64 = 1;
+        while (ordinal < head.ordinal) : (ordinal += 1) {
+            var buf: [80]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buf, "{x}/seg-{d:0>8}", .{ id, ordinal });
+            const file = try dir.openFile(io, path, .{ .mode = .read_only });
+            defer file.close(io);
+            const len = try file.length(io);
+            if (len < segment.header_len + segment.seal_len or
+                len > seal_threshold_default + 18 * 1024 * 1024) return error.BadArchive;
+            const bytes = try allocator.alloc(u8, @intCast(len));
+            defer allocator.free(bytes);
+            if (try file.readPositionalAll(io, bytes, 0) != len) return error.Truncated;
+            const header = try segment.decodeHeader(bytes[0..segment.header_len]);
+            if (!std.mem.eql(u8, &id, &header.journal_id) or
+                !std.mem.eql(u8, &self.group, &header.group_id)) return error.BadArchive;
+            const size = bytes.len - segment.seal_len;
+            const seal = try segment.decodeSeal(bytes[size..][0..segment.seal_len]);
+            const records = bytes[segment.header_len..size];
+            if (!std.mem.eql(u8, &seal, &segment.recordsHash(records))) return error.Corrupt;
+            digest = extendArchive(digest, seal, size);
+            try ctx.consume(records);
+        }
+        if (!std.mem.eql(u8, &digest, &self.digest)) return error.BadArchive;
+        const bytes = try head.read(allocator, io, dir, id);
+        defer allocator.free(bytes);
+        try ctx.consume(PrefixSegment.records(bytes));
+    }
+};
 
 pub const StreamRecord = segment.Record;
 
@@ -2258,4 +2308,49 @@ test "truncate drops the tail and keeps the prefix readable across a sealed segm
     var buf: [512]u8 = undefined;
     const rec = (try store.read(journal_id, .{ .epoch = 1, .seq = 4 }, &buf)).?;
     try std.testing.expectEqualStrings("after", rec.entry.?.payload);
+}
+
+test "compact audit reads sealed payloads and stops at a head that has since rolled" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    const id = "0123456789abcdef".*;
+    const group: [32]u8 = @splat(0x37);
+    const store = try Store.open(test_alloc, tio, try env.dataDir(), .{ .seal_threshold = 200 });
+    defer store.deinit();
+    try store.createJournal(id, group);
+    store.streaming = true;
+    try store.trackPrefix(id);
+    try appendN(store, id, 3);
+    const parts = try store.capturePrefix(id);
+    defer test_alloc.free(parts);
+    try std.testing.expectEqual(1, parts.len);
+    try std.testing.expectEqual(3, parts[0].ordinal);
+    const archive = Archive{ .group = group, .digest = store.archive };
+    try store.append(id, &testSlot(4), &testEntry(4, "later"));
+
+    const Counter = struct {
+        count: usize = 0,
+
+        pub fn consume(self: *@This(), bytes: []const u8) !void {
+            const rec = try segment.decodeRecord(bytes);
+            self.count += 1;
+            try std.testing.expectEqual(self.count, rec.slot.seq);
+            try std.testing.expectEqualStrings("payload", rec.entry.?.payload);
+        }
+    };
+    var counter = Counter{};
+    try archive.audit(test_alloc, tio, store.data_dir, id, parts[0], &counter);
+    try std.testing.expectEqual(3, counter.count);
+
+    const path = try std.fmt.allocPrint(test_alloc, "{x}/seg-00000001", .{id});
+    defer test_alloc.free(path);
+    const file = try store.data_dir.openFile(tio, path, .{ .mode = .read_write });
+    defer file.close(tio);
+    try file.writePositionalAll(tio, "X", try file.length(tio) - segment.seal_len - 1);
+    counter.count = 0;
+    try std.testing.expectError(
+        error.Corrupt,
+        archive.audit(test_alloc, tio, store.data_dir, id, parts[0], &counter),
+    );
+    try std.testing.expectEqual(0, counter.count);
 }

@@ -5,6 +5,17 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-16
+
+### Added
+
+- `append.batch.checkpoint.prefix` allows a checkpoint writer to export
+  full live audit boundaries with `--prefix`. The read-only verifier
+  checks every sealed payload from the beginning through the captured
+  position while later appends continue.
+- Combined tokens carry one archive digest and the active boundary.
+  Existing checkpoint files and ordinary prefix tokens remain compatible.
+
 ## [0.11.0] - 2026-12-16
 
 ### Added

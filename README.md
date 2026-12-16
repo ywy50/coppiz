@@ -103,6 +103,7 @@ of trying an append and retrying it.
 | `append.batch` | `append-batch` accepts framed payloads and flushes one ID per entry |
 | `append.batch.ready` | `append-batch --ready` signals completed startup |
 | `append.batch.checkpoint` | `--checkpoint` and `--resume-file` verify a saved boundary and stream the suffix |
+| `append.batch.checkpoint.prefix` | A checkpoint writer can also serve full live prefix checks |
 | `append.batch.group` | `append-batch --group` shares durability barriers across frames |
 | `append.batch.prefix` | `append-batch --prefix` and `verify-prefix` check live history |
 | `append.batch.read-first` | `--ready --read-first` streams history before readiness |
@@ -261,7 +262,7 @@ with one append-only data journal, the original epoch, default `every`
 syncs and a single control segment. The data journal must contain only
 complete data entries with no TTL and dense, matching author and slot
 sequences starting at one. Settings, stale marks and compaction require
-the ordinary writer. This mode supports `--group` and excludes `--prefix`.
+the ordinary writer. This mode supports `--group` and live full audits.
 
 1. Start `append-batch --checkpoint --ready --read-first` with the usual
    directory, journal and payload file arguments. With no saved checkpoint
@@ -286,6 +287,22 @@ history, archive headers and seals, and the exact bytes up to the boundary
 in its segment. It verifies every suffix record. It retains one active
 data file, one control file and at most one window of data entry metadata.
 It visits each old segment but trusts the payloads behind old seals.
+
+**Live full audits.** Check for `append.batch.checkpoint.prefix` on the
+writer and verifier before combining `--checkpoint` and `--prefix`.
+The two individual capabilities alone are insufficient. Add `--prefix`
+at startup, with or without a resume file. After readiness use the
+[ordinary live check protocol](#checking-a-live-writers-history).
+Request a fresh `PREFIX` line with `ff ff ff ff` and pass it unchanged
+to `verify-prefix`. The signed restart line has a different purpose.
+
+The verifier reads every original data record starting at the first,
+including payloads in old sealed files. It checks seals and the archive
+digest, then reads the captured byte range of the active segment even
+if that segment has since rolled over. Later records stay outside the
+audit. Buffer or stage the result until the final position, terminator,
+success marker and process exit all check out. Discard the entire output
+on failure, even if earlier frames looked valid.
 
 **Full audit and recovery.** Keep every segment. After closing the writer,
 use ordinary `read` or `--read-first` without checkpoint mode to recheck
