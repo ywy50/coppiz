@@ -102,6 +102,7 @@ of trying an append and retrying it.
 | `append.stdin` | `append --payload-file -` reads standard input |
 | `append.batch` | `append-batch` accepts framed payloads and flushes one ID per entry |
 | `append.batch.ready` | `append-batch --ready` signals completed startup |
+| `append.batch.checkpoint` | `--checkpoint` and `--resume-file` verify a saved boundary and stream the suffix |
 | `append.batch.group` | `append-batch --group` shares durability barriers across frames |
 | `append.batch.prefix` | `append-batch --prefix` and `verify-prefix` check live history |
 | `append.batch.read-first` | `--ready --read-first` streams history before readiness |
@@ -252,6 +253,47 @@ the control and selected data journal through the captured boundaries.
 It neither locks nor repairs the live store. Later writes fall outside
 the check. Verification still costs a full replay and uses a separate
 process's memory. Keep the writer open and avoid compaction until done.
+
+### Restarting from a trusted host snapshot
+
+Probe for `append.batch.checkpoint`. Use this mode for a single member
+with one append-only data journal, the original epoch, default `every`
+syncs and a single control segment. The data journal must contain only
+complete data entries with no TTL and dense, matching author and slot
+sequences starting at one. Settings, stale marks and compaction require
+the ordinary writer. This mode supports `--group` and excludes `--prefix`.
+
+1. Start `append-batch --checkpoint --ready --read-first` with the usual
+   directory, journal and payload file arguments. With no saved checkpoint
+   the writer verifies and streams all history before the zero frame and
+   `READY` line. Compare those records with your trusted history.
+2. After draining all outstanding IDs, send four bytes `ff ff ff fd` with
+   no body. The writer flushes a signed `CHECKPOINT EPOCH:SEQ …` line
+   without appending. Save that entire line with the corresponding verified
+   host snapshot. The position is inclusive, or `0:0` for empty history.
+   Publish the pair together. Keep the latest trusted pair outside the
+   journal and protect it from rollback.
+3. On restart add `--resume-file PATH` pointing to that line. Restore the
+   matching snapshot, then consume only records **after** its position.
+   Require the zero frame and `READY` before using the result. Compare
+   the suffix against all known acknowledgements before writing. A valid
+   old checkpoint cannot prove that a later acknowledged tail still exists.
+
+The signed line fits in 4 KiB. It binds the journal, control bytes, last
+slot and entry hashes, timestamp, segment offset and digest, and the
+ordered lengths and seals of earlier segments. Startup checks the control
+history, archive headers and seals, and the exact bytes up to the boundary
+in its segment. It verifies every suffix record. It retains one active
+data file, one control file and at most one window of data entry metadata.
+It visits each old segment but trusts the payloads behind old seals.
+
+**Full audit and recovery.** Keep every segment. After closing the writer,
+use ordinary `read` or `--read-first` without checkpoint mode to recheck
+all payloads and compare the entire backup. A changed control history,
+mismatched boundary, pending queue, malformed suffix or missing segment
+prevents readiness. Discard partial output. Investigate against a trusted
+backup before normal recovery and make a fresh snapshot after a full
+comparison. A checkpoint is neither a backup nor a host state snapshot.
 
 ### Verification on multicore machines
 

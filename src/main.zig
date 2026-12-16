@@ -70,6 +70,7 @@ pub fn main(init: std.process.Init) !void {
                     "append.stdin",
                     "append.batch",
                     "append.batch.ready",
+                    "append.batch.checkpoint",
                     "append.batch.group",
                     "append.batch.prefix",
                     "append.batch.read-first",
@@ -136,6 +137,7 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\  coppiz append --dir DIR --journal NAME [--ttl MS] --payload-file PATH|-
         \\  coppiz append-batch --dir DIR --journal NAME --payload-file PATH|-
         \\                       [--ready [--read-first]] [--prefix] [--group]
+        \\                       [--checkpoint [--resume-file PATH]]
         \\  coppiz verify-prefix --dir DIR --journal NAME --token-file PATH|-
         \\  coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
         \\               [--include-stale] [--include-expired]
@@ -201,10 +203,20 @@ fn loadConfig(
 /// Opens the data directory and the node, loading `coppiz.toml` when it
 /// exists (fsync policy and the queue bound).
 fn openNode(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !*journal.Node {
+    return openBatchNode(gpa, io, dir_path, false);
+}
+
+fn openBatchNode(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    streaming: bool,
+) !*journal.Node {
     var cfg = try loadConfig(gpa, io, dir_path, null);
     defer cfg.deinit();
     const data_dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     return journal.Node.open(gpa, io, data_dir, .{
+        .streaming = streaming,
         .fsync = cfg.fsync,
         .unslotted_max_bytes = cfg.unslotted_max_bytes,
     });
@@ -461,6 +473,9 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     var ready = false;
     var read_first = false;
     var prefix_mode = false;
+    var checkpoint = false;
+    var resume_file: ?[]const u8 = null;
+    var last: [32]u8 = @splat(0);
     var group = false;
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
@@ -471,6 +486,8 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
             read_first = true;
         } else if (std.mem.eql(u8, arg, "--prefix") and !prefix_mode) {
             prefix_mode = true;
+        } else if (std.mem.eql(u8, arg, "--checkpoint") and !checkpoint) {
+            checkpoint = true;
         } else if (std.mem.eql(u8, arg, "--group") and !group) {
             group = true;
         } else {
@@ -480,6 +497,8 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
                 &journal_arg
             else if (std.mem.eql(u8, arg, "--payload-file"))
                 &file_arg
+            else if (std.mem.eql(u8, arg, "--resume-file"))
+                &resume_file
             else
                 return error.BadBatchArguments;
             i += 1;
@@ -488,6 +507,8 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         }
     }
     if (read_first and !ready) return error.BadBatchArguments;
+    if (checkpoint and (!read_first or prefix_mode)) return error.BadBatchArguments;
+    if (!checkpoint and resume_file != null) return error.BadBatchArguments;
     const dir = dir_arg orelse return error.MissingDir;
     const name = journal_arg orelse return error.MissingJournal;
     const path = file_arg orelse return error.MissingPayload;
@@ -499,7 +520,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
 
     const guard = try cliLock(io, dir);
     defer guard.close(io);
-    const node = try openNode(gpa, io, dir);
+    const node = try openBatchNode(gpa, io, dir, checkpoint);
     defer node.deinit();
     if (node.control.members.items.len != 1) return error.RequiresSingleMember;
     const leader = node.leader() orelse return error.NoLeader;
@@ -507,7 +528,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
     const settings = node.journalSettings(jid) orelse return error.UnknownJournal;
     const max_bytes = settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
-    if (group and node.store.fsync != .every) return error.RequiresEvery;
+    if ((group or checkpoint) and node.store.fsync != .every) return error.RequiresEvery;
     if (prefix_mode) {
         try node.store.trackPrefix(node.control.journal_id);
         try node.store.trackPrefix(jid);
@@ -524,7 +545,15 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
                 .next = null,
                 .remaining = std.math.maxInt(u64),
             };
-            try node.readRange(jid, null, null, true, true, &records, Records.emit);
+            if (checkpoint) {
+                if (node.epoch() != 1) return error.UnsupportedHistory;
+                const js = node.journals.get(jid) orelse return error.UnknownJournal;
+                var tail = Tail{ .node = node, .fold = &js.fold, .frames = &records };
+                try tail.start(resume_file);
+                last = tail.last;
+            } else {
+                try node.readRange(jid, null, null, true, true, &records, Records.emit);
+            }
             // Every read frame contains at least a position, even for an
             // empty payload. Zero unambiguously ends the history.
             try out.interface.writeInt(u32, 0, .big);
@@ -538,8 +567,13 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         if (n == 0) return;
         if (n != prefix.len) return error.TruncatedBatchHeader;
         const len = std.mem.readInt(u32, &prefix, .big);
+        if (checkpoint and len == 0xfffffffd) {
+            try Checkpoint.write(node, jid, last);
+            continue;
+        }
         if (group and len == 0xfffffffe) {
             try readGroup(gpa, io, &input.interface, node, jid, max_bytes);
+            if (checkpoint) last = forgetStreamEntries(node, jid);
             continue;
         }
         if (prefix_mode and len == std.math.maxInt(u32)) {
@@ -553,6 +587,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         };
         defer gpa.free(payload);
         const id = try node.append(jid, payload, 0);
+        if (checkpoint) last = forgetStreamEntries(node, jid);
         try writeAck(io, id);
     }
 }
@@ -586,6 +621,137 @@ fn readGroup(
 }
 
 const Part = journal.store.PrefixSegment;
+const Checkpoint = struct {
+    version: u8 = 1,
+    journal_id: [16]u8,
+    control: [32]u8,
+    archive: [32]u8,
+    part: Part,
+    through: slot.Position,
+    timestamp: u64,
+    slot_hash: [32]u8,
+    entry_hash: [32]u8,
+
+    fn write(node: *journal.Node, jid: [16]u8, last: [32]u8) !void {
+        const data = &node.journals.get(jid).?.fold;
+        const parts = try node.store.capturePrefix(jid);
+        defer node.allocator.free(parts);
+        if (parts.len != 1) return error.BadCheckpoint;
+        const saved = Checkpoint{
+            .journal_id = jid,
+            .control = node.store.control_digest,
+            .archive = node.store.archive,
+            .part = parts[0],
+            .through = data.head orelse .{ .epoch = 0, .seq = 0 },
+            .timestamp = data.last_slot_ts_ms,
+            .slot_hash = data.head_slot_hash,
+            .entry_hash = last,
+        };
+        var message: [3960]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&message);
+        try writer.print("CHECKPOINT {f} ", .{saved.through});
+        try std.json.Stringify.value(saved, .{}, &writer);
+        const sig = try node.keypair.sign(writer.buffered(), null);
+        var buf: [4096]u8 = undefined;
+        var out = std.Io.File.stdout().writerStreaming(node.io, &buf);
+        try out.interface.print("{s} {x}\n", .{ writer.buffered(), sig.toBytes() });
+        try out.interface.flush();
+    }
+
+    fn read(node: *journal.Node, jid: [16]u8, path: []const u8) !Checkpoint {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(
+            node.io,
+            path,
+            node.allocator,
+            .limited(4096),
+        );
+        defer node.allocator.free(bytes);
+        const line = std.mem.trimEnd(u8, bytes, "\r\n");
+        const split = std.mem.lastIndexOfScalar(u8, line, ' ') orelse return error.BadCheckpoint;
+        const msg = line[0..split];
+        if (line.len - split != 129) return error.BadCheckpoint;
+        var sig: [64]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&sig, line[split + 1 ..]);
+        const signature = std.crypto.sign.Ed25519.Signature.fromBytes(sig);
+        try signature.verify(msg, node.keypair.public_key);
+        var fields = std.mem.splitScalar(u8, msg, ' ');
+        if (!std.mem.eql(u8, fields.next().?, "CHECKPOINT")) return error.BadCheckpoint;
+        const pos = fields.next() orelse return error.BadCheckpoint;
+        const parsed = try std.json.parseFromSlice(Checkpoint, node.allocator, fields.rest(), .{});
+        defer parsed.deinit();
+        const saved = parsed.value;
+        var buf: [64]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&buf, "{f}", .{saved.through});
+        if (saved.version != 1 or !std.mem.eql(u8, pos, expected) or
+            !std.mem.eql(u8, &saved.journal_id, &jid) or
+            !std.mem.eql(u8, &saved.control, &node.store.control_digest))
+            return error.BadCheckpoint;
+        return saved;
+    }
+};
+
+const Tail = struct {
+    node: *journal.Node,
+    fold: *coppiz.chain.FoldState,
+    frames: *Records,
+    last: [32]u8 = @splat(0),
+
+    fn start(self: *Tail, path: ?[]const u8) !void {
+        const jid = self.fold.journal_id;
+        var part: ?Part = null;
+        var archive: [32]u8 = @splat(0);
+        if (path) |file| {
+            const saved = try Checkpoint.read(self.node, jid, file);
+            part = saved.part;
+            archive = saved.archive;
+            self.last = saved.entry_hash;
+            if (saved.through.seq != 0) {
+                self.fold.head = saved.through;
+                self.fold.head_slot_hash = saved.slot_hash;
+                self.fold.last_slot_ts_ms = saved.timestamp;
+                try self.fold.authors.put(self.node.member_id, .{ .last_seq = saved.through.seq });
+            }
+        }
+        try self.node.store.streamTail(jid, self.node.group_hash, part, archive, self);
+    }
+
+    pub fn consume(self: *Tail, bytes: []const u8) !void {
+        var rest = bytes;
+        if (rest.len == 0) return;
+        const records = try self.node.allocator.alloc(journal.store.StreamRecord, 1024);
+        defer self.node.allocator.free(records);
+        while (rest.len != 0) {
+            var n: usize = 0;
+            while (n < records.len and rest.len != 0) : (n += 1) {
+                const r = try Part.decode(rest);
+                const en = r.entry orelse return error.UnsupportedHistory;
+                if (en.kind != .data or en.ttl_ms != 0 or en.payload_omitted or
+                    r.slot.epoch != 1 or en.author_seq != r.slot.seq or
+                    !std.mem.eql(u8, &en.author, &self.node.member_id))
+                    return error.UnsupportedHistory;
+                if (!std.mem.eql(u8, &r.slot.entry_hash, &entry.entryHash(&en)))
+                    return error.Corrupt;
+                records[n] = r;
+                rest = rest[r.next_offset..];
+            }
+            try self.fold.applyBatch(&self.node.control, records[0..n], .prefix);
+            for (records[0..n]) |*r| try self.frames.emit(&r.slot, &r.entry.?);
+            self.last = records[n - 1].slot.entry_hash;
+            self.fold.entries.clearRetainingCapacity();
+        }
+    }
+};
+
+fn forgetStreamEntries(node: *journal.Node, jid: [16]u8) [32]u8 {
+    const fold = &node.journals.get(jid).?.fold;
+    const last = fold.entries.get(.{
+        .author = node.member_id,
+        .author_seq = fold.head.?.seq,
+    }).?.entry_hash;
+    fold.entries.clearRetainingCapacity();
+    return last;
+}
+
 const Boundary = struct {
     id: [16]u8,
     hash: [32]u8,
@@ -2552,4 +2718,75 @@ test "group commit orders replies, permits singles and rejects short groups befo
     const history = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
     defer test_alloc.free(history);
     try std.testing.expectEqual(3, std.mem.count(u8, history, " data "));
+}
+
+test "restart streams only the verified suffix and refuses a changed checkpoint" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const path = try std.fs.path.join(test_alloc, &.{ bt.dir, "input" });
+    defer test_alloc.free(path);
+    const saved = try std.fs.path.join(test_alloc, &.{ bt.dir, "trusted" });
+    defer test_alloc.free(saved);
+    const args = [_][]const u8{
+        "append-batch",   "--ready", "--read-first", "--checkpoint",
+        "--dir",          bt.dir,    "--journal",    "main",
+        "--payload-file", path,
+    };
+    try std.Io.Dir.cwd().writeFile(tio, .{
+        .sub_path = path,
+        .data = "\x00\x00\x00\x01a\xff\xff\xff\xfd\x00\x00\x00\x01b",
+    });
+    const replies = try bt.run(&args);
+    defer test_alloc.free(replies);
+    var lines = std.mem.splitScalar(u8, replies, '\n');
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00READY", lines.next().?);
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, ":1"));
+    const token = lines.next().?;
+    try std.testing.expect(std.mem.startsWith(u8, token, "CHECKPOINT 1:1 "));
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = saved, .data = token });
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = path, .data = "\x00\x00\x00\x01c" });
+    const restart = args ++ .{ "--resume-file", saved };
+    const out = try bt.run(&restart);
+    defer test_alloc.free(out);
+    const size = std.mem.readInt(u32, out[0..4], .big);
+    try std.testing.expect(std.mem.endsWith(u8, out[4..][0..size], " data b"));
+    try std.testing.expect(std.mem.startsWith(u8, out[4 + size ..], "\x00\x00\x00\x00READY\n"));
+    try std.testing.expect(std.mem.endsWith(u8, out, ":3\n"));
+    const bad = try test_alloc.dupe(u8, token);
+    defer test_alloc.free(bad);
+    bad[16] ^= 1;
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = saved, .data = bad });
+    const failed = try bt.runRaw(&restart);
+    defer test_alloc.free(failed.out);
+    try std.testing.expect(failed.code != 0);
+    try std.testing.expectEqualStrings("", failed.out);
+    const all = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
+    defer test_alloc.free(all);
+    try std.testing.expectEqual(3, std.mem.count(u8, all, " data "));
+
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = saved, .data = token });
+    const jid = blk: {
+        const node = try openNode(test_alloc, tio, bt.dir);
+        defer node.deinit();
+        break :blk node.journalIdByName("main").?;
+    };
+    const name = try std.fmt.allocPrint(test_alloc, "{s}/{x}/seg-00000001", .{ bt.dir, jid });
+    defer test_alloc.free(name);
+    const file = try std.Io.Dir.cwd().openFile(tio, name, .{ .mode = .read_write });
+    defer file.close(tio);
+    const end = try file.length(tio);
+    for ([_]u64{ end - 1, 60 }) |offset| {
+        var byte: [1]u8 = undefined;
+        try std.testing.expectEqual(1, try file.readPositionalAll(tio, &byte, offset));
+        byte[0] ^= 1;
+        try file.writePositionalAll(tio, &byte, offset);
+        const corrupt = try bt.runRaw(&restart);
+        defer test_alloc.free(corrupt.out);
+        try std.testing.expect(corrupt.code != 0);
+        try std.testing.expectEqualStrings("", corrupt.out);
+        try std.testing.expectEqual(end, try file.length(tio));
+        byte[0] ^= 1;
+        try file.writePositionalAll(tio, &byte, offset);
+    }
 }

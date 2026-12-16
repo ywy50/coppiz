@@ -44,6 +44,7 @@ pub const seal_threshold_default: u64 = 64 * 1024 * 1024;
 pub const data_file_perm: std.Io.File.Permissions = .fromMode(0o600);
 
 pub const OpenOptions = struct {
+    streaming: bool = false,
     fsync: Fsync = .every,
     seal_threshold: u64 = seal_threshold_default,
 };
@@ -100,6 +101,9 @@ const JournalDir = struct {
 };
 
 pub const Store = struct {
+    streaming: bool = false,
+    archive: [32]u8 = @splat(0),
+    control_digest: [32]u8 = @splat(0),
     allocator: std.mem.Allocator,
     io: std.Io,
     data_dir: std.Io.Dir,
@@ -148,7 +152,8 @@ pub const Store = struct {
         };
         errdefer store.destroyJournals();
 
-        try store.loadAll(data_dir);
+        store.streaming = options.streaming;
+        if (store.streaming) try store.loadControlOnly() else try store.loadAll(data_dir);
         return store;
     }
 
@@ -279,7 +284,7 @@ pub const Store = struct {
         const offset = segment.header_len + jd.head_records_len;
         try head.file.writePositionalAll(self.io, buf, offset);
         if (head.digest) |*hash| hash.update(buf);
-        try jd.index.put(sl.position(), .{
+        if (!self.streaming) try jd.index.put(sl.position(), .{
             .segment = jd.segments.items.len - 1,
             .offset = offset,
         });
@@ -373,6 +378,11 @@ pub const Store = struct {
             .sealed = false,
         });
         jd.head_records_len = 0;
+        if (self.streaming) {
+            self.archiveSeal(hash, segment.header_len + jd.segments.items[0].records_len);
+            const old = jd.segments.orderedRemove(0);
+            old.file.close(self.io);
+        }
     }
 
     /// sealHead syncs each closed segment under the batched policy.
@@ -831,6 +841,171 @@ pub const Store = struct {
     /// Loads every journal subdirectory, scanning segments, building the
     /// index and truncating torn tails. A wrong segment version is refused
     /// (G5); a byte flip fails the CRC at the offending position (G3).
+    // Streaming writers keep one active data file. Older files stay in
+    // place for ordinary cold reads and full audits.
+    fn segmentCount(self: *Store, dir: std.Io.Dir) !u64 {
+        var count: u64 = 0;
+        var highest: u64 = 0;
+        var it = dir.iterate();
+        while (try it.next(self.io)) |item| {
+            if (!std.mem.startsWith(u8, item.name, "seg-")) continue;
+            if (item.kind != .file) return error.BadArchive;
+            const n = try std.fmt.parseUnsigned(u64, item.name[4..], 10);
+            var buf: [32]u8 = undefined;
+            const canonical = try std.fmt.bufPrint(&buf, "seg-{d:0>8}", .{n});
+            if (n == 0 or !std.mem.eql(u8, item.name, canonical)) return error.BadArchive;
+            highest = @max(highest, n);
+            count += 1;
+        }
+        if (count == 0 or highest != count) return error.BadArchive;
+        return count;
+    }
+
+    fn loadControlOnly(self: *Store) !void {
+        var it = self.data_dir.iterate();
+        var count: usize = 0;
+        while (try it.next(self.io)) |item| {
+            if (item.kind != .directory) continue;
+            const id = hexToJournalId(item.name) catch continue;
+            count += 1;
+            const dir = try self.data_dir.openDir(self.io, item.name, .{ .iterate = true });
+            defer dir.close(self.io);
+            const file = try dir.openFile(self.io, "seg-00000001", .{});
+            defer file.close(self.io);
+            // Locate genesis without reading any archived data payload.
+            const offset = segment.header_len + segment.record_prefix_len + slot.encoded_len;
+            var kind: [2]u8 = undefined;
+            if (try file.readPositionalAll(self.io, &kind, offset + 6) != kind.len) continue;
+            if (std.mem.readInt(u16, &kind, .little) != @backingInt(entry.Kind.genesis))
+                continue;
+            if (try self.segmentCount(dir) != 1 or self.journals.count() != 0)
+                return error.UnsupportedHistory;
+            // Validate before the ordinary loader can attempt tail recovery.
+            const end = try file.length(self.io);
+            if (end < segment.header_len or end > seal_threshold_default)
+                return error.UnsupportedHistory;
+            const data = try self.allocator.alloc(u8, @intCast(end));
+            defer self.allocator.free(data);
+            if (try file.readPositionalAll(self.io, data, 0) != end) return error.Truncated;
+            const header = try segment.decodeHeader(data[0..segment.header_len]);
+            const first = try segment.decodeRecord(data[segment.header_len..]);
+            const en = first.entry orelse return error.Corrupt;
+            if (en.kind != .genesis or !std.mem.eql(u8, &header.group_id, &entry.entryHash(&en)))
+                return error.Corrupt;
+            var rest = data[segment.header_len..];
+            while (rest.len != 0) {
+                const r = try segment.decodeRecord(rest);
+                const e = r.entry orelse return error.Corrupt;
+                if (!std.mem.eql(u8, &r.slot.entry_hash, &entry.entryHash(&e)))
+                    return error.Corrupt;
+                rest = rest[r.next_offset..];
+            }
+            self.control_digest = segment.recordsHash(data);
+            try self.loadJournal(self.data_dir, id);
+        }
+        if (count != 2 or self.journals.count() != 1) return error.UnsupportedHistory;
+    }
+
+    fn archiveSeal(self: *Store, hash: [32]u8, size: u64) void {
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, size, .big);
+        self.archive = segment.recordsHash(&(self.archive ++ length ++ hash));
+    }
+
+    pub fn streamTail(
+        self: *Store,
+        id: [16]u8,
+        group: [32]u8,
+        start: ?PrefixSegment,
+        expected_archive: [32]u8,
+        ctx: anytype,
+    ) !void {
+        if (!self.streaming or self.hasJournal(id)) return error.UnsupportedHistory;
+        const name = try journalDirName(self.allocator, id);
+        defer self.allocator.free(name);
+        const dir = try self.data_dir.openDir(self.io, name, .{ .iterate = true });
+        errdefer dir.close(self.io);
+        const count = try self.segmentCount(dir);
+        const boundary = if (start) |part| part.ordinal else 1;
+        if (boundary == 0 or boundary > count) return error.BadCheckpoint;
+        const jd = try self.allocator.create(JournalDir);
+        errdefer self.allocator.destroy(jd);
+        jd.* = .{
+            .dir = dir,
+            .segments = .empty,
+            .index = std.AutoHashMap(slot.Position, IndexEntry).init(self.allocator),
+            .head_records_len = 0,
+            .next_ordinal = count + 1,
+        };
+        errdefer jd.segments.deinit(self.allocator);
+        var ordinal: u64 = 1;
+        while (ordinal <= count) : (ordinal += 1) {
+            var buf: [32]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buf, "seg-{d:0>8}", .{ordinal});
+            const file = try dir.openFile(self.io, path, .{
+                .mode = if (ordinal == count) .read_write else .read_only,
+            });
+            var adopted = false;
+            defer if (!adopted) file.close(self.io);
+            const end = try file.length(self.io);
+            if (end < segment.header_len or end > seal_threshold_default + 18 * 1024 * 1024)
+                return error.BadArchive;
+            var raw: [segment.header_len]u8 = undefined;
+            if (try file.readPositionalAll(self.io, &raw, 0) != raw.len) return error.Truncated;
+            const header = try segment.decodeHeader(&raw);
+            if (!std.mem.eql(u8, &header.journal_id, &id) or
+                !std.mem.eql(u8, &header.group_id, &group)) return error.BadArchive;
+            var size = end;
+            var seal: ?[32]u8 = null;
+            if (ordinal < count) {
+                var trailer: [segment.seal_len]u8 = undefined;
+                if (end < segment.header_len + trailer.len) return error.Truncated;
+                size -= trailer.len;
+                if (try file.readPositionalAll(self.io, &trailer, size) != trailer.len)
+                    return error.Truncated;
+                seal = try segment.decodeSeal(&trailer);
+            }
+            if (ordinal < boundary) {
+                self.archiveSeal(seal.?, size);
+                continue;
+            }
+            const bytes = try self.allocator.alloc(u8, @intCast(size));
+            defer self.allocator.free(bytes);
+            if (try file.readPositionalAll(self.io, bytes, 0) != size) return error.Truncated;
+            var skip: usize = segment.header_len;
+            if (ordinal == boundary) {
+                if (!std.mem.eql(u8, &self.archive, &expected_archive)) return error.BadArchive;
+                if (start) |part| {
+                    if (part.sealed or part.size < skip or part.size > size)
+                        return error.BadCheckpoint;
+                    skip = @intCast(part.size);
+                    if (!std.mem.eql(u8, &part.digest, &segment.recordsHash(bytes[0..skip])))
+                        return error.BadCheckpoint;
+                }
+            }
+            if (seal) |hash| {
+                if (!std.mem.eql(u8, &hash, &segment.recordsHash(bytes[segment.header_len..])))
+                    return error.Corrupt;
+                self.archiveSeal(hash, size);
+            }
+            try ctx.consume(bytes[skip..]);
+            if (ordinal == count) {
+                var digest = Sha256.init(.{});
+                digest.update(bytes);
+                jd.head_records_len = size - segment.header_len;
+                try jd.segments.append(self.allocator, .{
+                    .file = file,
+                    .ordinal = ordinal,
+                    .records_len = jd.head_records_len,
+                    .sealed = false,
+                    .digest = digest,
+                });
+                try self.journals.put(id, jd);
+                adopted = true;
+            }
+        }
+    }
+
     fn loadAll(self: *Store, data_dir: std.Io.Dir) !void {
         var it = data_dir.iterate();
         while (try it.next(self.io)) |dirent| {
@@ -1166,6 +1341,8 @@ fn findValidRecordAfter(records: []const u8, from: usize) bool {
     }
     return false;
 }
+
+pub const StreamRecord = segment.Record;
 
 /// An immutable boundary supplied by a trusted running writer. A head may
 /// grow or become sealed after capture. Only read its original byte range.

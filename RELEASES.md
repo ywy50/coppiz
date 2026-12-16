@@ -31,7 +31,7 @@ https://github.com/ywy50/coppiz/releases
 The Linux executables are static. The macOS builds are unnotarized.
 If your Mac requires notarization, use the [source build](README.md#quick-start).
 
-This installs v0.10.0 under your home directory. It needs `curl`, `awk`
+This installs v0.11.0 under your home directory. It needs `curl`, `awk`
 and either `sha256sum` or `shasum`. It stops before installation if the
 download or checksum fails. A checksum from the same release detects a
 damaged download. It gives no independent guarantee of origin.
@@ -46,7 +46,7 @@ damaged download. It gives no independent guarantee of origin.
     Darwin-arm64) target=darwin_arm64 ;;
     *) echo 'Unsupported system' >&2; exit 1 ;;
   esac
-  version=0.10.0
+  version=0.11.0
   file=coppiz_${version}_${target}
   url=https://github.com/ywy50/coppiz/releases/download/v$version
   work=$(mktemp -d)

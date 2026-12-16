@@ -39,6 +39,7 @@ pub fn wallClock(io: std.Io) i64 {
 }
 
 pub const OpenOptions = struct {
+    streaming: bool = false,
     /// Injectable wall clock (ms since epoch) for slot stamps and read
     /// visibility.
     now: *const fn (std.Io) i64 = wallClock,
@@ -105,7 +106,10 @@ pub const Node = struct {
         data_dir: std.Io.Dir,
         options: OpenOptions,
     ) anyerror!*Node {
-        const st = try store.Store.open(allocator, io, data_dir, .{ .fsync = options.fsync });
+        const st = try store.Store.open(allocator, io, data_dir, .{
+            .fsync = options.fsync,
+            .streaming = options.streaming,
+        });
         errdefer st.deinit();
         const q_value = try queue.Queue.open(
             allocator,
@@ -163,7 +167,17 @@ pub const Node = struct {
         } else {
             node.group_hash = try node.store.groupIdOf(node.control.journal_id);
         }
-        if (!options.replay_forward) try node.replayQueue();
+        if (options.streaming) {
+            if (q.queued_bytes != 0) return error.RecoveryRequired;
+            if (node.control.journals.count() != 1) return error.UnsupportedHistory;
+            var it = node.control.journals.keyIterator();
+            const jid = it.next().?.*;
+            const js = try allocator.create(JournalState);
+            errdefer allocator.destroy(js);
+            js.fold = try chain.FoldState.init(allocator, false, jid);
+            errdefer js.fold.deinit();
+            try node.journals.put(jid, js);
+        } else if (!options.replay_forward) try node.replayQueue();
         return node;
     }
 

@@ -5,6 +5,18 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-16
+
+### Added
+
+- Single-member hosts with one append-only journal can save a signed
+  checkpoint alongside a trusted snapshot. On restart the writer checks
+  the boundary and streams the verified suffix before readiness.
+- Discover `append.batch.checkpoint` and use `append-batch --checkpoint
+  --ready --read-first` with an optional `--resume-file PATH`. Old sealed
+  segments stay available for full audits. Checkpoint mode bounds live
+  data indexes and open files without changing the storage format.
+
 ## [0.10.0] - 2026-12-16
 
 ### Added
