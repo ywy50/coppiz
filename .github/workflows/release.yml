@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.8'
+          enable-cache: false
+      - name: Check release safeguards
+        run: |
+          uv run --no-project python -B -m unittest discover -s scripts -v
+          uv run --no-project scripts/project-kit.py docs-check
+      - name: Install Zig 0.17.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          echo '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig.tar.xz' | sha256sum -c -
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Test GNU and musl targets and build all four executables
+        shell: bash
+        run: |
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            uv run --no-project python -B scripts/release.py rehearse "$RUNNER_TEMP/artifacts"
+          else
+            uv run --no-project python -B scripts/release.py package "$GITHUB_REF_NAME" "$RUNNER_TEMP/artifacts"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/artifacts/
+          name: release-files
+          retention-days: 2
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: linux_amd64 }
+          - { runner: ubuntu-24.04-arm, target: linux_arm64 }
+          - { runner: macos-15-intel, target: darwin_amd64 }
+          - { runner: macos-15, target: darwin_arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.8'
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/artifacts
+      - name: Verify all downloads and exercise the native journal
+        env:
+          TARGET: ${{ matrix.target }}
+        run: uv run --no-project python -B scripts/release.py smoke --target "$TARGET" "$RUNNER_TEMP/artifacts"
+
+  publish:
+    needs: smoke
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.8'
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/artifacts
+      - name: Recheck source, tag and downloaded files without executing them
+        run: uv run --no-project python -B scripts/release.py verify "$GITHUB_REF_NAME" "$RUNNER_TEMP/artifacts" > "$RUNNER_TEMP/notes.md"
+      - name: Publish only for the original remote tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish.sh

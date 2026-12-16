@@ -25,13 +25,7 @@ pub fn main() !void {
     // page_allocator is thread-safe (the node loops allocate on the io's
     // workers) and needs no setup or teardown — right for a demo host.
     const gpa = std.heap.page_allocator;
-    // Three nodes need more async slots than `Io.Threaded`'s default gives:
-    // each `ClusterNode` holds three permanently (loop, timer, accept) plus
-    // one reader per connection, so a three-member mesh holds 15 while the
-    // default limit is `cpu_count - 1`. Past the limit `groupAsync` runs the
-    // task eagerly on the calling thread, and the third `start()` never
-    // returns (bug 2026-08-29-embed-cluster-async-limit-deadlock).
-    var io_state = std.Io.Threaded.init(gpa, .{ .async_limit = .limited(64) });
+    var io_state = std.Io.Threaded.init(gpa, .{});
     defer io_state.deinit();
     const io = io_state.io();
     try runDemo(gpa, io);
@@ -39,13 +33,7 @@ pub fn main() !void {
 
 test "embed-cluster: three embedded nodes join, host appends, a partition heals into one chain" {
     const gpa = std.heap.page_allocator;
-    // Three nodes need more async slots than `Io.Threaded`'s default gives:
-    // each `ClusterNode` holds three permanently (loop, timer, accept) plus
-    // one reader per connection, so a three-member mesh holds 15 while the
-    // default limit is `cpu_count - 1`. Past the limit `groupAsync` runs the
-    // task eagerly on the calling thread, and the third `start()` never
-    // returns (bug 2026-08-29-embed-cluster-async-limit-deadlock).
-    var io_state = std.Io.Threaded.init(gpa, .{ .async_limit = .limited(64) });
+    var io_state = std.Io.Threaded.init(gpa, .{});
     defer io_state.deinit();
     const io = io_state.io();
     try runDemo(gpa, io);
@@ -109,19 +97,27 @@ fn spawnNode(
     var node = try journal.Node.open(gpa, io, data_dir, .{ .replay_forward = true });
     errdefer node.deinit();
     const listener = try hub.listen(io, gpa, address);
+    errdefer listener.close(io);
     const dialer = try hub.dialer(gpa, address);
+    errdefer dialer.deinit();
     const seeds: []const []const u8 = if (seed) |s| blk: {
         const list = try gpa.alloc([]const u8, 1);
         list[0] = s;
         break :blk list;
     } else &.{};
+    errdefer if (seeds.len > 0) gpa.free(seeds);
     var cn = try cluster.ClusterNode.init(gpa, io, node, .{
         .transport = dialer,
         .listener = listener,
         .address = address,
         .seed_peers = seeds,
     });
-    cn.start();
+    errdefer cn.deinit();
+    try cn.startChecked();
+    errdefer {
+        cn.stop();
+        cn.waitForStop();
+    }
     const client_ptr = try gpa.create(coppiz.net.client.Client);
     errdefer gpa.destroy(client_ptr);
     client_ptr.* = try coppiz.net.client.Client.connectTransport(
@@ -134,6 +130,7 @@ fn spawnNode(
         @as([32]u8, @splat(0)),
         "",
     );
+    errdefer client_ptr.deinit();
     _ = try client_ptr.helloAck();
     return .{
         .node = node,

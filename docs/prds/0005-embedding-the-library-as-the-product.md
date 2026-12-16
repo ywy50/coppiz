@@ -9,6 +9,10 @@ problem, not for clanker specifically. Source of truth: `src/root.zig`
 `src/api/` (a service API) is deferred behind the first non-Zig consumer
 ([ADR 0007](../adrs/0007-the-library-is-the-primary-surface.md)).
 
+Since v0.10.0 a host can use `ClusterNode.startChecked()` to detect an
+unavailable worker. The original `start()` remains available. CLI commands
+preserve earlier writes when stdout or stderr is a shared regular file.
+
 The embedded write path shipped with the cluster loop:
 `cluster.ClusterNode.localAppend` runs a host's append through the loop -
 durable queue, then the leader slots or the follower forwards - so a host
@@ -27,7 +31,9 @@ heal, with the host's writes readable throughout, read through the loop),
 the G2 pairing, against a real `coppiz serve` over TCP), and, since
 2026-08-30, `short-process` (a command-line tool that opens, appends,
 reads and closes once per invocation) - built by `zig
-build examples` and each a test run by `zig build test`. A three-member
+build examples` and each a test run by `zig build test`.
+
+A three-member
 partition that elects a second leader does not yet merge reliably in the
 node loop (its two-member merge is e2e-tested; the three-member case is
 reported in PRD 0003's status).
@@ -135,12 +141,16 @@ listener, peers and admission are fields of the same `open` options or of
 `coppiz.toml` in the data directory; adding them later is what turns the
 embedded journal into a cluster member without changing the host's code.
 
-**I/O and threads.** The library takes a `std.Io` from the host and does all
-network and disk work through it. Heartbeats, backfill and the leader's
-checkpoint cadence run on an `io.concurrent` worker the host starts by
-calling `node.run()`, or on the host's own loop by calling `node.tick()`.
-Nothing runs until the host says so - which is what lets a host with a rule
-like "one process owns the sockets" keep it.
+**I/O and threads.** The host supplies a `std.Io`. No cluster worker
+starts until the host calls `startChecked()` or `start()`. The loop,
+timer, optional listener, readers and dials require concurrent execution.
+A host can use the default `std.Io.Threaded` even on one CPU.
+
+If startup cannot reserve workers, Coppiz cancels the partial group and
+leaves the node stopped. `startChecked()` reports
+`error.ConcurrencyUnavailable`. The CLI uses this checked form. A reader
+that cannot start closes just its connection. Failed dials follow the
+normal retry schedule.
 
 **One data directory, one process (v1).** `open` takes a flock on
 `<data_dir>/lock`; a second process gets `locked`. This is the one SQLite
@@ -276,8 +286,8 @@ example: its RFC 0019 and stage-1 spike note.
   process table).
 - [x] (G4) `follow` delivers a new slot to a callback without the host
   polling.
-- [x] (G5) No thread exists before `run()`; a test counts them. The library
-  spawns nothing until a `ClusterNode.start()`; the size-1 path creates no
+- [x] (G5) No cluster worker exists before the host calls `start()` or
+  `startChecked()`. The size-1 path creates no
   threads at all. Pinned 2026-08-29 by `(PRD 0005 G5) no thread exists
   before start(), and the size-1 path needs none` in `src/cluster/node.zig`.
   It counts the worker threads of an `Io.Threaded` the test owns
@@ -286,7 +296,12 @@ example: its RFC 0019 and stage-1 spike note.
   The test is two-sided: the count is 0 after `journal.Node.open`, an
   append and a read at size 1, and still 0 after `ClusterNode.init`, then
   above 0 once `start()` has run. The size-1 half runs on an `Io` whose
-  async limit is `.nothing`, so a worker cannot be spawned at all.
+  concurrent and async limits are both `.nothing`.
+- [x] The [cluster regression tests](../../src/cluster/node.zig) exercise
+  a complete wire round trip without async slots and check cleanup after
+  worker allocation fails.
+- [x] The [CLI tests](../../src/main.zig) preserve the inherited stdout and
+  stderr offsets when the parent redirects several commands to one file.
 - [ ] (G6) A host can reach every library call through one function it
   gates itself - the clanker branch's `ck_state` is the first proof, with
   no filesystem grant and no `network_allow` on the guest side.

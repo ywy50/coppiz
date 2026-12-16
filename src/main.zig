@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
     while (args.next()) |a| try argv.append(gpa, a);
 
     if (argv.items.len < 2) {
-        var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buf);
+        var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
         try printUsage(&stderr_writer.interface);
         return error.MissingCommand;
     }
@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
     const version = std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "version");
     if (help or version or std.mem.eql(u8, cmd, "--capabilities")) {
         var buf: [2048]u8 = undefined;
-        var out = std.Io.File.stdout().writer(io, &buf);
+        var out = std.Io.File.stdout().writerStreaming(io, &buf);
         if (help) {
             try printUsage(&out.interface);
         } else if (version) {
@@ -102,7 +102,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "doctor")) return cmdDoctor(gpa, io, argv.items[2..]);
     if (std.mem.eql(u8, cmd, "settings")) return cmdSettings(gpa, io, argv.items[2..]);
     if (std.mem.eql(u8, cmd, "admit")) return cmdAdmit(gpa, io, argv.items[2..]);
-    var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buf);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
     try printUsage(&stderr_writer.interface);
     return error.UnknownCommand;
 }
@@ -319,7 +319,7 @@ fn cmdServe(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void 
             error.PeerEntryEmpty => "needs an address, a public_key, or both",
             else => return err,
         };
-        var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buf);
+        var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
         try stderr_writer.interface.print(
             "coppiz: [[peers]] entry {d}: {s}\n",
             .{ bad_peer + 1, reason },
@@ -330,6 +330,7 @@ fn cmdServe(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void 
 
     const tcp = net.transport.TcpTransport{ .allocator = gpa };
     const listener = try net.transport.tcpListen(gpa, io, listen);
+    defer listener.close(io);
     const cluster_node = try coppiz.cluster.ClusterNode.init(gpa, io, node, .{
         .transport = tcp.transport(),
         .listener = listener,
@@ -339,7 +340,7 @@ fn cmdServe(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void 
     });
     defer cluster_node.deinit();
 
-    cluster_node.start();
+    try cluster_node.startChecked();
     // Blocks until the loop stops (a fatal error or `stop`), then cancels
     // the remaining tasks and returns.
     cluster_node.waitForStop();
@@ -444,7 +445,7 @@ fn cmdAppend(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
 
 fn writeAck(io: std.Io, id: entry.Id) !void {
     var buf: [128]u8 = undefined;
-    var out = std.Io.File.stdout().writer(io, &buf);
+    var out = std.Io.File.stdout().writerStreaming(io, &buf);
     try out.interface.print("{x}:{d}\n", .{ id.author, id.author_seq });
     try out.interface.flush();
 }
@@ -515,7 +516,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         if (!settings.getBool(schema.keyIndex("journal.allow_append").?))
             return error.JournalFrozen;
         var out_buf: [4096]u8 = undefined;
-        var out = std.Io.File.stdout().writer(io, &out_buf);
+        var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
         if (read_first) {
             var records = Records{
                 .writer = &out.interface,
@@ -616,7 +617,7 @@ fn writePrefix(gpa: std.mem.Allocator, io: std.Io, node: *journal.Node, jid: [16
         .through = node.head(jid) orelse .{ .epoch = 0, .seq = 0 },
     };
     var buf: [4096]u8 = undefined;
-    var out = std.Io.File.stdout().writer(io, &buf);
+    var out = std.Io.File.stdout().writerStreaming(io, &buf);
     try out.interface.print("PREFIX {f} ", .{token.through});
     try std.json.Stringify.value(token, .{}, &out.interface);
     try out.interface.writeByte('\n');
@@ -722,7 +723,7 @@ fn cmdVerifyPrefix(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8)
     const end = data.head orelse slot.Position{ .epoch = 0, .seq = 0 };
     if (end.order(token.through) != .eq) return error.BadPrefix;
     var out_buf: [4096]u8 = undefined;
-    var out = std.Io.File.stdout().writer(io, &out_buf);
+    var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
     try reader.emit(token.data, &data, &out.interface);
     try out.interface.writeInt(u32, 0, .big);
     try out.interface.print("VERIFIED {f}\n", .{end});
@@ -741,7 +742,7 @@ fn appendViaWire(
     defer session.client.deinit();
     const reply = try session.client.appendChecked(name, payload, ttl);
     if (reply.refusal.len > 0) {
-        var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buf);
+        var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
         try stderr_writer.interface.print("coppiz: {s}\n", .{reply.refusal});
         try stderr_writer.interface.flush();
         return error.Refused;
@@ -767,7 +768,7 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow:
     const name = getArg(argv, "--journal") orelse return error.MissingJournal;
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
     var records = Records{
         .writer = &stdout_writer.interface,
         .framed = hasFlag(argv, "--length-prefixed"),
@@ -882,7 +883,7 @@ fn cmdHead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const head = node.head(jid) orelse return error.EmptyJournal;
     var buf: [64]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "{f}\n", .{head});
-    var out_writer = std.Io.File.stdout().writer(io, &stderr_buf);
+    var out_writer = std.Io.File.stdout().writerStreaming(io, &stderr_buf);
     try out_writer.interface.writeAll(text);
     try out_writer.interface.flush();
 }
@@ -900,7 +901,7 @@ fn headViaWire(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, name: []cons
     const pos = head.pos orelse return error.EmptyJournal;
     var buf: [64]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "{f}\n", .{pos});
-    var out_writer = std.Io.File.stdout().writer(io, &stderr_buf);
+    var out_writer = std.Io.File.stdout().writerStreaming(io, &stderr_buf);
     try out_writer.interface.writeAll(text);
     try out_writer.interface.flush();
 }
@@ -917,7 +918,7 @@ fn cmdStatus(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
         if (local) |node| {
             defer node.deinit();
             const epoch = node.control.epoch orelse return error.NoEpoch;
-            var out = std.Io.File.stdout().writer(io, &stderr_buf);
+            var out = std.Io.File.stdout().writerStreaming(io, &stderr_buf);
             try out.interface.print("epoch {d}\nleader {x}\n", .{ epoch.number, epoch.leader });
             return out.interface.flush();
         }
@@ -927,7 +928,7 @@ fn cmdStatus(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
     const ack = session.ack;
     var buf: [256]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "epoch {d}\nleader {x}\n", .{ ack.epoch, ack.leader });
-    var out_writer = std.Io.File.stdout().writer(io, &stderr_buf);
+    var out_writer = std.Io.File.stdout().writerStreaming(io, &stderr_buf);
     try out_writer.interface.writeAll(text);
     try out_writer.interface.flush();
 }
@@ -940,7 +941,7 @@ fn cmdStatus(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
 fn cmdMembers(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const dir = getArg(argv, "--dir") orelse return error.MissingDir;
     var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const writer = &stdout_writer.interface;
 
     const node = openNode(gpa, io, dir) catch |err| switch (err) {
@@ -1014,7 +1015,7 @@ const Doctor = struct {
 fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const dir = getArg(argv, "--dir") orelse return error.MissingDir;
     var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
     var doc = Doctor{ .writer = &stdout_writer.interface };
     defer stdout_writer.interface.flush() catch {};
 
@@ -1178,7 +1179,7 @@ fn cmdSettings(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !vo
     if (argv.len < 1) return error.UnknownCommand;
     if (std.mem.eql(u8, argv[0], "schema")) {
         var out_buf: [4096]u8 = undefined;
-        var stdout_writer = std.Io.File.stdout().writer(io, &out_buf);
+        var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
         const writer = &stdout_writer.interface;
         try coppiz.render.render(writer);
         try stdout_writer.interface.flush();
@@ -1222,7 +1223,7 @@ fn cmdSettingsSet(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     defer session.client.deinit();
     const reply = try session.client.settings(name, changes_buf);
     if (reply.refusal.len > 0) {
-        var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buf);
+        var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
         try stderr_writer.interface.print("coppiz: {s}\n", .{reply.refusal});
         try stderr_writer.interface.flush();
         return error.Refused;
@@ -2306,6 +2307,49 @@ test "payload-file reads a binary pipe to EOF and preserves empty regular files"
     const read = try bt.run(&.{ "read", "--dir", bt.dir, "--journal", "main" });
     defer test_alloc.free(read);
     try std.testing.expect(std.mem.endsWith(u8, read, " data \n"));
+}
+
+test "redirected CLI output preserves and advances inherited file offsets" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(tio, "out", .{ .read = true });
+    defer file.close(tio);
+    try file.writeStreamingAll(tio, "earlier line\n");
+    var child = try std.process.spawn(tio, .{
+        .argv = &.{ "zig-out/bin/coppiz", "--version" },
+        .stdout = .{ .file = file },
+        .stderr = .ignore,
+        .stdin = .ignore,
+    });
+    const term = try child.wait(tio);
+    try std.testing.expect(term == .exited and term.exited == 0);
+    try file.writeStreamingAll(tio, "after version\n");
+    const expected = std.fmt.comptimePrint(
+        "earlier line\n{f}\nafter version\n",
+        .{coppiz.version},
+    );
+    var buf: [128]u8 = undefined;
+    const n = try file.readPositionalAll(tio, &buf, 0);
+    try std.testing.expectEqualStrings(expected, buf[0..n]);
+}
+
+test "redirected CLI output leaves earlier diagnostics intact" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(tio, "errors", .{ .read = true });
+    defer file.close(tio);
+    try file.writeStreamingAll(tio, "earlier error\n");
+    var child = try std.process.spawn(tio, .{
+        .argv = &.{ "zig-out/bin/coppiz", "invalid-command" },
+        .stdout = .ignore,
+        .stderr = .{ .file = file },
+        .stdin = .ignore,
+    });
+    const term = try child.wait(tio);
+    try std.testing.expect(term == .exited and term.exited != 0);
+    var buf: [32]u8 = undefined;
+    const n = try file.readPositionalAll(tio, &buf, 0);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "earlier error\ncoppiz "));
 }
 
 test "hosts can probe version, usage and capabilities without a journal" {

@@ -86,6 +86,10 @@ to land. Update it when a PRD changes status.
   - G5 (a thread-count test) and G6 (the clanker branch's gated single-call
     proof) are follow-up.
 
+- **Public releases** - versioned source since v0.1.0 and downloadable
+  command-line executables from v0.10.0. [ADR 0010](adrs/0010-verify-packaged-executables-on-each-release-platform.md)
+  records CI and the native checks. See [installation and release policy](../RELEASES.md).
+
 ## Scale tiers
 
 The same binary and settings schema at every tier; what changes is which
@@ -112,8 +116,8 @@ the phases.
    command-line shape that opens, appends, reads and closes once per
    invocation ([RFC 0021](rfcs/0021-host-shapes.md) option B; the RFC's
    target-shape decision itself is still open).
-2. **First public release** - reopened claims ([OQ 40](research/0001-evidence-carried-from-the-state-store-survey.md)),
-   resolved 2026-08-27), CI (OQ 45), rolling-upgrade procedure (OQ 26),
+2. **Cluster operations** - reopened claims ([OQ 40](research/0001-evidence-carried-from-the-state-store-survey.md)),
+   resolved 2026-08-27), rolling-upgrade procedure (OQ 26),
    backup runbook (OQ 39). The licence is Apache-2.0
    ([ADR 0006](adrs/0006-the-library-is-apache-2-0-licensed.md),
    [OQ 18](adrs/0006-the-library-is-apache-2-0-licensed.md) resolved); the name is `coppiz`
@@ -161,8 +165,9 @@ it becomes concrete.
   original timestamps preserved in `author_ts_ms`?).
 - **Graceful shutdown and drain** - a leaving leader hands over *before*
   exiting, so no epoch churn on a planned restart.
-- **Windows/macOS support** - `std.Io` covers them; flock semantics and
-  fsync guarantees differ; untested.
+- **Platform coverage** - Windows support and macOS-specific locking and
+  durability tests remain open. macOS release checks cover an ordinary
+  single-member journal round trip.
 - **Locality and placement** - which group a consumer's appends go to when
   several could own a new journal; geography-aware placement is a federation
   policy nobody has specified.

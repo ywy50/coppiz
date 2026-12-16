@@ -39,7 +39,9 @@ touches a `leadership.*` key, it re-runs `leader(...)` over the new settings
 and, when the answer is a different member, appends an `epoch` with
 `reason = mode_change` naming it (`node.zig handOverAfterSettings`,
 `appendEpochFor`). Folding that entry is what makes `isLeader` false on the
-old leader, so the handover is one slot wide. Until then nothing appended a
+old leader, so the handover is one slot wide.
+
+Until then nothing appended a
 `mode_change` epoch at all: the term changed hands only when the newly
 elected member's own next tick noticed, under `reason = leader_lost`, and
 the old leader kept slotting under the new mode until it did. Nothing is
@@ -60,7 +62,9 @@ Known issue, found 2026-08-27 while exercising the loop from
 leader does not reliably converge on heal** - the survivor's branch fetch
 or the losers' re-sync can stall without retry (the two-member merge, e2e
 (b), converges; three members - two losers - surfaced a stall). The e2e
-matrix's (b) is two-member. Both things this needed - the simulator over
+matrix's (b) is two-member.
+
+Both things this needed - the simulator over
 the loop (OQ 27's second half) and a deterministic scenario - landed
 2026-08-30 as `sim.LoopWorld` and its
 `a three-member partition elects a second leader and heals` scenario, and
@@ -68,10 +72,13 @@ the issue is now pinned rather than intermittent: the losing branch's
 *leader* converges on the survivor and the losing branch's *follower* does
 not, keeping its dead branch and its old leader
 ([report](../reports/bugs/2026-08-30-three-member-merge-strands-the-losing-follower.md)).
-The cause is not yet established. The same scenario records that a
+The cause is not yet established.
+
+The same scenario records that a
 healed cluster with no writer **converges**, with nobody writing anything:
 `onHeartbeat` compares the peer's head against its own, requests a sync when
 the peer is ahead, and that sync carries the divergence through to a merge.
+
 Two earlier readings of that window said the opposite and both were cadence
 artefacts, corrected 2026-08-31: first no heartbeat was ever due inside it
 ([investigation](../reports/investigations/2026-08-31-no-writer-heal-window-proved-nothing.md)),
@@ -79,6 +86,7 @@ then the two joiners had armed their heartbeat schedule for the survivor
 from the schema default before folding the chain, so 200 sub-millisecond
 ticks never reached it
 ([investigation](../reports/investigations/2026-08-31-writer-less-heal-was-a-stale-heartbeat-schedule.md)).
+
 `sim.LoopWorld` now owns elapsed time as well as the wire and connectivity,
 so a scenario names the cadence it depends on.
 Reported rather than silently worked around: the embed-cluster example's
@@ -400,10 +408,13 @@ join-order mechanism), clanker PRD 0011 (admission modes, reused as design).
   elects nobody. Until then nothing consulted `leader(...)` on a write at
   all: every path tested `isLeader`, which reads the *fold's* epoch, and the
   fold goes on naming the last leader it was told about (that is what keeps
-  the view stable across a blip). So the stall stalled nothing - a
+  the view stable across a blip).
+
+  So the stall stalled nothing - a
   non-authority side queued the write and left the caller waiting for an
   unreachable leader, and a leader the new authority list no longer named
   went on sequencing.
+
   Not covered: the forward path has no refusal reply at all, so an entry a
   member queued and forwarded *before* the stall began stays in its queue
   with its caller waiting. Closing that needs a refusal on the `forward`

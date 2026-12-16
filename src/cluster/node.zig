@@ -472,14 +472,27 @@ pub const ClusterNode = struct {
         self.allocator.destroy(self);
     }
 
-    /// Spawns the loop, the timer and the accept tasks. The node runs until
-    /// `stop` is called or the group is cancelled.
+    /// Starts the node. If workers cannot start, the node enters its stopped
+    /// state. Use `startChecked` to receive the startup error directly.
     pub fn start(self: *ClusterNode) void {
-        self.group.async(self.io, loopMain, .{self});
-        self.group.async(self.io, timerMain, .{self});
-        if (self.options.listener) |*l| {
-            self.group.async(self.io, acceptMain, .{ self, l });
+        self.startChecked() catch return;
+    }
+
+    /// A long-lived task must never run inline on its caller. `Group.async`
+    /// is allowed to do that whenever the default CPU-based budget runs out.
+    /// Start the loop last so it never dials peers during partial startup.
+    pub fn startChecked(self: *ClusterNode) std.Io.ConcurrentError!void {
+        errdefer {
+            self.stopped.store(true, .release);
+            self.group.cancel(self.io);
+            self.releaseLocalWaiters();
+            self.loop_exited.store(true, .release);
         }
+        try self.group.concurrent(self.io, timerMain, .{self});
+        if (self.options.listener) |*l| {
+            try self.group.concurrent(self.io, acceptMain, .{ self, l });
+        }
+        try self.group.concurrent(self.io, loopMain, .{self});
     }
 
     // -- the simulator seam (OQ 27's second half) ----------------------------
@@ -615,6 +628,7 @@ pub const ClusterNode = struct {
         payload: []const u8,
         ttl_ms: u64,
     ) !entry.Id {
+        if (self.stopped.load(.acquire)) return error.Canceled;
         var completion = LocalCompletion{};
         if (!self.mailbox.post(io, .{ .local_append = .{
             .journal = journal_name,
@@ -650,6 +664,7 @@ pub const ClusterNode = struct {
         ctx: anytype,
         comptime on_entry: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
     ) !void {
+        if (self.stopped.load(.acquire)) return error.Canceled;
         var completion = LocalReadCompletion{ .allocator = self.allocator };
         // Armed before the wait, not after it: the wait's own cancellation
         // path returns, and by then the loop may already have copied the
@@ -941,7 +956,12 @@ pub const ClusterNode = struct {
     }
 
     fn spawnDial(self: *ClusterNode, address: []const u8) void {
-        self.group.async(self.io, dialMain, .{ self, address });
+        self.group.concurrent(self.io, dialMain, .{ self, address }) catch {
+            // No dial task owns the address. Reuse it for the normal retry path.
+            if (!self.mailbox.post(self.io, .{ .dial_failed = address })) {
+                self.allocator.free(address);
+            }
+        };
     }
 
     fn timerMain(self: *ClusterNode) error{Canceled}!void {
@@ -1026,7 +1046,11 @@ pub const ClusterNode = struct {
         self.next_conn_id += 1;
         errdefer conn.close(self.io);
         try self.conns.put(self.allocator, conn_id, .{ .conn = conn, .outbound = outbound });
-        self.group.async(self.io, readerMain, .{ self, conn_id, conn });
+        self.group.concurrent(self.io, readerMain, .{ self, conn_id, conn }) catch {
+            // No reader can post peer_gone. Refuse only this connection.
+            _ = self.conns.remove(conn_id);
+            conn.close(self.io);
+        };
     }
 
     fn onPeerGone(self: *ClusterNode, conn_id: u64) void {
@@ -3727,25 +3751,108 @@ pub const ClusterNode = struct {
 const test_alloc = std.testing.allocator;
 const tio = std.testing.io;
 
-test "the loop serves a wire client over the hub: hello, append, read" {
+test "unavailable network workers drop the connection and schedule a dial retry" {
+    var owned = std.Io.Threaded.init(test_alloc, .{ .concurrent_limit = .nothing });
+    defer owned.deinit();
+    const io = owned.io();
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    tmp.dir.createDir(tio, "data", .default_dir) catch {};
-    {
-        // init's store takes ownership of the dir it opens and closes it.
-        const data_dir = try tmp.dir.openDir(tio, "data", .{ .iterate = true });
-        try journal.init(test_alloc, tio, data_dir, &.{}, "main", &journal.wallClock);
-    }
-    const data_dir = try tmp.dir.openDir(tio, "data", .{ .iterate = true });
+    try tmp.dir.createDir(io, "data", .default_dir);
+    const first = try tmp.dir.openDir(io, "data", .{ .iterate = true });
+    try journal.init(test_alloc, io, first, &.{}, "main", &journal.wallClock);
+    const dir = try tmp.dir.openDir(io, "data", .{ .iterate = true });
+    var node = try journal.Node.open(test_alloc, io, dir, .{ .fsync = .never });
+    defer node.deinit();
 
     var hub = net.transport.Hub.init(test_alloc);
-    defer hub.deinit(tio);
-    const listener = try hub.listen(tio, test_alloc, "node-a");
+    defer hub.deinit(io);
+    const listener = try hub.listen(io, test_alloc, "local");
+    defer listener.close(io);
+    const dialer = try hub.dialer(test_alloc, "remote");
+    defer dialer.deinit();
+    var cn = try ClusterNode.init(test_alloc, io, node, .{ .transport = dialer });
+    defer cn.deinit();
+
+    const client = try dialer.connect(io, test_alloc, "local");
+    defer client.close(io);
+    try cn.onConnReady(try listener.accept(io), false);
+    try std.testing.expectEqual(0, cn.conns.count());
+    try std.testing.expect(!cn.stopped.load(.acquire));
+
+    cn.spawnDial(try test_alloc.dupe(u8, "other"));
+    try std.testing.expectEqual(1, cn.mailbox.events.items.len);
+    try std.testing.expectEqualStrings("other", cn.mailbox.events.items[0].dial_failed);
+
+    cn.start();
+    cn.waitForStop();
+    try std.testing.expect(cn.stopped.load(.acquire));
+}
+
+test "a failed concurrent start releases partial workers and refuses local work" {
+    var owned = std.Io.Threaded.init(test_alloc, .{ .concurrent_limit = .limited(1) });
+    defer owned.deinit();
+    const io = owned.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "data", .default_dir);
+    const first = try tmp.dir.openDir(io, "data", .{ .iterate = true });
+    try journal.init(test_alloc, io, first, &.{}, "main", &journal.wallClock);
+    const dir = try tmp.dir.openDir(io, "data", .{ .iterate = true });
+    var node = try journal.Node.open(test_alloc, io, dir, .{ .fsync = .never });
+    defer node.deinit();
+
+    var hub = net.transport.Hub.init(test_alloc);
+    defer hub.deinit(io);
+    const dialer = try hub.dialer(test_alloc, "solo");
+    defer dialer.deinit();
+    var cn = try ClusterNode.init(test_alloc, io, node, .{ .transport = dialer });
+    defer cn.deinit();
+
+    try std.testing.expectError(error.ConcurrencyUnavailable, cn.startChecked());
+    try std.testing.expect(cn.group.token.load(.acquire) == null);
+    cn.waitForStop();
+    try std.testing.expectError(error.Canceled, cn.localAppend(io, "main", "no worker", 0));
+    const jid = node.journalIdByName("main").?;
+    const Handler = struct {
+        fn visit(_: void, _: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {}
+    };
+    try std.testing.expectError(error.Canceled, cn.localReadRange(
+        io,
+        jid,
+        null,
+        null,
+        false,
+        false,
+        {},
+        Handler.visit,
+    ));
+}
+
+test "the loop serves a wire client over the hub without async slots" {
+    // Threaded has no async slots by default on a single logical CPU.
+    var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .nothing });
+    defer owned.deinit();
+    const oio = owned.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    tmp.dir.createDir(oio, "data", .default_dir) catch {};
+    {
+        // init's store takes ownership of the dir it opens and closes it.
+        const data_dir = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
+        try journal.init(test_alloc, oio, data_dir, &.{}, "main", &journal.wallClock);
+    }
+    const data_dir = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
+
+    var hub = net.transport.Hub.init(test_alloc);
+    defer hub.deinit(oio);
+    const listener = try hub.listen(oio, test_alloc, "node-a");
     const dialer = try hub.dialer(test_alloc, "node-a");
 
-    var node = try journal.Node.open(test_alloc, tio, data_dir, .{ .replay_forward = true });
+    var node = try journal.Node.open(test_alloc, oio, data_dir, .{ .replay_forward = true });
     defer node.deinit();
-    var cn = try ClusterNode.init(test_alloc, tio, node, .{
+    var cn = try ClusterNode.init(test_alloc, oio, node, .{
         .transport = dialer,
         .listener = listener,
         .address = "node-a",
@@ -3755,7 +3862,7 @@ test "the loop serves a wire client over the hub: hello, append, read" {
         cn.stop();
         cn.waitForStop();
         cn.deinit();
-        listener.close(tio);
+        listener.close(oio);
         dialer.deinit();
     }
     cn.start();
@@ -3763,7 +3870,7 @@ test "the loop serves a wire client over the hub: hello, append, read" {
     // The node's own operator channel: same key, zero genesis.
     var client = try net.client.Client.connectTransport(
         test_alloc,
-        tio,
+        oio,
         dialer,
         "node-a",
         node.member_id,
@@ -4434,14 +4541,6 @@ fn triNodeInit(
     founded: ?std.testing.TmpDir,
     now: ?*const fn (std.Io) i64,
 ) !TriNode {
-    // Three nodes need more async slots than `Io.Threaded`'s default gives:
-    // each ClusterNode holds three for its whole life (loop, timer, accept)
-    // plus one reader per connection, while the default limit is
-    // `cpu_count - 1`. Past the limit `groupAsync` runs the task eagerly on
-    // the calling thread, so `start()` never returns and the test hangs
-    // rather than failing (bug 2026-08-29-embed-cluster-async-limit-deadlock).
-    // Idempotent, so every triNode may set it.
-    std.testing.io_instance.setAsyncLimit(.limited(64));
     var tmp = if (founded) |ft| ft else std.testing.tmpDir(.{});
     tmp.dir.createDir(tio, "data", .default_dir) catch {};
     const data_dir = try tmp.dir.openDir(tio, "data", .{ .iterate = true });
@@ -5558,13 +5657,15 @@ fn workerThreadCount(t: *std.Io.Threaded) usize {
 
 test "(PRD 0005 G5) no thread exists before start(), and the size-1 path needs none" {
     // G5 has two halves. The first is that the size-1 path creates no
-    // threads at all: it runs here on an `Io` whose async limit is
-    // `.nothing`, so `Threaded` can never hand work to a worker - every
-    // `async` runs inline on the calling thread. Opening the store,
+    // threads at all. Both worker limits are zero, so `Threaded` cannot
+    // hand work to a worker. Opening the store,
     // appending and reading all complete there, and the worker count stays
     // zero.
     {
-        var solo = std.Io.Threaded.init(test_alloc, .{ .async_limit = .nothing });
+        var solo = std.Io.Threaded.init(test_alloc, .{
+            .async_limit = .nothing,
+            .concurrent_limit = .nothing,
+        });
         defer solo.deinit();
         const sio = solo.io();
         var tmp = std.testing.tmpDir(.{});

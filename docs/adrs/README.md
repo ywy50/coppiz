@@ -31,3 +31,4 @@ forward to its replacement.
 | [0007](0007-the-library-is-the-primary-surface.md) | Accepted | The library is the primary surface; the node binary is its wrapper |
 | [0008](0008-storage-fsync-governs-the-queue.md) | Accepted | `storage.fsync` governs the queue; the redundant drain barriers (`remove`/`clear`) are dropped |
 | [0009](0009-zig-0-17-1.md) | Accepted | Require Zig 0.17.1 and keep the core standard-library only |
+| [0010](0010-verify-packaged-executables-on-each-release-platform.md) | Accepted | Verify packaged executables on each release platform |

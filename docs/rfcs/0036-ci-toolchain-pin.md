@@ -2,13 +2,9 @@
 
 ## Status
 
-Discussion - opened 2026-08-29. Addresses OQ 45 (the
-register keeps the stable pointer).
-
-An RFC is a *request for comment*: it presents the options and a recommendation
-so a decision can be made, and it is not itself the decision record. When it is
-decided, set the status, then write the [ADR](../adrs/) that records the choice
-and link it from References.
+Decided - 2026-12-16. [ADR 0010](../adrs/0010-verify-packaged-executables-on-each-release-platform.md)
+adopts option C for pull requests and release tags with the current Zig
+0.17.1 pin. The proposal below records the earlier 0.16.0 baseline.
 
 ## Overview
 
@@ -128,17 +124,11 @@ gets the gate; C gets the claim, at the cost of one extra job.
 
 **Reversibility.** C is a workflow file: dropping to B or A is a deletion.
 
-## Open questions
+## Outcome
 
-- Which runner (GitHub Actions is assumed; the repo is GitHub-hosted).
-- Whether the musl job should also run the examples (`zig build
-  examples`-style target), or the unit test binary alone.
-
-## Next steps / action items
-
-- [ ] Add `.github/workflows/ci.yml` per the short-term plan.
-- [ ] Run it against a first pull request and confirm both targets build.
-- [ ] Write the ADR once decided; update OQ 45's status.
+The [release workflow](../../.github/workflows/release.yml) runs the docs
+gate and both Linux suites on GitHub Actions. `zig build test` includes the
+example hosts. Each supported system then runs its packaged executable.
 
 ## References
 

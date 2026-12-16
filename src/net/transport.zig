@@ -933,7 +933,7 @@ test "hub connect delivers frames both ways" {
 
     // The accept side runs as a task; the dialer sends first.
     var group: std.Io.Group = .init;
-    group.async(tio, acceptAndEcho, .{&listener});
+    try group.concurrent(tio, acceptAndEcho, .{&listener});
     const conn = try dialer.connect(tio, test_alloc, "node-a");
     defer conn.close(tio);
 
@@ -977,7 +977,7 @@ test "a dropped edge refuses dials and ends live connections" {
     // The first connection works end to end; the accept side then blocks on
     // a second recv, which the drop below must end with EndOfStream.
     var group: std.Io.Group = .init;
-    group.async(tio, acceptEchoThenExpectEof, .{&listener});
+    try group.concurrent(tio, acceptEchoThenExpectEof, .{&listener});
     var conn = try dialer.connect(tio, test_alloc, "node-a");
     defer conn.close(tio);
     try conn.send(tio, "ping");
@@ -996,7 +996,7 @@ test "a dropped edge refuses dials and ends live connections" {
     // Heal reopens the edge and a fresh connection works.
     try hub.heal(tio, test_alloc, "node-b", "node-a");
     var group2: std.Io.Group = .init;
-    group2.async(tio, acceptAndEcho, .{&listener});
+    try group2.concurrent(tio, acceptAndEcho, .{&listener});
     var conn2 = try dialer.connect(tio, test_alloc, "node-a");
     defer conn2.close(tio);
     try conn2.send(tio, "ping");
@@ -1049,7 +1049,7 @@ test "hub send refuses an oversized frame" {
     defer dialer.deinit();
 
     var group: std.Io.Group = .init;
-    group.async(tio, acceptAndClose, .{&listener});
+    try group.concurrent(tio, acceptAndClose, .{&listener});
     var conn = try dialer.connect(tio, test_alloc, "node-a");
     defer conn.close(tio);
     try group.await(tio);
@@ -1068,7 +1068,7 @@ test "pipe reader returns EndOfStream when the peer closes" {
     defer dialer.deinit();
 
     var group: std.Io.Group = .init;
-    group.async(tio, acceptAndClose, .{&listener});
+    try group.concurrent(tio, acceptAndClose, .{&listener});
     var conn = try dialer.connect(tio, test_alloc, "node-a");
     defer conn.close(tio);
     try group.await(tio);
@@ -1117,7 +1117,7 @@ test "hub listen refuses a duplicate address" {
     var dialer = try hub.dialer(test_alloc, "node-b");
     defer dialer.deinit();
     var group: std.Io.Group = .init;
-    group.async(tio, acceptAndEcho, .{&l1});
+    try group.concurrent(tio, acceptAndEcho, .{&l1});
     var conn = try dialer.connect(tio, test_alloc, "node-a");
     defer conn.close(tio);
     try conn.send(tio, "ping");
@@ -1136,7 +1136,7 @@ fn hubRound(failing: std.mem.Allocator) !void {
     defer hub.deinit(tio);
     var listener = try hub.listen(tio, failing, "node-a");
     var group: std.Io.Group = .init;
-    group.async(tio, acceptAndClose, .{&listener});
+    try group.concurrent(tio, acceptAndClose, .{&listener});
     defer {
         // Closing the listener wakes the blocked accept with a refusal.
         listener.close(tio);
@@ -1275,7 +1275,7 @@ test "a frame pushed while a reader waits still wakes it" {
     var dir = Direction{ .allocator = test_alloc, .read_timeout_ms = 5_000 };
     defer dir.deinit();
     var group: std.Io.Group = .init;
-    group.async(tio, pushAfter, .{ &dir, @as(i64, 30), "late" });
+    try group.concurrent(tio, pushAfter, .{ &dir, @as(i64, 30), "late" });
     var buf: [8]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 4), try dir.readInto(tio, &buf));
     try std.testing.expectEqualStrings("late", buf[0..4]);
@@ -1352,7 +1352,7 @@ test "a TCP conn keeps the bytes its socket read past the current frame" {
     defer listener.close(tio);
 
     var group: std.Io.Group = .init;
-    group.async(tio, twoFramesInOneSend, .{address});
+    try group.concurrent(tio, twoFramesInOneSend, .{address});
 
     const conn = try listener.accept(tio);
     defer conn.close(tio);
@@ -1384,7 +1384,7 @@ test "closing a hub listener frees its address for a new one" {
     var dialer = try hub.dialer(test_alloc, "node-b");
     defer dialer.deinit();
     var group: std.Io.Group = .init;
-    group.async(tio, acceptAndEcho, .{&second});
+    try group.concurrent(tio, acceptAndEcho, .{&second});
     var conn = try dialer.connect(tio, test_alloc, "node-a");
     defer conn.close(tio);
     try conn.send(tio, "ping");

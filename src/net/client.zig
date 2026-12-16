@@ -432,7 +432,7 @@ test "a read page whose cursor does not advance is refused, not looped" {
     defer dialer.deinit();
 
     var group: std.Io.Group = .init;
-    group.async(tio, stuckReadServer, .{&listener});
+    try group.concurrent(tio, stuckReadServer, .{&listener});
 
     var client = try Client.connectTransport(
         test_alloc,
@@ -500,7 +500,7 @@ test "a client request a live peer never answers times out over TCP" {
     defer listener.close(tio);
 
     var group: std.Io.Group = .init;
-    group.async(tio, silentAfterHello, .{&listener});
+    try group.concurrent(tio, silentAfterHello, .{&listener});
 
     var client = try Client.connect(
         test_alloc,
@@ -551,7 +551,7 @@ test "a zero recv timeout reads inline, with no bound and no task" {
     defer dialer.deinit();
 
     var group: std.Io.Group = .init;
-    group.async(tio, helloOnlyServer, .{&listener});
+    try group.concurrent(tio, helloOnlyServer, .{&listener});
 
     var client = try Client.connectTransport(
         test_alloc,

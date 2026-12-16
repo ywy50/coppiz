@@ -192,6 +192,8 @@ nobody has looked, not that it is fine.
 - [2026-08-31 - `Hub.listen`/`Hub.dialer` allocate from the caller's allocator and free through the hub's (latent)](bugs/2026-08-31-hub-listen-dialer-allocator-mismatch.md)
 - [2026-08-31 - the wire client's `recvMessage` has no deadline over TCP: a peer that accepts and then answers nothing parks the caller forever](bugs/2026-08-31-client-recv-has-no-deadline.md)
 - [2026-08-31 - a `Hub` listener is destroyed under an in-flight accept: `zig build test` segfaults in `acceptFn` about 1% of runs](bugs/2026-08-31-hub-listener-freed-under-accept.md)
+- [2026-12-16 - blocking cluster tasks can run on the event loop](bugs/2026-12-16-blocking-cluster-tasks-can-run-on-the-event-loop.md) - resolved
+- [2026-12-16 - redirected CLI output overwrites earlier writes](bugs/2026-12-16-redirected-cli-output-overwrites-earlier-writes.md) - resolved
 
 ### Investigations
 
