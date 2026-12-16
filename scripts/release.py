@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess as sp
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
@@ -194,12 +195,19 @@ def package(root, out, tag=None):
     require(not out.exists(), f"Will not overwrite {out}")
     require(sp.check_output(["zig", "version"], text=True).strip() == ZIG, f"Use Zig {ZIG}")
     for target in ("x86_64-linux-gnu", "x86_64-linux-musl"):
-        sp.run(["zig", "build", "test", f"-Dtarget={target}"], cwd=root, check=True)
+        print("Testing", target, flush=True)
+        sp.run(
+            ["zig", "build", "test", f"-Dtarget={target}", "--summary", "all"],
+            cwd=root,
+            check=True,
+        )
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as tmp:
         stage = Path(tmp) / "assets"
         stage.mkdir()
-        for name, target in binaries(version).items():
+
+        def build(item):
+            name, target = item
             print("Building", name, flush=True)
             prefix = Path(tmp) / target
             sp.run(
@@ -208,6 +216,11 @@ def package(root, out, tag=None):
                 check=True,
             )
             shutil.copy(prefix / "bin" / "coppiz", stage / name)
+
+        # Each target installs to its own prefix. Surface every build failure
+        # before producing the manifest or moving the staged directory.
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            list(workers.map(build, binaries(version).items()))
         write_metadata(root, stage, version, head)
         verify(root, stage, version, head)
         smoke(stage, version)
