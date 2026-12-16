@@ -13,8 +13,21 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
   Each release includes SHA-256 checksums, build details and the Apache
   license. Use the executable matching your OS and processor.
 - Release checks run the journal tests on Linux and exercise each packaged
-  CLI on its own platform. The CLI, library, journal format and replication
-  protocol are unchanged from v0.9.0.
+  CLI on its own platform.
+- Embedded hosts can use `ClusterNode.startChecked()` to receive a startup
+  error if concurrent workers are unavailable. Existing `start()` calls
+  remain compatible.
+
+### Fixed
+
+- `coppiz serve` could hang during startup or stop answering requests on
+  machines with few CPUs. The cluster loop, listener and readers now run
+  concurrently even when no asynchronous worker slots are available.
+- Redirected stdout and stderr preserve earlier lines in a shared file and
+  advance its position for the next command.
+
+CLI flags, journal formats and the replication protocol remain compatible
+with v0.9.0. No migration is needed.
 
 ### Install
 
@@ -31,7 +44,12 @@ installing it into `~/.local/bin`.
   set -eu
   set -- coppiz_0.10.0_*
   test "$#" -eq 1
-  awk -v name="$1" '$2 == name { print $1 "  " name }' checksums.txt | shasum -a 256 -c -
+  digest=$(awk -v name="$1" '$2 == name { print $1 "  " name }' checksums.txt)
+  if command -v sha256sum >/dev/null; then
+    printf '%s\n' "$digest" | sha256sum -c -
+  else
+    printf '%s\n' "$digest" | shasum -a 256 -c -
+  fi
   mkdir -p "$HOME/.local/bin"
   install -m 755 "$1" "$HOME/.local/bin/coppiz"
   "$HOME/.local/bin/coppiz" --version

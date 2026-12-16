@@ -15,7 +15,7 @@ the same build before publishing an immutable tag.
 ## Scope and constraints
 
 Use the existing version in `build.zig.zon`, dated changelog and CLI probes.
-Keep storage, API, wire data and library packaging unchanged. Avoid publishing
+Keep storage, API compatibility, wire data and library packaging intact. Avoid publishing
 from a branch, replacing a tag or overwriting an existing release.
 
 ## Decisions and unknowns
@@ -53,3 +53,9 @@ The initial ReleaseSafe binaries carried local build paths. Explicit
 stripping removed them. Both Mach-O binaries target macOS 15 or later.
 The documentation gate found 22 existing oversized paragraphs. Splitting
 them without changing any words allowed the full check to run in CI.
+
+
+Release checks exposed a [cluster hang](../reports/bugs/2026-12-16-blocking-cluster-tasks-can-run-on-the-event-loop.md)
+and [lost output under redirection](../reports/bugs/2026-12-16-redirected-cli-output-overwrites-earlier-writes.md).
+Both have focused regressions. The low-CPU reproduction passed on GNU
+and musl after the dispatch fix.
