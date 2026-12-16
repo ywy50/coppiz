@@ -28,7 +28,7 @@ jobs:
       - name: Check release safeguards
         run: |
           uv run --no-project python -B -m unittest discover -s scripts -v
-          scripts/docs-index.sh --check
+          uv run --no-project scripts/project-kit.py docs-check
       - name: Install Zig 0.17.1
         working-directory: ${{ runner.temp }}
         run: |

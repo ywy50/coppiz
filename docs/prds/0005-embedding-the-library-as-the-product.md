@@ -27,7 +27,9 @@ heal, with the host's writes readable throughout, read through the loop),
 the G2 pairing, against a real `coppiz serve` over TCP), and, since
 2026-08-30, `short-process` (a command-line tool that opens, appends,
 reads and closes once per invocation) - built by `zig
-build examples` and each a test run by `zig build test`. A three-member
+build examples` and each a test run by `zig build test`.
+
+A three-member
 partition that elects a second leader does not yet merge reliably in the
 node loop (its two-member merge is e2e-tested; the three-member case is
 reported in PRD 0003's status).

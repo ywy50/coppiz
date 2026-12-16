@@ -162,7 +162,11 @@ new wire kind.
 
 ## Follow-up
 
-Related join-path defects reported separately: the joiner-syncing race (2026-08-28-sweep3-joiner-syncing-race) and the phantom-member block below. **Phantom member:** `onHello` inserts the newcomer into `members` before `admitNewcomer`; a refused join leaves the phantom entry, and every subsequent hello from that member takes the known-member branch (`:1279-1286`) which never re-authors the join - so even after the operator fixes the cause, the newcomer can never be admitted again without a node restart. *Fixed 2026-08-31 in the same change as the main defect - see part 3 of the Resolution. Verified only by reading, not by a test: no fixture drives a refused admit followed by a successful retry.*
+Related join-path defects reported separately: the joiner-syncing race (2026-08-28-sweep3-joiner-syncing-race) and the phantom-member block below.
+
+**Phantom member:** `onHello` inserts the newcomer into `members` before `admitNewcomer`; a refused join leaves the phantom entry, and every subsequent hello from that member takes the known-member branch (`:1279-1286`) which never re-authors the join - so even after the operator fixes the cause, the newcomer can never be admitted again without a node restart.
+
+*Fixed 2026-08-31 in the same change as the main defect - see part 3 of the Resolution. Verified only by reading, not by a test: no fixture drives a refused admit followed by a successful retry.*
 
 ## References
 

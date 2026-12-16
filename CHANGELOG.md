@@ -175,7 +175,9 @@ No data conversion is needed.
   supplies one, but over TCP nothing did, so a serving node that completes
   the handshake and then goes silent parked every CLI command that falls back
   to the wire, in `readv` at 0% CPU with nothing naming a culprit. TCP's own
-  keepalive would not notice for two hours. The bound cannot come from the
+  keepalive would not notice for two hours.
+
+  The bound cannot come from the
   socket - `std.Io.net` exposes no receive-timeout option, and `SO_RCVTIMEO`
   set behind its back raises `EAGAIN`, which `Io.Threaded` treats as a
   programmer bug and `Io.Kqueue` ignores - so the read runs as a concurrent
@@ -193,7 +195,9 @@ No data conversion is needed.
   about, which is what makes the view stable across a blip. So the CP posture
   the mode exists for was not there: the non-authority side of a partition
   queued the write and left the caller waiting on an unreachable leader, and a
-  leader the new authority list no longer named went on sequencing. The check
+  leader the new authority list no longer named went on sequencing.
+
+  The check
   is on the wire `append`, the embedded host's `localAppend`, a `settings`
   entry, and the leader's own queue drain. Reads, follows and backfill are
   unaffected, as the table says. A `settings` entry is refused too, including
@@ -230,7 +234,9 @@ No data conversion is needed.
   to exercise a cadence reaches it instead of silently testing nothing: the
   simulator's ticks span microseconds of real time, and every window written
   against the real clock had been measuring the interval rather than the
-  protocol. Two recorded results turned out to be artefacts of exactly that -
+  protocol.
+
+  Two recorded results turned out to be artefacts of exactly that -
   a healed cluster with no writer does converge - and the failure detector
   and eviction now have a scenario that walks a member from live through
   suspected to evicted on the world's clock. The default is unchanged for
@@ -252,7 +258,9 @@ No data conversion is needed.
   listener to reach that endpoint. An accept already scheduled on another
   thread therefore read freed memory, segfaulting inside `acceptFn`: the
   unmodified parent crashed 2 times in 200 runs of the transport tests, which
-  is how it reached `main` past several green gates. The listener is now
+  is how it reached `main` past several green gates.
+
+  The listener is now
   retired into `hub.retired_listeners` and freed at `Hub.deinit`, with the slot
   reserved in `listen` so the append at close cannot fail, and `Listener.close`
   documents that no implementation may free the listener out from under an
@@ -297,7 +305,9 @@ No data conversion is needed.
   told it was admitted - redialed the same follower forever. A follower now
   forwards the join to the leader, whose slot the fold's re-slot inference
   applies as a validated join, and refuses the hello outright when no leader
-  is reachable so the seed retry re-asks. `onForward` excepts the `.join`
+  is reachable so the seed retry re-asks.
+
+  `onForward` excepts the `.join`
   kind from its data-only rule, but only behind the leader's own admission
   policy: the id must derive from the key, the address must be safe, the
   cluster must have room, and the admission mode must allow it. That is a
@@ -315,7 +325,9 @@ No data conversion is needed.
   therefore got the records either side of the gap, could not chain the first
   one after it to its own head, read that as a divergence, and re-requested
   the identical window on every tick - a joiner over such a journal stayed
-  `syncing` for good and never became a member. The page now carries the
+  `syncing` for good and never became a member.
+
+  The page now carries the
   slot-only marker (the shape the wire read already serves) and the requester
   advances its fold head over it, storing the bytes verbatim so a restart
   replays the same chain. A slot-only record is still checked before it is
@@ -331,7 +343,9 @@ No data conversion is needed.
   them through `hub.allocator`. Everything a hub hands out is hub-owned and
   outlives the call, so the parameter was a choice the implementation could
   not honour; `HubDialer.connectFn` had already decided the other way and
-  said so. Latent: every caller in the tree passes the allocator it built the
+  said so.
+
+  Latent: every caller in the tree passes the allocator it built the
   hub with. Not benign when it is not - an arena as the hub's allocator
   aborts inside its own `free` rather than leaking. The parameter stays in
   both signatures, ignored and documented as ignored, so no call site
@@ -345,6 +359,7 @@ No data conversion is needed.
   told the sender a frame had been sent while nothing was queued. No retry
   ran, nothing logged, and the symptom surfaced somewhere else as a peer
   inexplicably behind or a receiver timing out on a frame nobody would send.
+
   Both paths now return `error.OutOfMemory` and `sendFrame` maps it to
   `error.SendFailed`, which is already what the TCP path reports for a failed
   write. A push to a *closed* direction is still a silent no-op: that is the
@@ -358,7 +373,9 @@ No data conversion is needed.
   pending-completion maps were keyed on that id alone, so the second journal's
   append replaced the first journal's waiter: an embedded host's `localAppend`
   blocked until shutdown while the other host woke naming the wrong entry, and
-  a wire client's ack went to the other client's connection. Both maps, and
+  a wire client's ack went to the other client's connection.
+
+  Both maps, and
   the ack's position lookup, now key on the journal and the id together.
   Nothing on the wire or on disk changes - the `ack` still carries the bare
   id, and every encoded form already names the journal beside it.
@@ -369,7 +386,9 @@ No data conversion is needed.
   tick had delivered was treated as if it had never been sent: a scenario
   that wrote on a side and healed without an intervening tick lost that
   write, and `assertConverged` could not see it, because every node re-folds
-  the same merged chain. Whether the loss showed up depended on the order the
+  the same merged chain.
+
+  Whether the loss showed up depended on the order the
   partition set happened to list the side's nodes in. The drain runs
   `processInbox` while the links are still closed, which is exactly what a
   `tick` does, so a pending `epoch` entry meets the same liveness check on
@@ -390,7 +409,9 @@ No data conversion is needed.
   bare `try`, so any per-entry refusal - too large after `max_entry_bytes` was
   lowered, a duplicate seq consumed while the entry sat queued, a journal the
   member no longer has a fold for - left the queue scan, reached the tick's
-  `catch self.fatal()`, and stopped the loop. The other queue-drain path,
+  `catch self.fatal()`, and stopped the loop.
+
+  The other queue-drain path,
   `reforwardQueue`, has always answered the entry's waiter with the refusal
   and moved on; both paths now do, and the entry stays in the durable queue
   the way `reforwardQueue` leaves it. Its bug report was marked resolved on
@@ -402,7 +423,9 @@ No data conversion is needed.
   `sideLeader` and `tailOf` took `partition_sides[side].items[0]` with no
   `alive` check, so a leader that crashed mid-partition supplied both: the
   survivor was named from its frozen fold and the merged branch was sliced
-  out of its frozen chain. A side that then re-elected and wrote lost that
+  out of its frozen chain.
+
+  A side that then re-elected and wrote lost that
   epoch and every write after it, while the heal still succeeded and every
   live node still converged - the loss was invisible to `assertConverged`,
   and swapping the two indices inside the set changed the outcome. A side
@@ -728,6 +751,7 @@ No data conversion is needed.
   build test`: the suite stopped at 0% CPU with nothing in the log naming the
   test, and the `e2e (b)` convergence poll's own 20 s deadline could not save
   it, because that deadline is checked between reads and never during one.
+
   The semaphore is replaced by a sequence counter waited on with
   `io.futexWaitTimeout` against a deadline fixed once on entry, snapshotted
   under the mutex so a push between the unlock and the wait cannot be lost;
@@ -757,7 +781,9 @@ No data conversion is needed.
   queued per ordered pair and delivered into `onFrame`), connectivity
   (`cut`/`restore`) and liveness (a cut backdates the peer's last
   heartbeat, because the failure detector reads the real monotonic clock
-  and has no seam). Nine `sim*` entry points on `ClusterNode` are the seam;
+  and has no seam).
+
+  Nine `sim*` entry points on `ClusterNode` are the seam;
   each is a thin call onto the handler the running loop uses, so a scenario
   exercises the shipped state machine rather than a copy.
   Its three-member partition scenario turns PRD 0003's known heal issue
@@ -770,7 +796,9 @@ No data conversion is needed.
   the leader appends the `settings` entry and then an `epoch` with
   `reason = mode_change` naming the member the new mode elects. Folding that
   entry is what makes the old leader stop slotting, so the handover is one
-  slot wide and the chain says what happened. Before, no `mode_change` epoch
+  slot wide and the chain says what happened.
+
+  Before, no `mode_change` epoch
   was ever written: the term moved only when the newly elected member's own
   next tick noticed, recorded as `leader_lost` - which is untrue, nothing
   was lost - and until that tick the old leader went on slotting under the
