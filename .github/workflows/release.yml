@@ -56,7 +56,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15]
+        include:
+          - { runner: ubuntu-24.04, target: linux_amd64 }
+          - { runner: ubuntu-24.04-arm, target: linux_arm64 }
+          - { runner: macos-15-intel, target: darwin_amd64 }
+          - { runner: macos-15, target: darwin_arm64 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 7
     steps:
@@ -72,7 +76,9 @@ jobs:
           name: release-files
           path: ${{ runner.temp }}/artifacts
       - name: Verify all downloads and exercise the native journal
-        run: uv run --no-project python -B scripts/release.py smoke "$RUNNER_TEMP/artifacts"
+        env:
+          TARGET: ${{ matrix.target }}
+        run: uv run --no-project python -B scripts/release.py smoke --target "$TARGET" "$RUNNER_TEMP/artifacts"
 
   publish:
     needs: smoke

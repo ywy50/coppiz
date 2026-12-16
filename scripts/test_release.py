@@ -64,6 +64,17 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 release.candidate(self.root, tag)
 
+    def test_rehearsal_requires_notes_for_an_untagged_version(self):
+        self.git("tag", "-d", TAG)
+        (self.root / "CHANGELOG.md").write_text(CHANGELOG.replace("0.10.0", "0.10.1"))
+        self.git("commit", "-qam", "Version mismatch", "--no-gpg-sign")
+        with self.assertRaisesRegex(ValueError, "latest changelog"):
+            release.preflight(self.root)
+
+    def test_prevent_duplicate_native_coverage(self):
+        with self.assertRaisesRegex(ValueError, "runner"):
+            release.smoke(self.out, VERSION, "wrong_platform")
+
     def test_rehearsal_requires_no_tag_and_creates_none(self):
         self.git("tag", "-d", TAG)
         self.assertEqual(release.candidate(self.root), (VERSION, self.revision))

@@ -2,7 +2,7 @@
 
 **Date** 2026-12-16
 
-**Status** In progress
+**Status** Implemented, ready for native verification
 
 **Related** [Release policy](../../RELEASES.md), [Zig toolchain](../adrs/0009-zig-0-17-1.md)
 
@@ -44,4 +44,12 @@ the reviewed commit.
 
 ## Completion notes
 
-Pending verification.
+A clean checkout built four executables and verified a Linux x86-64
+journal. The Linux Arm64 binary also initialized, appended, read and
+reported the expected head under QEMU. The GitHub workflow repeats the
+check natively before publication.
+
+The initial ReleaseSafe binaries carried local build paths. Explicit
+stripping removed them. Both Mach-O binaries target macOS 15 or later.
+The documentation gate found 22 existing oversized paragraphs. Splitting
+them without changing any words allowed the full check to run in CI.

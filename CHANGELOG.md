@@ -9,7 +9,7 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ### Added
 
-- Download a standalone Coppiz CLI for Linux or macOS on x86-64 or Arm64.
+- Download a standalone Coppiz CLI for Linux or macOS 15+ on x86-64 or Arm64.
   Each release includes SHA-256 checksums, build details and the Apache
   license. Use the executable matching your OS and processor.
 - Release checks run the journal tests on Linux and exercise each packaged
@@ -20,7 +20,7 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 Download the executable and `checksums.txt` into the same directory.
 On Linux, choose `coppiz_0.10.0_linux_amd64` or `coppiz_0.10.0_linux_arm64`.
-On macOS, choose `coppiz_0.10.0_darwin_arm64` for Apple silicon or
+On macOS 15 or later, choose `coppiz_0.10.0_darwin_arm64` for Apple silicon or
 `coppiz_0.10.0_darwin_amd64` for Intel. The macOS builds are unnotarized.
 
 With just one Coppiz executable in the directory, verify its digest before

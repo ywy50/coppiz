@@ -19,18 +19,24 @@
 
 ## Quick start
 
-The only prerequisite is a Zig 0.17.1 toolchain - its minimum version is pinned
-in `build.zig.zon`; nothing else needs installing.
-
-**Run the node.** One process is a complete journal; `init` writes the member
-key and the genesis into a data directory, then append, read and head:
+**Get the CLI.** [Install a verified Linux or macOS 15+ binary](RELEASES.md#install-the-cli)
+or build from this checkout with Zig 0.17.1.
 
 ```bash
-rm -rf ./data
-zig build run -- init --dir ./data --journal main
-zig-out/bin/coppiz append --dir ./data --journal main --payload "hello"
-zig-out/bin/coppiz read --dir ./data --journal main
-zig-out/bin/coppiz head --dir ./data --journal main
+zig build -Doptimize=ReleaseSafe
+export PATH="$PWD/zig-out/bin:$PATH"
+```
+
+**Run a journal.** One process is enough. These commands create a fresh
+directory, initialize the member key and genesis, append a message and
+read it back. The final command prints the journal position `1:1`.
+
+```bash
+data=$(mktemp -d)
+coppiz init --dir "$data" --journal main
+coppiz append --dir "$data" --journal main --payload "hello"
+coppiz read --dir "$data" --journal main
+coppiz head --dir "$data" --journal main
 ```
 
 **Or embed the library.** The API is pre-1.0 - [PRD
@@ -80,9 +86,9 @@ status zero and writes only its result to stdout. Help also accepts `-h`
 or `help`. The version is a single SemVer line without a leading `v`.
 
 ```sh
-zig-out/bin/coppiz --help
-zig-out/bin/coppiz --version
-zig-out/bin/coppiz --capabilities
+coppiz --help
+coppiz --version
+coppiz --capabilities
 ```
 
 The capability probe returns one JSON object. `version` is the same version
@@ -111,7 +117,7 @@ Coppiz reads until EOF before acquiring the CLI lock. An empty input appends
 an empty payload. Use `--payload-file ./-` for a file literally named `-`.
 
 ```sh
-printf 'first line\nsecond line' | zig-out/bin/coppiz append --dir ./data --journal main --payload-file -
+printf 'first line\nsecond line' | coppiz append --dir "$data" --journal main --payload-file -
 ```
 
 For short commands, use one data directory per node. Concurrent CLI calls
@@ -126,7 +132,7 @@ ones every 100 ms. It closes the node between scans so a local writer can run.
 Interrupt it to stop, or pass `--limit N` to exit after N records.
 
 ```sh
-zig-out/bin/coppiz follow --dir ./data --journal main --length-prefixed
+coppiz follow --dir "$data" --journal main --length-prefixed
 ```
 
 Both `read` and `follow` accept an inclusive `--from EPOCH:SEQ`, a limit,
@@ -148,7 +154,7 @@ command opens the journal once and holds its locks until exit. Stop
 Send two records to the quick-start journal on standard input.
 
 ```sh
-printf '\000\000\000\003one\000\000\000\003two' | zig-out/bin/coppiz append-batch --dir ./data --journal main --payload-file -
+printf '\000\000\000\003one\000\000\000\003two' | coppiz append-batch --dir "$data" --journal main --payload-file -
 ```
 
 For a file, replace the final dash with its path. Each frame starts with a
@@ -267,8 +273,8 @@ Journal settings work offline or on a serving leader. Cluster settings
 still go through a server.
 
 ```sh
-zig-out/bin/coppiz settings set --dir ./data --journal main --key ttl.enforce --value per_entry
-zig-out/bin/coppiz settings set --dir ./data --journal main --key stale.enforce --value author
+coppiz settings set --dir "$data" --journal main --key ttl.enforce --value per_entry
+coppiz settings set --dir "$data" --journal main --key stale.enforce --value author
 ```
 
 A positive `--ttl` now fails before append if the receiving node has TTL
@@ -277,8 +283,8 @@ early, pass its append result back to the same author. A serving node must
 be the leader to issue the mark. History readers can use `--include-stale`.
 
 ```sh
-id=$(zig-out/bin/coppiz append --dir ./data --journal main --ttl 60000 --payload "temporary")
-zig-out/bin/coppiz mark-stale --dir ./data --journal main --id "$id"
+id=$(coppiz append --dir "$data" --journal main --ttl 60000 --payload "temporary")
+coppiz mark-stale --dir "$data" --journal main --id "$id"
 ```
 
 ### Experimental single-member C adapter

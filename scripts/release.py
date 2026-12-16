@@ -62,7 +62,7 @@ def git(root, *args):
 
 
 def candidate(root, tag=None):
-    """A rehearsal uses the committed source without reading or creating a tag."""
+    """Check the version and commit, plus publication constraints for tagged builds."""
     require(not git(root, "status", "--porcelain", "--untracked-files=all"), "Commit changes first")
     manifest = (root / "build.zig.zon").read_text()
     versions = re.findall(r'^\s*\.version\s*=\s*"([^"]+)",', manifest, re.MULTILINE)
@@ -92,6 +92,14 @@ def candidate(root, tag=None):
             check=False,
         )
         require(merged.returncode == 0, "Tag must be on origin/main")
+        notes((root / "CHANGELOG.md").read_text(), version)
+    return version, head
+
+
+def preflight(root, tag=None):
+    version, head = candidate(root, tag)
+    # During ordinary development [Unreleased] can grow under the last tag.
+    if tag is None and not git(root, "tag", "--list", "v" + version):
         notes((root / "CHANGELOG.md").read_text(), version)
     return version, head
 
@@ -155,10 +163,11 @@ def verify(root, out, version, revision):
         require(correct, f"Wrong binary format for {name}")
 
 
-def smoke(out, version):
+def smoke(out, version, expected=None):
     """Exercise the actual downloaded executable on the runner's architecture."""
     arch = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "amd64"}[platform.machine()]
     target = f"{platform.system().lower()}_{arch}"
+    require(expected is None or expected == target, f"Expected {expected} runner, got {target}")
     binary = out / f"coppiz_{version}_{target}"
     binary.chmod(0o755)
 
@@ -181,7 +190,7 @@ def smoke(out, version):
 
 
 def package(root, out, tag=None):
-    version, head = candidate(root, tag)
+    version, head = preflight(root, tag)
     require(not out.exists(), f"Will not overwrite {out}")
     require(sp.check_output(["zig", "version"], text=True).strip() == ZIG, f"Use Zig {ZIG}")
     for target in ("x86_64-linux-gnu", "x86_64-linux-musl"):
@@ -198,7 +207,7 @@ def package(root, out, tag=None):
                 cwd=root,
                 check=True,
             )
-            shutil.copyfile(prefix / "bin" / "coppiz", stage / name)
+            shutil.copy(prefix / "bin" / "coppiz", stage / name)
         write_metadata(root, stage, version, head)
         verify(root, stage, version, head)
         smoke(stage, version)
@@ -214,6 +223,8 @@ def main():
         command = sub.add_parser(action)
         if action in ("package", "verify"):
             command.add_argument("tag")
+        if action == "smoke":
+            command.add_argument("--target", choices=TARGETS)
         command.add_argument("directory", type=Path)
     args = parser.parse_args()
     out = args.directory.resolve()
@@ -228,7 +239,7 @@ def main():
         version, head = candidate(ROOT, tag)
         verify(ROOT, out, version, head)
         if args.action == "smoke":
-            smoke(out, version)
+            smoke(out, version, args.target)
         else:
             sys.stdout.write(notes((ROOT / "CHANGELOG.md").read_text(), version))
 
