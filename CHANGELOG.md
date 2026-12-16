@@ -5,6 +5,39 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-16
+
+### Added
+
+- Download a standalone Coppiz CLI for Linux or macOS on x86-64 or Arm64.
+  Each release includes SHA-256 checksums, build details and the Apache
+  license. Use the executable matching your OS and processor.
+- Release checks run the journal tests on Linux and exercise each packaged
+  CLI on its own platform. The CLI, library, journal format and replication
+  protocol are unchanged from v0.9.0.
+
+### Install
+
+Download the executable and `checksums.txt` into the same directory.
+On Linux, choose `coppiz_0.10.0_linux_amd64` or `coppiz_0.10.0_linux_arm64`.
+On macOS, choose `coppiz_0.10.0_darwin_arm64` for Apple silicon or
+`coppiz_0.10.0_darwin_amd64` for Intel. The macOS builds are unnotarized.
+
+With just one Coppiz executable in the directory, verify its digest before
+installing it into `~/.local/bin`.
+
+```sh
+(
+  set -eu
+  set -- coppiz_0.10.0_*
+  test "$#" -eq 1
+  awk -v name="$1" '$2 == name { print $1 "  " name }' checksums.txt | shasum -a 256 -c -
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 "$1" "$HOME/.local/bin/coppiz"
+  "$HOME/.local/bin/coppiz" --version
+)
+```
+
 ## [0.9.0] - 2026-12-16
 
 ### Changed

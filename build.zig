@@ -26,6 +26,7 @@ pub fn build(b: *std.Build) void {
         .name = "coppiz",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
+            .strip = b.option(bool, "strip", "Omit debug symbols from the node executable"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
