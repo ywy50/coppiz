@@ -96,6 +96,9 @@ test "all public declarations analyze" {
     std.testing.refAllDecls(@import("net/framing.zig"));
     std.testing.refAllDecls(@import("net/message.zig"));
     std.testing.refAllDecls(@import("net/transport.zig"));
+    std.testing.refAllDecls(@import("crypto/ed25519.zig"));
+    std.testing.refAllDecls(@import("crypto/edwards.zig"));
+    std.testing.refAllDecls(@import("crypto/ifma.zig"));
 }
 
 test "version round-trips the zon text the build hands over" {

@@ -1,0 +1,838 @@
+//! Eight signatures at a time with AVX-512 IFMA (x86_64: Zen 4, Ice Lake and
+//! newer), chosen at run time by `supported`. `edwards.zig` is the portable
+//! route and the reference these kernels are tested against. Like it, this is
+//! VARIABLE TIME and only for public data.
+//!
+//! Releases target the baseline CPU, for which the compiler emits no 512-bit
+//! code, so the kernels are inline assembly. Their text is generated at
+//! compile time by the short emitters below.
+//!
+//! Bounds. A field element is five 51-bit limbs per lane, and the multiply
+//! instructions read only the low 52 bits of a limb, so every factor must
+//! have limbs below 2^52. A *raw* product, before `carry`, has limbs of at
+//! most 267 * 2^52 < 2^60.1 (its largest column sums 1 low half and 19 times
+//! 4 low and 5 doubled high halves). Differences add 1024p, whose limbs are at
+//! least 2^61 - 2^15, so nothing goes negative, and twice a raw product plus
+//! that stays below 2^63. `carry` of such a value adds at most 19 * 2^12 to a
+//! 51-bit limb: below 2^51 + 2^17, hence *tight*, and again a valid factor.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const edwards = @import("edwards.zig");
+
+/// The self-hosted backend's assembler has no AVX-512, so a plain Debug build
+/// takes the portable route; build.zig tests these kernels through LLVM.
+pub const compiled = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm;
+
+/// One 64-bit word for each of the eight lanes.
+pub const Lanes = [8]u64;
+/// Eight field elements, limb by limb.
+pub const Fe8 = [5]Lanes;
+
+pub var support: std.atomic.Value(u8) = .init(0);
+
+/// Whether this CPU and OS run the kernels. CPUID traps under virtualization,
+/// so the answer is kept.
+pub inline fn supported() bool {
+    if (!compiled) return false;
+    const known = support.load(.monotonic);
+    if (known != 0) return known == 2;
+    const yes = detect();
+    support.store(if (yes) 2 else 1, .monotonic);
+    return yes;
+}
+
+fn cpuid(leaf: u32) [3]u32 {
+    var a: u32 = undefined;
+    var b: u32 = undefined;
+    var c: u32 = undefined;
+    var d: u32 = undefined;
+    asm volatile ("cpuid"
+        : [a] "={eax}" (a),
+          [b] "={ebx}" (b),
+          [c] "={ecx}" (c),
+          [d] "={edx}" (d),
+        : [l] "{eax}" (leaf),
+          [s] "{ecx}" (@as(u32, 0)),
+    );
+    return .{ a, b, c };
+}
+
+fn detect() bool {
+    if (cpuid(0)[0] < 7) return false;
+    if (cpuid(1)[2] >> 27 & 1 == 0) return false; // OSXSAVE: XGETBV works
+    const xcr0 = asm volatile ("xgetbv"
+        : [r] "={eax}" (-> u32),
+        : [i] "{ecx}" (@as(u32, 0)),
+        : .{ .edx = true });
+    if (xcr0 & 0xe6 != 0xe6) return false; // the OS saves all of zmm and k
+    const leaf7 = cpuid(7);
+    // AVX-512 F, DQ, IFMA and BW; then VBMI2 for the 64-bit funnel shift.
+    const ebx = 1 << 16 | 1 << 17 | 1 << 21 | 1 << 30;
+    return leaf7[1] & ebx == ebx and leaf7[2] >> 6 & 1 == 1;
+}
+
+/// Everything one run of `addEntries` touches, behind one pointer.
+pub const Work = extern struct {
+    /// Eight points. X, Y and Z are raw products, T is tight.
+    x: Fe8 align(64),
+    y: Fe8,
+    z: Fe8,
+    t: Fe8,
+    // Intermediate values of a step.
+    e: Fe8,
+    f: Fe8,
+    g: Fe8,
+    a: Fe8,
+    s: Fe8,
+    address: Lanes,
+    /// The table row each lane reads next, for the even and the odd steps.
+    row: [2]Lanes,
+    /// Bytes from a row to the next one of the same parity.
+    stride: u64,
+    /// The signed table index each lane adds at each step.
+    digit: [64][8]i8,
+
+    /// Puts every lane at the identity.
+    pub fn reset(w: *Work) void {
+        w.x = @splat(@splat(0));
+        w.y = one8;
+        w.z = one8;
+        w.t = @splat(@splat(0));
+    }
+
+    /// One lane's point, once X, Y and Z are tight.
+    pub fn point(w: *const Work, i: usize) edwards.Point {
+        return .{
+            .x = laneOf(&w.x, i),
+            .y = laneOf(&w.y, i),
+            .z = laneOf(&w.z, i),
+            .t = laneOf(&w.t, i),
+        };
+    }
+};
+
+const one8: Fe8 = .{@as(Lanes, @splat(1))} ++ @as([4]Lanes, @splat(@splat(0)));
+
+const Constants = extern struct {
+    mask: u64 = edwards.mask51,
+    nineteen: u64 = 19,
+    /// 1024p: limb 0, then the others.
+    bias0: u64 = 1024 * (edwards.mask51 - 18),
+    bias1: u64 = 1024 * edwards.mask51,
+    /// 2p, the largest multiple with 52-bit limbs: limb 0, then the others.
+    twice0: u64 = 2 * (edwards.mask51 - 18),
+    twice1: u64 = 2 * edwards.mask51,
+    entry_size: u64 = @sizeOf(edwards.Niels),
+};
+const constants: Constants = .{};
+
+// Register numbers. `mulRaw` writes only `raw` and `spare`; `carry` writes
+// only its operand, `top` and `tmp`; `sub` only its result and `tmp`.
+const Regs = [5]u8;
+const left: Regs = .{ 0, 1, 2, 3, 4 };
+const right: Regs = .{ 5, 6, 7, 8, 9 };
+const raw: Regs = .{ 10, 11, 12, 13, 14 };
+const spare: Regs = .{ 15, 16, 17, 18, 19 };
+const kept: Regs = .{ 20, 21, 22, 23, 28 };
+const even_row = 24;
+const odd_row = 25;
+const top = 26;
+const tmp = 27;
+const nineteen = 30;
+const mask = 31;
+
+/// One instruction, with each `#` replaced by the next zmm register.
+fn ins(comptime format: []const u8, comptime regs: anytype) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        var used = 0;
+        var start = 0;
+        for (format, 0..) |c, at| if (c == '#') {
+            out = out ++ format[start..at] ++ std.fmt.comptimePrint("%%zmm{d}", .{regs[used]});
+            used += 1;
+            start = at + 1;
+        };
+        return out ++ format[start..] ++ "\n";
+    }
+}
+
+fn mem(comptime base: []const u8, comptime offset: usize) []const u8 {
+    return std.fmt.comptimePrint("{d}({s})", .{ offset, base });
+}
+
+fn work(comptime name: []const u8) []const u8 {
+    return mem("%[w]", @offsetOf(Work, name));
+}
+
+fn constant(comptime name: []const u8) []const u8 {
+    return mem("%[c]", @offsetOf(Constants, name));
+}
+
+fn loadFrom(comptime to: Regs, comptime base: []const u8, comptime offset: usize) []const u8 {
+    comptime {
+        var s: []const u8 = "";
+        for (to, 0..) |r, i|
+            s = s ++ ins("vmovdqu64 " ++ mem(base, offset + 64 * i) ++ ", #", .{r});
+        return s;
+    }
+}
+
+fn storeTo(comptime base: []const u8, comptime offset: usize, comptime from: Regs) []const u8 {
+    comptime {
+        var s: []const u8 = "";
+        for (from, 0..) |r, i| s = s ++ ins("vmovdqu64 #, " ++ mem(base, offset + 64 * i), .{r});
+        return s;
+    }
+}
+
+fn load(comptime to: Regs, comptime name: []const u8) []const u8 {
+    return loadFrom(to, "%[w]", @offsetOf(Work, name));
+}
+
+fn store(comptime name: []const u8, comptime from: Regs) []const u8 {
+    return storeTo("%[w]", @offsetOf(Work, name), from);
+}
+
+const load_constants = blk: {
+    var s: []const u8 = "";
+    for (.{ mask, nineteen }, .{ "mask", "nineteen" }) |r, name|
+        s = s ++ ins("vpbroadcastq " ++ constant(name) ++ ", #", .{r});
+    break :blk s;
+};
+
+fn add(comptime to: Regs, comptime a: Regs, comptime b: Regs) []const u8 {
+    comptime {
+        var s: []const u8 = "";
+        for (to, a, b) |r, x, y| s = s ++ ins("vpaddq #, #, #", .{ y, x, r });
+        return s;
+    }
+}
+
+/// a - b + 1024p. The difference may wrap, the sum cannot.
+fn sub(comptime to: Regs, comptime a: Regs, comptime b: Regs) []const u8 {
+    comptime {
+        var s: []const u8 = "";
+        for (to, a, b, 0..) |r, x, y, i| s = s ++
+            ins("vpsubq #, #, #", .{ y, x, tmp }) ++
+            ins("vpaddq " ++ constant(if (i == 0) "bias0" else "bias1") ++ "{1to8}, #, #", .{
+                tmp, r,
+            });
+        return s;
+    }
+}
+
+/// a * b, not yet carried, in `raw`.
+fn mulRaw(comptime a: Regs, comptime b: Regs) []const u8 {
+    comptime {
+        const column = raw ++ spare;
+        var s: []const u8 = "";
+        for (column) |r| s = s ++ ins("vpxorq #, #, #", .{ r, r, r });
+        // A 104-bit product splits at bit 52, one above the limb size, so the
+        // high halves count double in the next column.
+        for (a, 0..) |x, i| for (b, 0..) |y, j| {
+            s = s ++ ins("vpmadd52huq #, #, #", .{ y, x, column[i + j + 1] });
+        };
+        for (column[1..]) |r| s = s ++ ins("vpaddq #, #, #", .{ r, r, r });
+        for (a, 0..) |x, i| for (b, 0..) |y, j| {
+            s = s ++ ins("vpmadd52luq #, #, #", .{ y, x, column[i + j] });
+        };
+        for (raw, spare) |lo, hi| s = s ++
+            ins("vpmullq #, #, #", .{ nineteen, hi, hi }) ++
+            ins("vpaddq #, #, #", .{ hi, lo, lo });
+        return s;
+    }
+}
+
+/// One carry out of every limb at once.
+fn carry(comptime r: Regs) []const u8 {
+    comptime {
+        var s: []const u8 = ins("vpsrlq $51, #, #", .{ r[4], top }) ++
+            ins("vpandq #, #, #", .{ mask, r[4], r[4] });
+        for (.{ 3, 2, 1, 0 }) |i| s = s ++
+            ins("vpsrlq $51, #, #", .{ r[i], tmp }) ++
+            ins("vpandq #, #, #", .{ mask, r[i], r[i] }) ++
+            ins("vpaddq #, #, #", .{ tmp, r[i + 1], r[i + 1] });
+        return s ++ ins("vpmadd52luq #, #, #", .{ nineteen, top, r[0] });
+    }
+}
+
+/// The carry rippling from limb 0 to limb 4, whose own carry is left in place.
+fn ripple(comptime r: Regs) []const u8 {
+    comptime {
+        var s: []const u8 = "";
+        for (0..4) |i| s = s ++
+            ins("vpsrlq $51, #, #", .{ r[i], tmp }) ++
+            ins("vpandq #, #, #", .{ mask, r[i], r[i] }) ++
+            ins("vpaddq #, #, #", .{ tmp, r[i + 1], r[i + 1] });
+        return s;
+    }
+}
+
+const address_regs = [8][]const u8{
+    "%%rax", "%%rcx", "%%rdx", "%%rsi", "%%r8", "%%r9", "%%r10", "%%r11",
+};
+
+/// One coordinate of the eight addressed entries as four registers of words.
+fn gather(comptime to: [4]u8, comptime t: [4]u8, comptime name: []const u8) []const u8 {
+    comptime {
+        const offset = @offsetOf(edwards.Niels, name);
+        var s: []const u8 = "";
+        for ([4][2]u8{ .{ 0, 2 }, .{ 1, 3 }, .{ 4, 6 }, .{ 5, 7 } }, to) |lane, r| s = s ++
+            std.fmt.comptimePrint("vmovdqu64 {s}, %%ymm{d}\n", .{
+                mem(address_regs[lane[0]], offset), r,
+            }) ++
+            ins("vinserti64x4 $1, " ++ mem(address_regs[lane[1]], offset) ++ ", #, #", .{ r, r });
+        return s ++
+            ins("vpunpcklqdq #, #, #", .{ to[1], to[0], t[0] }) ++
+            ins("vpunpckhqdq #, #, #", .{ to[1], to[0], t[1] }) ++
+            ins("vpunpcklqdq #, #, #", .{ to[3], to[2], t[2] }) ++
+            ins("vpunpckhqdq #, #, #", .{ to[3], to[2], t[3] }) ++
+            ins("vshufi64x2 $0x88, #, #, #", .{ t[2], t[0], to[0] }) ++
+            ins("vshufi64x2 $0x88, #, #, #", .{ t[3], t[1], to[1] }) ++
+            ins("vshufi64x2 $0xdd, #, #, #", .{ t[2], t[0], to[2] }) ++
+            ins("vshufi64x2 $0xdd, #, #, #", .{ t[3], t[1], to[3] });
+    }
+}
+
+/// Four 64-bit words to five limbs. `to` may start with the registers of `w`.
+fn unpack(comptime to: Regs, comptime w: [4]u8) []const u8 {
+    comptime {
+        var s: []const u8 = ins("vpsrlq $12, #, #", .{ w[3], to[4] }) ++
+            ins("vpshrdq $25, #, #, #", .{ w[3], w[2], to[3] }) ++
+            ins("vpshrdq $38, #, #, #", .{ w[2], w[1], to[2] }) ++
+            ins("vpshrdq $51, #, #, #", .{ w[1], w[0], to[1] }) ++
+            ins("vpandq #, #, #", .{ mask, w[0], to[0] });
+        for (to[1..4]) |r| s = s ++ ins("vpandq #, #, #", .{ mask, r, r });
+        return s;
+    }
+}
+
+/// The mixed addition of `edwards.zig`, once per step, in completed form.
+const step_text = blk: {
+    @setEvalBranchQuota(2_000_000);
+    // Entry addresses are row + |digit| * entry_size; k1 marks minus signs.
+    // The clobber list cannot name k1, so r12 keeps the caller's.
+    var s: []const u8 = "kmovq %%k1, %%r12\n" ++ load_constants ++
+        ins("vmovdqu64 " ++ mem("%[w]", @offsetOf(Work, "row")) ++ ", #", .{even_row}) ++
+        ins("vmovdqu64 " ++ mem("%[w]", @offsetOf(Work, "row") + 64) ++ ", #", .{odd_row}) ++
+        "1:\n" ++
+        ins(std.fmt.comptimePrint("vpmovsxbq {d}(%[w],%%rdi), #", .{
+            @offsetOf(Work, "digit"),
+        }), .{0}) ++
+        ins("vpmovq2m #, %%k1", .{0}) ++
+        ins("vpabsq #, #", .{ 0, 0 }) ++
+        ins("vpmuludq " ++ constant("entry_size") ++ "{1to8}, #, #", .{ 0, 0 }) ++
+        ins("vpaddq #, #, #", .{ even_row, 0, 0 }) ++
+        ins("vmovdqu64 #, " ++ work("address"), .{0}) ++
+        ins("vpaddq " ++ work("stride") ++ "{1to8}, #, #", .{ even_row, tmp }) ++
+        ins("vmovdqa64 #, #", .{ odd_row, even_row }) ++
+        ins("vmovdqa64 #, #", .{ tmp, odd_row });
+    for (address_regs, 0..) |r, lane|
+        s = s ++ "movq " ++ mem("%[w]", @offsetOf(Work, "address") + 8 * lane) ++ ", " ++ r ++ "\n";
+    // C = T * t2d, t2d negated with the digit. G = 2Z + C, F = 2Z - C.
+    s = s ++ gather(raw[0..4].*, spare[0..4].*, "t2d") ++ unpack(right, raw[0..4].*) ++
+        ins("vpbroadcastq " ++ constant("twice0") ++ ", #", .{raw[0]}) ++
+        ins("vpbroadcastq " ++ constant("twice1") ++ ", #", .{raw[1]});
+    for (right, 0..) |r, i|
+        s = s ++ ins("vpsubq #, #, #{%%k1}", .{ r, raw[@min(i, 1)], r });
+    s = s ++ load(left, "t") ++ mulRaw(left, right) ++
+        load(left, "z") ++ add(left, left, left) ++ sub(right, left, raw) ++ add(left, left, raw) ++
+        carry(right) ++ carry(left) ++ store("f", right) ++ store("g", left);
+    // A = (Y - X) * ym and B = (Y + X) * yp; a minus sign trades yp and ym.
+    s = s ++ load(raw, "y") ++ load(spare, "x") ++ sub(left, raw, spare) ++ add(raw, raw, spare) ++
+        carry(left) ++ carry(raw) ++ store("s", raw) ++
+        gather(.{ 10, 11, 12, 13 }, .{ 5, 6, 7, 8 }, "yp") ++
+        gather(.{ 14, 15, 16, 17 }, .{ 5, 6, 7, 8 }, "ym");
+    for (0..4) |i| s = s ++
+        ins("vpblendmq #, #, #{%%k1}", .{ 10 + i, 14 + i, 5 + i }) ++
+        ins("vpblendmq #, #, #{%%k1}", .{ 14 + i, 10 + i, 10 + i });
+    s = s ++ unpack(right, .{ 5, 6, 7, 8 }) ++ unpack(kept, .{ 10, 11, 12, 13 }) ++
+        mulRaw(left, right) ++ store("a", raw) ++ load(left, "s") ++ mulRaw(left, kept) ++
+        // E = B - A, H = B + A, and the four products of the completed form.
+        load(right, "a") ++ sub(left, raw, right) ++ add(right, raw, right) ++
+        carry(left) ++ carry(right) ++ store("e", left) ++
+        mulRaw(left, right) ++ carry(raw) ++ store("t", raw) ++
+        load(left, "g") ++ mulRaw(left, right) ++ store("y", raw) ++
+        load(right, "f") ++ mulRaw(left, right) ++ store("z", raw) ++
+        load(left, "e") ++ mulRaw(left, right) ++ store("x", raw);
+    break :blk s ++ "addq $8, %%rdi\ncmpq %[end], %%rdi\njne 1b\nkmovq %%r12, %%k1\nvzeroupper\n";
+};
+
+const clobbers: std.lang.assembly.Clobbers = .{
+    // zig fmt: off
+    .zmm0 = true, .zmm1 = true, .zmm2 = true, .zmm3 = true, .zmm4 = true, .zmm5 = true,
+    .zmm6 = true, .zmm7 = true, .zmm8 = true, .zmm9 = true, .zmm10 = true, .zmm11 = true,
+    .zmm12 = true, .zmm13 = true, .zmm14 = true, .zmm15 = true, .zmm16 = true, .zmm17 = true,
+    .zmm18 = true, .zmm19 = true, .zmm20 = true, .zmm21 = true, .zmm22 = true, .zmm23 = true,
+    .zmm24 = true, .zmm25 = true, .zmm26 = true, .zmm27 = true, .zmm28 = true, .zmm29 = true,
+    .zmm30 = true, .zmm31 = true, .memory = true, .cc = true,
+    // zig fmt: on
+};
+
+/// Adds, in each lane, the table entry each of the first `steps` digits
+/// selects. Every address read is `row + stride * (step / 2)` plus at most 128
+/// entries; the caller vouches for those rows.
+pub fn addEntries(w: *Work, steps: usize) void {
+    if (comptime !compiled) unreachable;
+    std.debug.assert(steps > 0 and steps <= w.digit.len);
+    comptime var c = clobbers;
+    inline for (.{ "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "r12" }) |r|
+        @field(c, r) = true;
+    _ = asm volatile (step_text
+        : [_] "={rdi}" (-> usize),
+        : [w] "r" (w),
+          [c] "r" (&constants),
+          [end] "r" (8 * steps),
+          [_] "{rdi}" (@as(usize, 0)),
+        : c);
+}
+
+/// r = a * b, tight, for factors with limbs below 2^52.
+pub fn mul(r: *Fe8, a: *const Fe8, b: *const Fe8) void {
+    if (comptime !compiled) unreachable;
+    const text = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk load_constants ++ loadFrom(left, "%[a]", 0) ++ loadFrom(right, "%[b]", 0) ++
+            mulRaw(left, right) ++ carry(raw) ++ storeTo("%[r]", 0, raw) ++ "vzeroupper\n";
+    };
+    asm volatile (text
+        :
+        : [r] "r" (r),
+          [a] "r" (a),
+          [b] "r" (b),
+          [c] "r" (&constants),
+        : clobbers);
+}
+
+/// Tightens a raw product.
+pub fn tighten(a: *Fe8) void {
+    if (comptime !compiled) unreachable;
+    const text = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk load_constants ++ loadFrom(left, "%[a]", 0) ++ carry(left) ++
+            storeTo("%[a]", 0, left) ++ "vzeroupper\n";
+    };
+    asm volatile (text
+        :
+        : [a] "r" (a),
+          [c] "r" (&constants),
+        : clobbers);
+}
+
+/// The one encoding below p of each lane, as words. Limbs below 2^60.
+pub fn pack(r: *[4]Lanes, a: *const Fe8) void {
+    if (comptime !compiled) unreachable;
+    const text = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        const l = left;
+        const q = top;
+        // After one ripple and its fold the value is below 2^255 + 2^20 < 2p,
+        // so q = floor((value + 19) / 2^255) is 1 exactly when it is >= p.
+        var s: []const u8 = load_constants ++ loadFrom(l, "%[a]", 0) ++ ripple(l) ++
+            ins("vpsrlq $51, #, #", .{ l[4], q }) ++
+            ins("vpandq #, #, #", .{ mask, l[4], l[4] }) ++
+            ins("vpmadd52luq #, #, #", .{ nineteen, q, l[0] }) ++
+            ins("vpaddq #, #, #", .{ nineteen, l[0], q }) ++
+            ins("vpsrlq $51, #, #", .{ q, q });
+        for (l[1..]) |r_| s = s ++
+            ins("vpaddq #, #, #", .{ r_, q, q }) ++
+            ins("vpsrlq $51, #, #", .{ q, q });
+        s = s ++ ins("vpmadd52luq #, #, #", .{ nineteen, q, l[0] }) ++ ripple(l) ++
+            ins("vpandq #, #, #", .{ mask, l[4], l[4] });
+        for ([4][2]u8{ .{ 0, 51 }, .{ 13, 38 }, .{ 26, 25 }, .{ 39, 12 } }, 0..) |shift, i| s = s ++
+            ins(std.fmt.comptimePrint("vpsrlq ${d}, #, #", .{shift[0]}), .{ l[i], raw[0] }) ++
+            ins(std.fmt.comptimePrint("vpsllq ${d}, #, #", .{shift[1]}), .{ l[i + 1], raw[1] }) ++
+            ins("vporq #, #, #", .{ raw[1], raw[0], raw[0] }) ++
+            ins("vmovdqu64 #, " ++ mem("%[r]", 64 * i), .{raw[0]});
+        break :blk s ++ "vzeroupper\n";
+    };
+    asm volatile (text
+        :
+        : [r] "r" (r),
+          [a] "r" (a),
+          [c] "r" (&constants),
+        : clobbers);
+}
+
+fn laneOf(a: *const Fe8, i: usize) edwards.Fe {
+    return .{ a[0][i], a[1][i], a[2][i], a[3][i], a[4][i] };
+}
+
+/// `edwards.onCurve` in each lane, for x and y with limbs below 2^52.
+pub fn onCurve(x: *const Fe8, y: *const Fe8) [8]bool {
+    const V = @Vector(8, u64);
+    var xx: Fe8 = undefined;
+    var yy: Fe8 = undefined;
+    var dxy: Fe8 = undefined;
+    mul(&xx, x, x);
+    mul(&yy, y, y);
+    mul(&dxy, &xx, &yy);
+    var d: Fe8 = undefined;
+    for (&d, edwards.curve_d) |*limb, v| limb.* = @splat(v);
+    mul(&dxy, &dxy, &d);
+    // y^2 - x^2 - 1 - d x^2 y^2 + 6p, every term tight, so no lane wraps.
+    var diff: Fe8 = undefined;
+    for (&diff, yy, xx, dxy, 0..) |*r, a, b, c, i| {
+        const six_p: u64 = 6 * (edwards.mask51 - @as(u64, if (i == 0) 18 else 0));
+        r.* = @as(V, a) +% @as(V, @splat(six_p)) -% @as(V, b) -% @as(V, c) -%
+            @as(V, @splat(@intFromBool(i == 0)));
+    }
+    var words: [4]Lanes = undefined;
+    pack(&words, &diff);
+    var on: [8]bool = undefined;
+    for (&on, 0..) |*o, lane|
+        o.* = words[0][lane] | words[1][lane] | words[2][lane] | words[3][lane] == 0;
+    return on;
+}
+
+/// out[i] = 1 / z[i] in every lane, with one inversion for all. `z` is tight.
+/// False, with `out` unset, if some lane of some z is 0.
+pub fn invert(z: []const Fe8, out: []Fe8) bool {
+    var acc = one8;
+    for (z, out) |*v, *o| {
+        o.* = acc;
+        mul(&acc, &acc, v);
+    }
+    var before: [8]edwards.Fe = undefined;
+    var all = edwards.one;
+    for (&before, 0..) |*b, i| {
+        b.* = all;
+        all = edwards.mul(all, laneOf(&acc, i));
+    }
+    if (@as(u256, @bitCast(edwards.pack(all))) == 0) return false;
+    all = edwards.invert(all);
+    var i: usize = 8;
+    while (i > 0) {
+        i -= 1;
+        const inverse = edwards.mul(all, before[i]);
+        all = edwards.mul(all, laneOf(&acc, i));
+        for (&acc, inverse) |*limb, v| limb[i] = v;
+    }
+    var n = z.len;
+    while (n > 0) {
+        n -= 1;
+        mul(&out[n], &acc, &out[n]);
+        mul(&acc, &acc, &z[n]);
+    }
+    return true;
+}
+
+/// `edwards.buildWide`, eight rows at a time.
+pub fn buildWide(p: *const edwards.Point, out: *edwards.Wide) void {
+    const bases = edwards.rowBases(p);
+    var entries: [32]edwards.Niels = undefined;
+    var scratch: [32]edwards.Fe = undefined;
+    edwards.normalize(&bases, &scratch, &entries);
+    for (0..4) |group| buildRows(&entries, group, out);
+}
+
+/// Rows 8 group to 8 group + 7 of a `Wide` table, from its row bases.
+pub fn buildRows(entries: *const [32]edwards.Niels, group: usize, out: *edwards.Wide) void {
+    var w: Work = undefined;
+    w.stride = 0;
+    w.digit[0] = @splat(0); // entry 0 of "row" i is the base itself
+    var d2: Fe8 = undefined;
+    for (&d2, edwards.d2) |*limb, v| limb.* = @splat(v);
+    const chunk = 32; // bounds the stack: 40 KiB of coordinates
+    var x: [chunk]Fe8 = undefined;
+    var y: [chunk]Fe8 = undefined;
+    var z: [chunk]Fe8 = undefined;
+    var inverse: [chunk]Fe8 = undefined;
+    {
+        for (0..8) |i| {
+            out[8 * group + i][0] = .identity;
+            w.row[0][i] = @intFromPtr(&entries[8 * group + i]);
+        }
+        w.row[1] = w.row[0];
+        w.reset();
+        for (0..128 / chunk) |part| {
+            for (&x, &y, &z) |*px, *py, *pz| {
+                addEntries(&w, 1);
+                px.* = w.x;
+                py.* = w.y;
+                pz.* = w.z;
+                tighten(px);
+                tighten(py);
+                tighten(pz);
+            }
+            if (!invert(&z, &inverse)) unreachable; // multiples of a point of order L
+            for (&x, &y, &inverse, 1..) |*px, *py, *zi, n| {
+                mul(px, px, zi);
+                mul(py, py, zi);
+                var sum: Fe8 = undefined;
+                var difference: Fe8 = undefined;
+                for (&sum, &difference, px, py, 0..) |*s, *d, *lx, *ly, i|
+                    for (s, d, lx, ly) |*sv, *dv, vx, vy| {
+                        sv.* = vy + vx;
+                        dv.* = vy + 4 * (edwards.mask51 - @as(u64, if (i == 0) 18 else 0)) - vx;
+                    };
+                mul(px, px, py);
+                mul(px, px, &d2);
+                var words: [3][4]Lanes = undefined;
+                pack(&words[0], &sum);
+                pack(&words[1], &difference);
+                pack(&words[2], px);
+                for (0..8) |i| {
+                    const entry: *[3][4]u64 = @ptrCast(&out[8 * group + i][part * chunk + n]);
+                    for (entry, &words) |*to, *from| for (to, from) |*word, *l| {
+                        word.* = l[i];
+                    };
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SHA-512
+// ---------------------------------------------------------------------------
+
+/// The first 64 fractional bits of the `root`-th roots of the first n primes,
+/// which is how FIPS 180-4 defines the SHA-512 constants.
+fn primeRoots(comptime n: usize, comptime root: usize) [n]u64 {
+    @setEvalBranchQuota(1_000_000);
+    var out: [n]u64 = undefined;
+    var prime: u512 = 1;
+    for (&out) |*o| {
+        next: while (true) {
+            prime += 1;
+            var d = 2;
+            while (d * d <= prime) : (d += 1) if (prime % d == 0) continue :next;
+            break;
+        }
+        // The largest r with r^root <= prime * 2^(64 root).
+        var r: u512 = 0;
+        var bit: u512 = 1 << 69;
+        while (bit != 0) : (bit >>= 1) {
+            const t = r | bit;
+            const power = if (root == 2) t * t else t * t * t;
+            if (power <= prime << 64 * root) r = t;
+        }
+        o.* = @truncate(r);
+    }
+    return out;
+}
+
+const round_constants: [80]u64 = primeRoots(80, 3);
+const initial_state: [8]Lanes = blk: {
+    var s: [8]Lanes = undefined;
+    for (&s, primeRoots(8, 2)) |*l, v| l.* = @splat(v);
+    break :blk s;
+};
+
+/// Byte offsets of the lanes' messages, and the pattern that reverses the bytes
+/// of each 64-bit word.
+const sha_constants: extern struct {
+    lanes: [8]u64 = .{ 0, 256, 512, 768, 1024, 1280, 1536, 1792 },
+    swap: [64]u8 = blk: {
+        var b: [64]u8 = undefined;
+        for (&b, 0..) |*x, i| x.* = @intCast(i - i % 8 + 7 - i % 8);
+        break :blk b;
+    },
+} = .{};
+
+/// Compresses block `b` of each lane's message into `state`. The words are
+/// gathered straight from the messages and byte-swapped in registers.
+fn compress(state: *[8]Lanes, messages: *const [8][2][128]u8, b: usize) void {
+    if (comptime !compiled) unreachable;
+    const text = comptime blk: {
+        @setEvalBranchQuota(4_000_000);
+        // k2 is the gather mask, which the clobber list cannot name either.
+        var s: []const u8 = "kmovq %%k2, %%rax\n" ++
+            ins("vmovdqu64 0(%[q]), #", .{28}) ++ ins("vmovdqu64 64(%[q]), #", .{29});
+        for (0..8) |i| s = s ++ ins("vmovdqu64 " ++ mem("%[s]", 64 * i) ++ ", #", .{i});
+        const w = 8; // the message schedule, a ring in registers 8..23
+        for (0..16) |i| s = s ++ "kxnorw %%k2, %%k2, %%k2\n" ++
+            ins(std.fmt.comptimePrint("vpgatherqq {d}(%[m],#,1), #{{%%k2}}", .{8 * i}), .{
+                28, w + i,
+            }) ++
+            ins("vpshufb #, #, #", .{ 29, w + i, w + i });
+        for (0..80) |t| {
+            var r: [8]u8 = undefined; // a..h, renamed instead of moved each round
+            for (&r, 0..) |*x, i| x.* = (i + 80 - t) % 8;
+            const word = w + t % 16;
+            var round: []const u8 = "";
+            if (t >= 16) {
+                for (.{ 1, 14 }, .{ .{ "1", "8", "7" }, .{ "19", "61", "6" } }) |ahead, n| {
+                    const x = w + (t + ahead) % 16;
+                    round = round ++ ins("vprorq $" ++ n[0] ++ ", #, #", .{ x, 24 }) ++
+                        ins("vprorq $" ++ n[1] ++ ", #, #", .{ x, 25 }) ++
+                        ins("vpsrlq $" ++ n[2] ++ ", #, #", .{ x, 26 }) ++
+                        ins("vpternlogq $0x96, #, #, #", .{ 26, 25, 24 }) ++
+                        ins("vpaddq #, #, #", .{ 24, word, word });
+                }
+                round = round ++ ins("vpaddq #, #, #", .{ w + (t + 9) % 16, word, word });
+            }
+            round = round ++
+                ins("vpaddq " ++ mem("%[k]", 8 * t) ++ "{1to8}, #, #", .{ word, 24 }) ++
+                ins("vpaddq #, #, #", .{ 24, r[7], r[7] }) ++
+                ins("vprorq $14, #, #", .{ r[4], 24 }) ++
+                ins("vprorq $18, #, #", .{ r[4], 25 }) ++
+                ins("vprorq $41, #, #", .{ r[4], 26 }) ++
+                ins("vpternlogq $0x96, #, #, #", .{ 26, 25, 24 }) ++
+                ins("vmovdqa64 #, #", .{ r[4], 27 }) ++
+                ins("vpternlogq $0xca, #, #, #", .{ r[6], r[5], 27 }) ++
+                ins("vpaddq #, #, #", .{ 24, r[7], r[7] }) ++
+                ins("vpaddq #, #, #", .{ 27, r[7], r[7] }) ++
+                ins("vpaddq #, #, #", .{ r[7], r[3], r[3] }) ++
+                ins("vprorq $28, #, #", .{ r[0], 24 }) ++
+                ins("vprorq $34, #, #", .{ r[0], 25 }) ++
+                ins("vprorq $39, #, #", .{ r[0], 26 }) ++
+                ins("vpternlogq $0x96, #, #, #", .{ 26, 25, 24 }) ++
+                ins("vmovdqa64 #, #", .{ r[0], 27 }) ++
+                ins("vpternlogq $0xe8, #, #, #", .{ r[2], r[1], 27 }) ++
+                ins("vpaddq #, #, #", .{ 24, r[7], r[7] }) ++
+                ins("vpaddq #, #, #", .{ 27, r[7], r[7] });
+            s = s ++ round;
+        }
+        for (0..8) |i| s = s ++
+            ins("vpaddq " ++ mem("%[s]", 64 * i) ++ ", #, #", .{ i, i }) ++
+            ins("vmovdqu64 #, " ++ mem("%[s]", 64 * i), .{i});
+        break :blk s ++ "kmovq %%rax, %%k2\nvzeroupper\n";
+    };
+    comptime var c = clobbers;
+    c.rax = true;
+    asm volatile (text
+        :
+        : [s] "r" (state),
+          [m] "r" (&messages[0][b]),
+          [k] "r" (&round_constants),
+          [q] "r" (&sha_constants),
+        : c);
+}
+
+/// SHA-512 of eight messages already padded to two blocks each. The digest
+/// comes back as its eight words, lane by lane.
+pub fn sha512(messages: *const [8][2][128]u8) [8]Lanes {
+    var state = initial_state;
+    compress(&state, messages, 0);
+    compress(&state, messages, 1);
+    return state;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "eight-lane field kernels agree with the portable ones up to their bounds" {
+    if (!supported()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    for (0..500) |_| {
+        var in: [2]Fe8 = undefined;
+        for (&in) |*fe| for (fe) |*limb| for (limb) |*v| {
+            v.* = switch (random.int(u2)) {
+                0 => 0,
+                1 => (1 << 52) - 1,
+                else => random.int(u52),
+            };
+        };
+        var product: Fe8 = undefined;
+        mul(&product, &in[0], &in[1]);
+        var words: [4]Lanes = undefined;
+        pack(&words, &product);
+        for (0..8) |i| {
+            for (laneOf(&product, i)) |limb| try testing.expect(limb < (1 << 51) + (1 << 17));
+            const want = edwards.pack(edwards.mul(laneOf(&in[0], i), laneOf(&in[1], i)));
+            for (want, words) |x, word| try testing.expectEqual(x, word[i]);
+        }
+        // Raw limbs, up to the largest a product leaves.
+        for (&in[0]) |*limb| for (limb) |*v| {
+            v.* = if (random.boolean()) 267 << 52 else random.int(u60);
+        };
+        pack(&words, &in[0]);
+        var tight = in[0];
+        tighten(&tight);
+        for (0..8) |i| {
+            var value: u512 = 0;
+            for (in[0], 0..) |limb, k| value += @as(u512, limb[i]) << @intCast(51 * k);
+            const want: [4]u64 = @bitCast(@as(u256, @intCast(value % ((1 << 255) - 19))));
+            try testing.expectEqual(want, edwards.pack(laneOf(&tight, i)));
+            for (want, words) |x, word| try testing.expectEqual(x, word[i]);
+        }
+    }
+    const p: u256 = (1 << 255) - 19;
+    var edge: Fe8 = undefined;
+    for ([8]u256{ 0, 1, 18, 19, p - 1, p, p + 1, p + 18 }, 0..) |v, i|
+        for (&edge, edwards.unpack(@bitCast(v))) |*limb, l| {
+            limb[i] = l;
+        };
+    var words: [4]Lanes = undefined;
+    pack(&words, &edge);
+    try testing.expectEqual([8]u64{ 0, 1, 18, 19, words[0][4], 0, 1, 18 }, words[0]);
+    try testing.expectEqual(@as(u64, @truncate(p - 1)), words[0][4]);
+}
+
+test "the eight-lane table is the portable one" {
+    if (!supported()) return error.SkipZigTest;
+    const tables = try testing.allocator.create([2]edwards.Wide);
+    defer testing.allocator.destroy(tables);
+    const p = try std.crypto.ecc.Edwards25519.basePoint.mul(@as([32]u8, @splat(5)));
+    edwards.buildWide(&.fromStd(p), &tables[0]);
+    buildWide(&.fromStd(p), &tables[1]);
+    try testing.expect(std.mem.eql(u8, std.mem.asBytes(&tables[0]), std.mem.asBytes(&tables[1])));
+}
+
+test "eight-lane SHA-512 agrees with std" {
+    if (!supported()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(4);
+    var padded: [8][2][128]u8 = @splat(@splat(@splat(0)));
+    var want: [8][64]u8 = undefined;
+    for (&padded, &want, 0..) |*blocks, *w, i| {
+        const bytes: *[256]u8 = @ptrCast(blocks);
+        const len: usize = @min(239, 112 + 19 * i); // the shortest two-block message to the longest
+        prng.random().bytes(bytes[0..len]);
+        std.crypto.hash.sha2.Sha512.hash(bytes[0..len], w, .{});
+        bytes[len] = 0x80;
+        std.mem.writeInt(u64, bytes[248..256], 8 * len, .big);
+    }
+    const state = sha512(&padded);
+    for (&want, 0..) |*w, i| for (state, 0..) |word, n|
+        try testing.expectEqual(std.mem.readInt(u64, w[8 * n ..][0..8], .big), word[i]);
+}
+
+test "eight lanes add signed table entries as the portable route does" {
+    if (!supported()) return error.SkipZigTest;
+    const tables = try testing.allocator.create([2]edwards.Wide);
+    defer testing.allocator.destroy(tables);
+    const Curve = std.crypto.ecc.Edwards25519;
+    edwards.buildWide(&.fromStd(Curve.basePoint), &tables[0]);
+    edwards.buildWide(&.fromStd(try Curve.basePoint.mul(@as([32]u8, @splat(7)))), &tables[1]);
+    var prng = std.Random.DefaultPrng.init(6);
+    const random = prng.random();
+    var w: Work = undefined;
+    for (0..20) |round| {
+        w.reset();
+        w.stride = @sizeOf([129]edwards.Niels);
+        var digits: [8][2][32]u8 = undefined;
+        for (&digits, 0..) |*d, i| {
+            for (d) |*scalar| {
+                random.bytes(scalar);
+                // Every extreme digit in some lanes: -128, 127, 0 and -1.
+                if (round < 4) scalar.* = @splat(@as([4]u8, .{ 0, 255, 128, 127 })[round]);
+            }
+            w.row[0][i] = @intFromPtr(&tables[0][0]);
+            w.row[1][i] = @intFromPtr(&tables[1][0]);
+            for (0..32) |n| for (0..2) |t| {
+                w.digit[2 * n + t][i] = @bitCast(d[t][n] ^ 0x80);
+            };
+        }
+        addEntries(&w, 64);
+        for ([_]*Fe8{ &w.x, &w.y, &w.z }) |fe| tighten(fe);
+        for (&digits, 0..) |*d, i| {
+            var want: edwards.Point = .identity;
+            edwards.addWide(&want, &tables[0], &d[0]);
+            edwards.addWide(&want, &tables[1], &d[1]);
+            const got = w.point(i);
+            // Equal as projective points: x1 z2 = x2 z1 and y1 z2 = y2 z1.
+            const pairs = [2][2]edwards.Fe{ .{ want.x, got.x }, .{ want.y, got.y } };
+            for (pairs) |pair| try testing.expectEqual(
+                edwards.pack(edwards.mul(pair[0], got.z)),
+                edwards.pack(edwards.mul(pair[1], want.z)),
+            );
+        }
+    }
+}
