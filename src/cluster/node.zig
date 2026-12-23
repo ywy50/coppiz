@@ -2095,12 +2095,12 @@ pub const ClusterNode = struct {
     ) error{ StopServing, OutOfMemory }!void {
         const size = segment.recordSize(sl, en);
         if (bytes.* > 0 and bytes.* + size > @as(usize, max_bytes)) return error.StopServing;
-        // Four steps to a full page rather than one per half again; never more
+        // A few steps to a full page rather than one per half again; never more
         // room than the page may use, unless this one record needs it.
         const need = records.items.len + size;
         if (need > records.capacity) try records.ensureTotalCapacityPrecise(
             self.allocator,
-            @max(need, @min(records.capacity *| 4, max_bytes)),
+            @max(need, @min(records.capacity *| 16, max_bytes)),
         );
         segment.encodeRecord(sl, en, records.addManyAsSliceAssumeCapacity(size));
         bytes.* += size;
@@ -3122,12 +3122,24 @@ pub const ClusterNode = struct {
         payload: []const u8,
         ttl_ms: u64,
     ) !entry.Entry {
-        const seq = self.nextAuthorSeq(journal_id);
-        var en = self.unsignedEntry(kind, journal_id, payload, ttl_ms, seq);
+        var en = entry.Entry{
+            .kind = kind,
+            .journal = journal_id,
+            .author = self.node.member_id,
+            .author_seq = self.nextAuthorSeq(journal_id),
+            .author_ts_ms = self.nowMs(),
+            .ttl_ms = ttl_ms,
+            .payload_hash = entry.payloadHash(payload),
+            .payload_len = @intCast(payload.len),
+            .payload_omitted = false,
+            .signature = undefined,
+            .payload = payload,
+        };
         en.signature = (try entry.sign(self.node.keypair, &en)).toBytes();
         return en;
     }
 
+    /// The same before it is signed, with a number the caller gives it.
     fn unsignedEntry(
         self: *ClusterNode,
         kind: entry.Kind,
