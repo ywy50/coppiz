@@ -66,10 +66,11 @@ pub const OpenError = error{
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// A walk's buffer, and the first read of a walk or of a single record: most
-/// callers want one page of records or fewer.
+/// A walk's buffer, and the first read of a walk or of a single record: a
+/// 64 KiB page for the wire stops at the record that no longer fits it, and
+/// that one should not cost a second read.
 const walk_len = 256 * 1024;
-const first_read = 64 * 1024;
+const first_read = 80 * 1024;
 
 /// Bytes about to be overwritten by a file read. `alloc` would first fill
 /// them with 0xaa in a safe build, which costs as much as the read.
@@ -221,6 +222,11 @@ pub const Store = struct {
     /// a fresh data directory from one that has already been bootstrapped.
     pub fn journalCount(self: *const Store) usize {
         return self.journals.count();
+    }
+
+    /// How many records a journal's index knows; 0 for an unknown journal.
+    pub fn recordCount(self: *const Store, journal_id: [16]u8) usize {
+        return if (self.journals.get(journal_id)) |jd| jd.index.count() else 0;
     }
 
     /// Every journal id the store holds, for the node's open fold.
@@ -568,7 +574,7 @@ pub const Store = struct {
                     return error.Truncated;
                 have += n;
                 pos += n;
-                chunk = walk_len;
+                chunk = @min(walk_len, 2 * chunk);
                 continue;
             }
             const rec = try segment.decodeRecord(tail);
@@ -1726,6 +1732,36 @@ test "a windowed walk and a single read return what the segment holds" {
             try std.testing.expectError(error.BufferTooSmall, short);
         }
     }
+}
+
+test "a walk of a long segment keeps to its window" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    const journal_id = "0123456789abcdef".*;
+    const store = try env.openStore();
+    defer store.deinit();
+    store.fsync = .never;
+    try store.createJournal(journal_id, @as([32]u8, @splat(0)));
+    const payload: [first_read]u8 = @splat('x');
+    var en = testEntry(1, &payload);
+    const sl = testSlot(1);
+    const count = 70 * walk_len / payload.len;
+    for (0..count) |_| try store.append(journal_id, &sl, &en);
+    // Room for one window and nothing else.
+    const Walk = struct {
+        fn cb(c: *usize, _: *const slot.Slot, e: ?*const entry.Entry) anyerror!void {
+            try std.testing.expectEqual(first_read, e.?.payload.len);
+            c.* += 1;
+        }
+    };
+    const room = try test_alloc.alloc(u8, walk_len);
+    defer test_alloc.free(room);
+    var fixed = std.heap.FixedBufferAllocator.init(room);
+    store.allocator = fixed.allocator();
+    defer store.allocator = test_alloc;
+    var seen: usize = 0;
+    try store.scan(journal_id, &seen, Walk.cb);
+    try std.testing.expectEqual(count, seen);
 }
 
 test "a walk refuses a shortened segment before its first record" {

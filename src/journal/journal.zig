@@ -1137,6 +1137,7 @@ pub const Node = struct {
             filter: Filter,
             include_stale: bool,
             include_expired: bool,
+            all_visible: bool,
             user_ctx: @TypeOf(ctx),
         };
         var c = ScanCtx{
@@ -1147,6 +1148,12 @@ pub const Node = struct {
             .filter = filter,
             .include_stale = include_stale,
             .include_expired = include_expired,
+            // Only a stamped expiry or a stale mark can hide an entry or have
+            // a checkpoint remove it, and the fold remembers if it ever saw
+            // one. As many entries as records means that none was skipped,
+            // for a record adds one entry at most.
+            .all_visible = !fold.may_expire_delete and !fold.may_remove_stale and
+                fold.entries.count() == self.store.recordCount(journal_id),
             .user_ctx = ctx,
         };
         const Dispatch = struct {
@@ -1165,8 +1172,11 @@ pub const Node = struct {
                 if (cc.filter.kind) |k| {
                     if (e.kind != k) return;
                 }
-                const info = cc.fold.entries.get(e.id()) orelse return;
-                if (!visible(cc.fold, info, cc.now, cc.include_stale, cc.include_expired)) return;
+                if (!cc.all_visible) {
+                    const info = cc.fold.entries.get(e.id()) orelse return;
+                    if (!visible(cc.fold, info, cc.now, cc.include_stale, cc.include_expired))
+                        return;
+                }
                 try on_entry(cc.user_ctx, sl, en);
             }
         };
@@ -2465,6 +2475,53 @@ test "an open refused part-way through a journal's fold owns nothing" {
         node.deinit();
         break;
     }
+}
+
+test "a read that needs no visibility check returns what the check would" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    const node = try openNode(&env);
+    defer node.deinit();
+    const jid = node.journalIdByName("main").?;
+    const Seen = struct {
+        seqs: [8]u64 = @splat(0),
+        n: usize = 0,
+
+        fn cb(c: *@This(), sl: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {
+            c.seqs[c.n] = sl.seq;
+            c.n += 1;
+        }
+    };
+    const expect = struct {
+        fn seqs(n: *Node, id: [16]u8, want: []const u64) !void {
+            var seen = Seen{};
+            try n.readRange(id, null, null, false, false, &seen, Seen.cb);
+            try std.testing.expectEqualSlices(u64, want, seen.seqs[0..seen.n]);
+        }
+    };
+    const first = try node.append(jid, "a", 0);
+    _ = try node.append(jid, "b", 0);
+    try expect.seqs(node, jid, &.{ 1, 2 });
+    // An entry the fold does not know stays hidden, as before.
+    const fold = &node.journals.get(jid).?.fold;
+    const info = fold.entries.fetchRemove(first).?.value;
+    try expect.seqs(node, jid, &.{2});
+    try fold.entries.put(first, info);
+    const key = schema.keyIndex("stale.enforce").?;
+    const value = schema.enumValue(key, "author").?;
+    try node.changeSettings(jid, &.{.{ .key = key, .value = .{ .enum_value = value } }});
+    try expect.seqs(node, jid, &.{ 1, 2, 3 });
+    try node.markStale(jid, first);
+    try expect.seqs(node, jid, &.{ 2, 3, 4 });
+    const ttl = schema.keyIndex("ttl.enforce").?;
+    const per_entry = schema.enumValue(ttl, "per_entry").?;
+    try node.changeSettings(jid, &.{.{ .key = ttl, .value = .{ .enum_value = per_entry } }});
+    _ = try node.append(jid, "brief", 10);
+    try expect.seqs(node, jid, &.{ 2, 3, 4, 5, 6 });
+    test_now += 10;
+    try expect.seqs(node, jid, &.{ 2, 3, 4, 5 });
 }
 
 test "a cursor past the head reads nothing, not the whole journal" {
