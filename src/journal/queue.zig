@@ -462,6 +462,42 @@ test "queue appends, scans, clears and survives reopen" {
     try std.testing.expectEqual(@as(usize, 0), seen);
 }
 
+test "removing several entries at once leaves the file that single removals leave" {
+    const jid = "0123456789abcdef".*;
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    for (0..60) |_| {
+        var files: [2][]u8 = undefined;
+        const count = 1 + random.uintLessThan(usize, 9);
+        const gone = random.int(u16);
+        for (&files, 0..) |*file, at_once| {
+            var env = TestEnv.init();
+            defer env.deinit();
+            var queue = try Queue.open(test_alloc, tio, env.tmp.dir, 1 << 20, .never);
+            defer queue.deinit();
+            var ids: [10]entry.ScopedId = undefined;
+            var n: usize = 0;
+            for (0..count + 1) |i| {
+                var en = testEntry(("payloads" ++ "differ")[0 .. i % 14]);
+                en.author_seq = i;
+                // The last one is asked for but was never queued.
+                if (i < count) try queue.append(&en);
+                if (i == count or gone >> @intCast(i) & 1 == 1) {
+                    ids[n] = en.scopedId();
+                    n += 1;
+                }
+            }
+            if (at_once == 1) {
+                try queue.removeAll(ids[0..n]);
+            } else for (ids[0..n]) |id| try queue.remove(jid, id.id);
+            file.* = try env.tmp.dir.readFileAlloc(tio, "unslotted.queue", test_alloc, .unlimited);
+            try std.testing.expectEqual(file.len - header_len, queue.queued_bytes);
+        }
+        defer for (files) |file| test_alloc.free(file);
+        try std.testing.expectEqualSlices(u8, files[0], files[1]);
+    }
+}
+
 test "the queue bound refuses with queue_full and a test trips it (G6)" {
     var env = TestEnv.init();
     defer env.deinit();
@@ -669,40 +705,4 @@ test "a queue record length near max u32 is Truncated, not a wrap-around slice" 
     var q = try Queue.open(test_alloc, tio, env.tmp.dir, 1 << 20, .every);
     defer q.deinit();
     try std.testing.expectEqual(@as(u64, 0), q.queued_bytes);
-}
-
-test "removing several entries at once leaves the file that single removals leave" {
-    const jid = "0123456789abcdef".*;
-    var prng = std.Random.DefaultPrng.init(3);
-    const random = prng.random();
-    for (0..60) |_| {
-        var files: [2][]u8 = undefined;
-        const count = 1 + random.uintLessThan(usize, 9);
-        const gone = random.int(u16);
-        for (&files, 0..) |*file, at_once| {
-            var env = TestEnv.init();
-            defer env.deinit();
-            var queue = try Queue.open(test_alloc, tio, env.tmp.dir, 1 << 20, .never);
-            defer queue.deinit();
-            var ids: [10]entry.ScopedId = undefined;
-            var n: usize = 0;
-            for (0..count + 1) |i| {
-                var en = testEntry(("payloads" ++ "differ")[0 .. i % 14]);
-                en.author_seq = i;
-                // The last one is asked for but was never queued.
-                if (i < count) try queue.append(&en);
-                if (i == count or gone >> @intCast(i) & 1 == 1) {
-                    ids[n] = en.scopedId();
-                    n += 1;
-                }
-            }
-            if (at_once == 1) {
-                try queue.removeAll(ids[0..n]);
-            } else for (ids[0..n]) |id| try queue.remove(jid, id.id);
-            file.* = try env.tmp.dir.readFileAlloc(tio, "unslotted.queue", test_alloc, .unlimited);
-            try std.testing.expectEqual(file.len - header_len, queue.queued_bytes);
-        }
-        defer for (files) |file| test_alloc.free(file);
-        try std.testing.expectEqualSlices(u8, files[0], files[1]);
-    }
 }
