@@ -476,7 +476,7 @@ pub const Store = struct {
         const jd = self.journals.get(fold.journal_id) orelse return error.UnknownJournal;
         const all = jd.index.count();
         const count: u32 = if (until) |end| @intCast(@min(all, end.seq)) else all;
-        try fold.entries.ensureUnusedCapacity(count);
+        if (!fold.lean) try fold.entries.ensureUnusedCapacity(count);
         var own: chain.Workers = .{ .allocator = self.allocator };
         defer own.deinit();
         // Raw, because `alloc` and `free` would fill the buffers each time.

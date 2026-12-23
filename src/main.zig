@@ -204,7 +204,7 @@ fn loadConfig(
 /// Opens the data directory and the node, loading `coppiz.toml` when it
 /// exists (fsync policy and the queue bound).
 fn openNode(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !*journal.Node {
-    return openBatchNode(gpa, io, dir_path, false);
+    return openBatchNode(gpa, io, dir_path, false, false);
 }
 
 fn openBatchNode(
@@ -212,12 +212,14 @@ fn openBatchNode(
     io: std.Io,
     dir_path: []const u8,
     streaming: bool,
+    keep_entries: bool,
 ) !*journal.Node {
     var cfg = try loadConfig(gpa, io, dir_path, null);
     defer cfg.deinit();
     const data_dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     return journal.Node.open(gpa, io, data_dir, .{
         .streaming = streaming,
+        .keep_entries = keep_entries,
         .fsync = cfg.fsync,
         .unslotted_max_bytes = cfg.unslotted_max_bytes,
     });
@@ -521,7 +523,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
 
     const guard = try cliLock(io, dir);
     defer guard.close(io);
-    const node = try openBatchNode(gpa, io, dir, checkpoint);
+    const node = try openBatchNode(gpa, io, dir, checkpoint, false);
     defer node.deinit();
     if (node.control.members.items.len != 1) return error.RequiresSingleMember;
     const leader = node.leader() orelse return error.NoLeader;
@@ -1050,7 +1052,7 @@ fn cmdMarkStale(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !v
         .author = parseHexId(id[0..32]) orelse return error.BadId,
         .author_seq = std.fmt.parseInt(u64, id[33..], 10) catch return error.BadId,
     };
-    const node = openNode(gpa, io, dir) catch |err| switch (err) {
+    const node = openBatchNode(gpa, io, dir, false, true) catch |err| switch (err) {
         error.AlreadyOpen => {
             var session = try wireHello(gpa, io, dir);
             defer session.client.deinit();
@@ -1248,7 +1250,9 @@ fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
     }
     try doc.ok("member key: present", .{});
 
-    const node = journal.Node.open(gpa, io, data_dir, .{}) catch |err| switch (err) {
+    const node = journal.Node.open(gpa, io, data_dir, .{
+        .keep_entries = false,
+    }) catch |err| switch (err) {
         error.AlreadyOpen => {
             try doc.ok("lock: held by a serving node", .{});
             if (cfg.listen) |l| {
@@ -1443,7 +1447,7 @@ fn cmdAdmit(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void 
     const target = parseHexId(target_hex) orelse return error.BadMemberId;
 
     const data_dir = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
-    var node = try journal.Node.open(gpa, io, data_dir, .{});
+    var node = try journal.Node.open(gpa, io, data_dir, .{ .keep_entries = false });
     defer node.deinit();
     if (!std.mem.eql(u8, &(node.leader() orelse return error.NotLeader), &node.member_id)) {
         return error.NotLeader;

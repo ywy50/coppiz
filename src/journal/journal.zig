@@ -51,6 +51,11 @@ pub const OpenOptions = struct {
     /// queue would fork the chain — PRD 0003 *Write path*). Tier-0 keeps
     /// the local replay.
     replay_forward: bool = false,
+    /// False saves the table of entries, most of a node's memory, in a
+    /// process that only appends and reads ranges. `readById`, `markStale`
+    /// and checkpoints then answer `NeedsEntries`. A journal that cannot be
+    /// read without the table gets it all the same.
+    keep_entries: bool = true,
 };
 
 pub const OpenError = error{
@@ -95,6 +100,8 @@ pub const Node = struct {
     /// Data journal folds, keyed by journal id.
     journals: std.AutoHashMap([16]u8, *JournalState),
     followers: std.ArrayListUnmanaged(Follower),
+    /// Data journals fold without their table of entries.
+    lean: bool = false,
 
     // -- open/close ---------------------------------------------------------
 
@@ -144,6 +151,8 @@ pub const Node = struct {
             .control = try chain.FoldState.init(allocator, true, @as([16]u8, @splat(0))),
             .journals = std.AutoHashMap([16]u8, *JournalState).init(allocator),
             .followers = .empty,
+            // What a crash left in the queue is looked up in the table.
+            .lean = !options.keep_entries and q.queued_bytes == 0,
         };
         errdefer {
             // `foldAll` allocates one JournalState per data journal (each
@@ -161,7 +170,13 @@ pub const Node = struct {
             node.followers.deinit(allocator);
         }
 
-        try node.foldAll();
+        node.foldAll() catch |err| switch (err) {
+            error.NeedsEntries => {
+                node.lean = false;
+                try node.refold();
+            },
+            else => return err,
+        };
         if (std.mem.eql(u8, &node.control.journal_id, &(@as([16]u8, @splat(0))))) {
             node.group_hash = @as([32]u8, @splat(0));
         } else {
@@ -519,6 +534,7 @@ pub const Node = struct {
         var buf: [24]u8 = undefined;
         chain.encodeStalePayload(.{ .target = target }, &buf);
         const js = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        if (js.fold.lean) return error.NeedsEntries;
         try self.appendControl(.stale, &buf, &js.fold);
     }
 
@@ -545,6 +561,7 @@ pub const Node = struct {
     } {
         const js = self.journals.get(journal_id) orelse return error.UnknownJournal;
         const fold = &js.fold;
+        if (fold.lean) return error.NeedsEntries;
         const through = fold.head orelse return null;
 
         var buf: [16]u8 = undefined;
@@ -656,6 +673,7 @@ pub const Node = struct {
         now: i64,
     ) ![]const entry.Id {
         const js = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        if (js.fold.lean) return error.NeedsEntries;
         return self.removalIds(&js.fold, through, now, false);
     }
 
@@ -847,7 +865,8 @@ pub const Node = struct {
     /// — the cluster node's replay policy owns it. Callers must hold no
     /// references into the old folds.
     pub fn refold(self: *Node) !void {
-        const control_id = self.control.journal_id;
+        // First, so that running out of memory leaves a fold to tear down.
+        const control = try chain.FoldState.init(self.allocator, true, self.control.journal_id);
         var it = self.journals.valueIterator();
         while (it.next()) |js_ptr| {
             const js = js_ptr.*;
@@ -856,7 +875,7 @@ pub const Node = struct {
         }
         self.journals.clearRetainingCapacity();
         self.control.deinit();
-        self.control = try chain.FoldState.init(self.allocator, true, control_id);
+        self.control = control;
         try self.foldAll();
     }
 
@@ -902,6 +921,7 @@ pub const Node = struct {
             // own errdefer cannot reach because this one is not in the map
             // yet (bug 2026-08-31-journal-state-fold-leaks-before-the-put).
             errdefer js.fold.deinit();
+            js.fold.lean = self.lean;
             if (ids.len > 2) js.fold.workers = &workers;
             try self.store.replayData(&js.fold, &self.control);
             js.fold.workers = null;
@@ -975,6 +995,7 @@ pub const Node = struct {
         comptime on_entry: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
     ) !bool {
         const fold = self.foldOf(journal_id) orelse return false;
+        if (fold.lean) return error.NeedsEntries;
         const info = fold.entries.get(target) orelse return false;
         const now_ms = self.now(self.io);
         if (!visible(fold, info, now_ms, include_stale, include_expired)) return false;
@@ -1093,6 +1114,8 @@ pub const Node = struct {
         comptime on_entry: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
     ) !void {
         const fold = self.foldOf(journal_id) orelse return;
+        // Appended to since the replay, with entries that can expire.
+        if (fold.lean and fold.hidesEntries()) return error.NeedsEntries;
         const start = from orelse slot.Position{ .epoch = 1, .seq = 1 };
         const end = to orelse fold.head orelse return;
 
@@ -1132,8 +1155,11 @@ pub const Node = struct {
                 if (cc.filter.kind) |k| {
                     if (e.kind != k) return;
                 }
-                const info = cc.fold.entries.get(e.id()) orelse return;
-                if (!visible(cc.fold, info, cc.now, cc.include_stale, cc.include_expired)) return;
+                if (!cc.fold.lean) {
+                    const info = cc.fold.entries.get(e.id()) orelse return;
+                    if (!visible(cc.fold, info, cc.now, cc.include_stale, cc.include_expired))
+                        return;
+                }
                 try on_entry(cc.user_ctx, sl, en);
             }
         };
@@ -2257,6 +2283,282 @@ test "applyReplicated replays another member's whole store onto a fresh member" 
     }) == null);
 }
 
+test "a replay in chunks folds and refuses like a scan of whole segments" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    const node = try openNode(&env);
+    defer node.deinit();
+    const jid = node.journalIdByName("main").?;
+    node.store.seal_threshold = 9000;
+    var payload: [2048]u8 = undefined;
+    @memset(&payload, 'x');
+    for (0..40) |i| _ = try node.append(jid, payload[0 .. i * 397 % payload.len], 0);
+    const segments = node.store.journals.get(jid).?.segments.items;
+    try std.testing.expect(segments.len > 2);
+
+    const Serial = struct {
+        fold: chain.FoldState,
+        control: *const chain.FoldState,
+
+        fn visit(c: *@This(), sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+            try c.fold.applyData(c.control, sl, en.?);
+        }
+    };
+    // The untouched journal first, then one damaged byte per round: in a
+    // length prefix, a CRC, a slot, an entry and a payload, at the start of
+    // a segment and further in.
+    for ([_]?struct { usize, u64 }{
+        null,        .{ 0, 0 },    .{ 0, 3 }, .{ 0, 5 },    .{ 1, 60 },
+        .{ 1, 200 }, .{ 1, 4000 }, .{ 2, 2 }, .{ 2, 5000 },
+    }) |damage| {
+        var byte: [1]u8 = undefined;
+        if (damage) |d| {
+            const file = segments[d[0]].file;
+            const at = @import("segment.zig").header_len + d[1];
+            try std.testing.expectEqual(1, try file.readPositionalAll(tio, &byte, at));
+            try file.writePositionalAll(tio, &.{byte[0] ^ 0x11}, at);
+        }
+        defer if (damage) |d| segments[d[0]].file.writePositionalAll(
+            tio,
+            &byte,
+            @import("segment.zig").header_len + d[1],
+        ) catch unreachable;
+
+        var serial = Serial{
+            .fold = try chain.FoldState.init(test_alloc, false, jid),
+            .control = &node.control,
+        };
+        defer serial.fold.deinit();
+        const want = node.store.scan(jid, &serial, Serial.visit);
+        if (damage == null) try want else try std.testing.expect(std.meta.isError(want));
+        for ([_]u32{ 8, 500, 3000, 1 << 20 }) |chunk| {
+            var fold = try chain.FoldState.init(test_alloc, false, jid);
+            defer fold.deinit();
+            const got = node.store.replayChunks(&fold, &node.control, chunk, null);
+            try std.testing.expectEqual(@as(anyerror!void, want), @as(anyerror!void, got));
+            var lean = try chain.FoldState.init(test_alloc, false, jid);
+            defer lean.deinit();
+            lean.lean = true;
+            const bare = node.store.replayChunks(&lean, &node.control, chunk, null);
+            try std.testing.expectEqual(@as(anyerror!void, want), @as(anyerror!void, bare));
+            try std.testing.expectEqual(serial.fold.head_slot_hash, lean.head_slot_hash);
+            // Ending early hides what is behind the end, and nothing else.
+            var part = try chain.FoldState.init(test_alloc, false, jid);
+            defer part.deinit();
+            const until = slot.Position{ .epoch = 1, .seq = 3 };
+            const early = node.store.replayChunks(&part, &node.control, chunk, until);
+            if ((serial.fold.head orelse slot.Position{ .epoch = 1, .seq = 0 }).seq > 3) {
+                try std.testing.expectError(error.ScanPastPosition, early);
+                try std.testing.expectEqual(until, part.head);
+            } else try std.testing.expectEqual(@as(anyerror!void, want), @as(anyerror!void, early));
+            try std.testing.expectEqual(serial.fold.head, fold.head);
+            try std.testing.expectEqual(
+                try serial.fold.hash(test_alloc),
+                try fold.hash(test_alloc),
+            );
+        }
+    }
+}
+
+/// What a read of `jid` shows, as text, under each pair of flags.
+fn shownBy(node: *Node, jid: [16]u8) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(test_alloc);
+    errdefer out.deinit();
+    for ([_]bool{ false, true }) |stale| for ([_]bool{ false, true }) |expired| {
+        try out.writer.print("{} {}\n", .{ stale, expired });
+        try node.readRange(jid, null, null, stale, expired, &out.writer, struct {
+            fn cb(w: *std.Io.Writer, sl: *const slot.Slot, en: ?*const entry.Entry) !void {
+                try w.print("{f} {s} {s}\n", .{
+                    sl.position(),
+                    en.?.kind.name(),
+                    if (en.?.kind == .data) en.?.payload else "",
+                });
+            }
+        }.cb);
+    };
+    return out.toOwnedSlice();
+}
+
+test "a node without the entries table shows and appends what a full one does" {
+    const Case = enum {
+        plain,
+        retired_settings,
+        expiring,
+        checkpoint_header,
+        checkpoint_none,
+        stale,
+        redelivered,
+        later_epoch,
+        queued,
+    };
+    for (std.enums.values(Case)) |case| {
+        var env = TestEnv.init();
+        defer env.deinit();
+        test_now = 1_700_000_000_000;
+        try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+        var jid: [16]u8 = undefined;
+        {
+            const node = try openNode(&env);
+            defer node.deinit();
+            jid = node.journalIdByName("main").?;
+            const fold = &node.journals.get(jid).?.fold;
+            const second = try node.createJournal("second", &.{});
+            _ = try node.append(second, "elsewhere", 0);
+            const enforce = expiry.k_ttl_enforce;
+            const per_entry = validate.Change{
+                .key = enforce,
+                .value = .{ .enum_value = schema.enumValue(enforce, "per_entry").? },
+            };
+            const delete = validate.Change{
+                .key = expiry.k_ttl_action,
+                .value = .{ .enum_value = schema.enumValue(expiry.k_ttl_action, "delete").? },
+            };
+            const first = try node.append(jid, "first", 5);
+            switch (case) {
+                .plain => {},
+                // Enforcement without an entry that has a TTL.
+                .retired_settings => try node.changeSettings(jid, &.{ per_entry, delete }),
+                .expiring => {
+                    try node.changeSettings(jid, &.{per_entry});
+                    _ = try node.append(jid, "gone soon", 5);
+                    _ = try node.append(jid, "gone later", 5000);
+                },
+                .checkpoint_header, .checkpoint_none => {
+                    const retain = schema.keyIndex("ttl.retain").?;
+                    const kept = if (case == .checkpoint_none) "none" else "header";
+                    try node.changeSettings(jid, &.{ per_entry, delete, .{
+                        .key = retain,
+                        .value = .{ .enum_value = schema.enumValue(retain, kept).? },
+                    } });
+                    _ = try node.append(jid, "compacted", 5);
+                    test_now += 10;
+                    try node.checkpoint(jid);
+                },
+                .stale => {
+                    const key = schema.keyIndex("stale.enforce").?;
+                    try node.changeSettings(jid, &.{.{
+                        .key = key,
+                        .value = .{ .enum_value = schema.enumValue(key, "author").? },
+                    }});
+                    try node.markStale(jid, first);
+                },
+                .redelivered, .later_epoch => {
+                    var en = try node.signData(jid, "again", 0, node.nextAuthorSeq(fold));
+                    var sl = try node.slotFor(fold, &en);
+                    try node.store.append(jid, &sl, &en);
+                    try fold.applyData(&node.control, &sl, &en);
+                    sl = try node.slotFor(fold, &en);
+                    if (case == .later_epoch) {
+                        // As a losing branch leaves one behind.
+                        sl.epoch += 1;
+                        sl.seq = 1;
+                        sl.signature = (try slot.sign(node.keypair, &sl)).toBytes();
+                    }
+                    try node.store.append(jid, &sl, &en);
+                },
+                .queued => {
+                    const en = try node.signData(jid, "queued", 0, node.nextAuthorSeq(fold));
+                    try node.queue.append(&en);
+                },
+            }
+            if (case != .later_epoch and case != .redelivered)
+                _ = try node.append(jid, "last", 0);
+            if (case == .queued) {
+                // `append` drained the queue; put one back for the open.
+                const en = try node.signData(jid, "again", 0, node.nextAuthorSeq(fold));
+                try node.queue.append(&en);
+            }
+        }
+        test_now += 100;
+        // The lean node first: the queue is there only once.
+        const lean = try Node.open(test_alloc, tio, try env.dataDir(), .{
+            .now = &fakeClock,
+            .keep_entries = false,
+        });
+        // Under `retain = none` nothing is left of an entry that expired.
+        const kept = switch (case) {
+            .plain, .retired_settings, .checkpoint_none => false,
+            else => true,
+        };
+        try std.testing.expectEqual(!kept, lean.lean);
+        const shown = try shownBy(lean, jid);
+        defer test_alloc.free(shown);
+        const head = lean.head(jid);
+        const next = lean.nextAuthorSeq(&lean.journals.get(jid).?.fold);
+        lean.deinit();
+
+        const full = try openNode(&env);
+        const want = try shownBy(full, jid);
+        defer test_alloc.free(want);
+        try std.testing.expectEqualStrings(want, shown);
+        try std.testing.expectEqual(full.head(jid), head);
+        try std.testing.expectEqual(full.nextAuthorSeq(&full.journals.get(jid).?.fold), next);
+        full.deinit();
+        if (kept) continue;
+
+        // Appending needs no table. Reading back what can expire does, and
+        // so do the calls that name an entry.
+        const again = try Node.open(test_alloc, tio, try env.dataDir(), .{
+            .now = &fakeClock,
+            .keep_entries = false,
+        });
+        const id = try again.append(jid, "through the lean node", 0);
+        try std.testing.expectEqual(next, id.author_seq);
+        var ids: [2]entry.Id = undefined;
+        try again.appendGroup(jid, &.{ "in", "a group" }, &ids);
+        const longer = try shownBy(again, jid);
+        defer test_alloc.free(longer);
+        try std.testing.expect(std.mem.find(u8, longer, "a group") != null);
+        try std.testing.expectEqual(0, again.journals.get(jid).?.fold.entries.count());
+        try std.testing.expectError(error.NeedsEntries, again.markStale(jid, id));
+        try std.testing.expectError(error.NeedsEntries, again.checkpoint(jid));
+        _ = try again.append(jid, "with a TTL", 5);
+        if (case != .plain)
+            try std.testing.expectError(error.NeedsEntries, shownBy(again, jid));
+        again.deinit();
+        const last = try openNode(&env);
+        defer last.deinit();
+        try std.testing.expectEqual(next + 4, last.nextAuthorSeq(&last.journals.get(jid).?.fold));
+    }
+}
+
+test "an open without the entries table gives everything back when it runs out of memory" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    {
+        const node = try openNode(&env);
+        defer node.deinit();
+        const jid = node.journalIdByName("main").?;
+        _ = try node.append(jid, "one", 0);
+        // The last record makes the replay start over with the table.
+        const enforce = expiry.k_ttl_enforce;
+        try node.changeSettings(jid, &.{.{
+            .key = enforce,
+            .value = .{ .enum_value = schema.enumValue(enforce, "per_entry").? },
+        }});
+        _ = try node.append(jid, "two", 5);
+    }
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(test_alloc, .{ .fail_index = i });
+        const node = Node.open(fa.allocator(), tio, try env.dataDir(), .{
+            .now = &fakeClock,
+            .keep_entries = false,
+        }) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(fa.allocations, fa.deallocations);
+            continue;
+        };
+        defer node.deinit();
+        try std.testing.expect(!node.lean);
+        break;
+    }
+}
+
 test "replay_forward leaves queued entries for the leader instead of local re-slot" {
     var env = TestEnv.init();
     defer env.deinit();
@@ -2431,79 +2733,6 @@ test "an open refused part-way through a journal's fold owns nothing" {
         };
         node.deinit();
         break;
-    }
-}
-
-test "a replay in chunks folds and refuses like a scan of whole segments" {
-    var env = TestEnv.init();
-    defer env.deinit();
-    test_now = 1_700_000_000_000;
-    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
-    const node = try openNode(&env);
-    defer node.deinit();
-    const jid = node.journalIdByName("main").?;
-    node.store.seal_threshold = 9000;
-    var payload: [2048]u8 = undefined;
-    @memset(&payload, 'x');
-    for (0..40) |i| _ = try node.append(jid, payload[0 .. i * 397 % payload.len], 0);
-    const segments = node.store.journals.get(jid).?.segments.items;
-    try std.testing.expect(segments.len > 2);
-
-    const Serial = struct {
-        fold: chain.FoldState,
-        control: *const chain.FoldState,
-
-        fn visit(c: *@This(), sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-            try c.fold.applyData(c.control, sl, en.?);
-        }
-    };
-    // The untouched journal first, then one damaged byte per round: in a
-    // length prefix, a CRC, a slot, an entry and a payload, at the start of
-    // a segment and further in.
-    for ([_]?struct { usize, u64 }{
-        null,        .{ 0, 0 },    .{ 0, 3 }, .{ 0, 5 },    .{ 1, 60 },
-        .{ 1, 200 }, .{ 1, 4000 }, .{ 2, 2 }, .{ 2, 5000 },
-    }) |damage| {
-        var byte: [1]u8 = undefined;
-        if (damage) |d| {
-            const file = segments[d[0]].file;
-            const at = @import("segment.zig").header_len + d[1];
-            try std.testing.expectEqual(1, try file.readPositionalAll(tio, &byte, at));
-            try file.writePositionalAll(tio, &.{byte[0] ^ 0x11}, at);
-        }
-        defer if (damage) |d| segments[d[0]].file.writePositionalAll(
-            tio,
-            &byte,
-            @import("segment.zig").header_len + d[1],
-        ) catch unreachable;
-
-        var serial = Serial{
-            .fold = try chain.FoldState.init(test_alloc, false, jid),
-            .control = &node.control,
-        };
-        defer serial.fold.deinit();
-        const want = node.store.scan(jid, &serial, Serial.visit);
-        if (damage == null) try want else try std.testing.expect(std.meta.isError(want));
-        for ([_]u32{ 8, 500, 3000, 1 << 20 }) |chunk| {
-            var fold = try chain.FoldState.init(test_alloc, false, jid);
-            defer fold.deinit();
-            const got = node.store.replayChunks(&fold, &node.control, chunk, null);
-            try std.testing.expectEqual(@as(anyerror!void, want), @as(anyerror!void, got));
-            // Ending early hides what is behind the end, and nothing else.
-            var part = try chain.FoldState.init(test_alloc, false, jid);
-            defer part.deinit();
-            const until = slot.Position{ .epoch = 1, .seq = 3 };
-            const early = node.store.replayChunks(&part, &node.control, chunk, until);
-            if ((serial.fold.head orelse slot.Position{ .epoch = 1, .seq = 0 }).seq > 3) {
-                try std.testing.expectError(error.ScanPastPosition, early);
-                try std.testing.expectEqual(until, part.head);
-            } else try std.testing.expectEqual(@as(anyerror!void, want), @as(anyerror!void, early));
-            try std.testing.expectEqual(serial.fold.head, fold.head);
-            try std.testing.expectEqual(
-                try serial.fold.hash(test_alloc),
-                try fold.hash(test_alloc),
-            );
-        }
     }
 }
 

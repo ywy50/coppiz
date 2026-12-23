@@ -112,7 +112,7 @@ pub const Refusal = error{
 };
 
 pub const ApplyError = error{OutOfMemory} || Refusal;
-const ApplyRecordError = ApplyError || error{Corrupt};
+const ApplyRecordError = ApplyError || error{ Corrupt, NeedsEntries };
 
 /// Refusal names, lowercase, for messages, the CLI and the G3 "named by
 /// position" reports.
@@ -276,6 +276,12 @@ pub const FoldState = struct {
     /// What checkpoints may still remove. It is built at the first one that
     /// can remove anything, so that a journal without any pays nothing.
     removable: ?Removable = null,
+
+    /// Leaves `entries` empty. That is most of a fold's memory, and as long
+    /// as no entry expires, is marked stale or comes twice, the table only
+    /// repeats what the journal says. A replay that meets such a record stops
+    /// with `NeedsEntries` and has to start again with the table.
+    lean: bool = false,
 
     /// Threads that batches of this fold share. Whoever sets it keeps it
     /// alive and clears it first; without it each batch starts its own.
@@ -610,10 +616,24 @@ pub const FoldState = struct {
             // the survivor fetches them (merge_ack) and re-slots them into
             // the merged chain. A control chain with no epoch entry yet
             // cannot validate data at all, so that is skipped too.
-            if (mode == .reopen) return;
-            return error.BadPosition;
+            if (mode != .reopen) return error.BadPosition;
+            // Only the table tells that this record was not folded.
+            if (self.lean) return error.NeedsEntries;
+            return;
+        }
+        if (self.lean and mode == .reopen) {
+            if (en.kind == .stale) return error.NeedsEntries;
+            const author = self.authors.get(en.author);
+            if (author != null and en.author_seq <= author.?.last_seq) return error.NeedsEntries;
         }
         try self.applyDataChecked(cluster, sl, en, false, facts);
+        if (self.lean and mode == .reopen and self.hidesEntries()) return error.NeedsEntries;
+    }
+
+    /// Whether some entry was ever stamped or marked, so that a read has to
+    /// ask the table which ones to show.
+    pub fn hidesEntries(self: *const FoldState) bool {
+        return self.may_expire_delete or self.may_remove_stale;
     }
 
     fn applyDataChecked(
@@ -828,21 +848,23 @@ pub const FoldState = struct {
         const ttl_action = if (en.kind == .data) expiry.action(&self.settings) else .mark_stale;
         if (expiry.stampCanExpireDelete(expires_at, ttl_action)) self.may_expire_delete = true;
         if (expiry.stampCanBecomeStale(expires_at, ttl_action)) self.may_remove_stale = true;
-        const known = try self.entries.getOrPut(en.id());
-        const previous = if (known.found_existing) known.value_ptr.* else null;
-        known.value_ptr.* = .{
-            .position = sl.position(),
-            .slot_ts_ms = sl.slot_ts_ms,
-            .entry_hash = facts.entry_hash,
-            .payload_len = en.payload_len,
-            .expires_at_ms = expires_at,
-            .ttl_action = ttl_action,
-            .stale_marked = if (previous) |p| p.stale_marked else false,
-            .stale_position = if (previous) |p| p.stale_position else null,
-            .removed = if (previous) |p| p.removed else false,
-        };
-        if (self.removable) |*removable|
-            try removable.add(self.allocator, en.id(), known.value_ptr);
+        if (!self.lean) {
+            const known = try self.entries.getOrPut(en.id());
+            const previous = if (known.found_existing) known.value_ptr.* else null;
+            known.value_ptr.* = .{
+                .position = sl.position(),
+                .slot_ts_ms = sl.slot_ts_ms,
+                .entry_hash = facts.entry_hash,
+                .payload_len = en.payload_len,
+                .expires_at_ms = expires_at,
+                .ttl_action = ttl_action,
+                .stale_marked = if (previous) |p| p.stale_marked else false,
+                .stale_position = if (previous) |p| p.stale_position else null,
+                .removed = if (previous) |p| p.removed else false,
+            };
+            if (self.removable) |*removable|
+                try removable.add(self.allocator, en.id(), known.value_ptr);
+        }
         // The author's high-water mark is monotone: a redelivered entry
         // below it must not lower it, or a conflicting entry between the
         // lowered mark and the true last seq would pass the seq check
@@ -3814,6 +3836,48 @@ test "a threaded replay stops at the record and with the refusal of a serial one
     }
     try std.testing.expectEqual(3, workers.started);
     try std.testing.expect(refusals.eql(.full));
+}
+
+test "a prefix batch refuses an entry that is not the one its slot names" {
+    const fix = Fix.init();
+    var cluster = try clusterWithDataJournal(&fix);
+    defer cluster.control.deinit();
+    defer cluster.data.deinit();
+    var records: [20]segment.Record = undefined;
+    var prev = slot.genesis_prev;
+    for (&records, 1..) |*rec, i| {
+        const en = try fix.entryFor(.data, fix.data_id, i, 0, "signed");
+        const sl = try fix.slotFor(1, i, entry.entryHash(&en), prev, 1000 + i);
+        rec.* = .{ .slot = sl, .entry = en, .next_offset = 0 };
+        prev = slot.slotHash(&sl);
+    }
+    var workers = Workers{ .allocator = test_alloc, .cpus = 4, .share = 8, .grain = 4 };
+    defer workers.deinit();
+    const Change = enum { signed_again, header, signature, payload_only };
+    for ([_]usize{ 0, 10, records.len - 1 }) |at| for (std.enums.values(Change)) |change| {
+        const intact = records[at];
+        defer records[at] = intact;
+        const en = &records[at].entry.?;
+        switch (change) {
+            // Valid in every other respect: only the slot's hash gives it away.
+            .signed_again => en.* = try fix.entryFor(.data, fix.data_id, at + 1, 0, "forged"),
+            .header => en.author_ts_ms += 1,
+            .signature => en.signature[0] ^= 1,
+            // The entry hash covers the payload's hash, not the payload.
+            .payload_only => en.payload = "forged",
+        }
+        const want = if (change == .payload_only) error.BadPayloadHash else error.Corrupt;
+        for ([_]?*Workers{ null, &workers }) |shared| {
+            var fold = try FoldState.init(test_alloc, false, fix.data_id);
+            defer fold.deinit();
+            fold.workers = shared;
+            const got = fold.applyBatch(&cluster.control, &records, .prefix);
+            try std.testing.expectError(want, got);
+            try std.testing.expectEqual(at, if (fold.head) |head| head.seq else 0);
+        }
+    };
+    try std.testing.expect(workers.started > 0);
+    try cluster.data.applyBatch(&cluster.control, &records, .prefix);
 }
 
 test "a threaded replay gives everything back when an allocation fails" {
