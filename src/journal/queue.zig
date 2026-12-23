@@ -53,6 +53,10 @@ pub const Queue = struct {
     /// The queue file's directory, for the atomic temp-file rename in
     /// `remove` (bug 2026-08-30-queue-remove-not-atomic). Not owned.
     dir: std.Io.Dir,
+    /// What `remove` reads the file into, kept until the queue is empty: a
+    /// drain would otherwise map and fault in a queue's worth of fresh pages
+    /// for every entry that leaves.
+    scratch: []u8 = &.{},
 
     /// Opens (or creates) the queue file and recovers a torn tail.
     pub fn open(
@@ -143,8 +147,14 @@ pub const Queue = struct {
     }
 
     pub fn deinit(self: *Queue) void {
+        self.dropScratch();
         self.file.close(self.io);
         self.* = undefined;
+    }
+
+    fn dropScratch(self: *Queue) void {
+        self.allocator.free(self.scratch);
+        self.scratch = &.{};
     }
 
     /// Appends one entry to the queue; refuses `queue_full` past the bound.
@@ -238,9 +248,13 @@ pub const Queue = struct {
     /// dropped by rewriting the file without it.
     pub fn remove(self: *Queue, journal_id: [16]u8, id: entry.Id) !void {
         if (self.queued_bytes == 0) return;
-        const len = try self.file.length(self.io);
-        const bytes = try self.allocator.alloc(u8, @intCast(len));
-        defer self.allocator.free(bytes);
+        const len: usize = @intCast(try self.file.length(self.io));
+        if (self.scratch.len < len) {
+            self.dropScratch();
+            self.scratch = try self.allocator.alloc(u8, len);
+        }
+        defer if (self.queued_bytes == 0) self.dropScratch();
+        const bytes = self.scratch[0..len];
         const records = bytes[header_len..];
         const m = try self.file.readPositionalAll(self.io, records, header_len);
         if (m != records.len) return error.Truncated;
