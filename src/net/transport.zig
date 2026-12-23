@@ -44,8 +44,13 @@ pub const Conn = struct {
     /// is delivered. Null, with nothing read, when this connection or this
     /// `Io` cannot bound a read; the caller then needs a second task. A
     /// timeout can leave part of a frame consumed, so the connection is of no
-    /// further use. `expected` is the size of reply the caller asked for, see
-    /// `framing.readFrameExpecting`; zero when it did not ask for one.
+    /// further use.
+    ///
+    /// The bytes are only good until the next receive on this connection and
+    /// are not the caller's to free: they are usually the connection's own
+    /// buffer. `allocator`, which should be an arena, is for a frame that does
+    /// not fit it. `expected` is the largest reply the caller asked for, or
+    /// zero; the buffer grows to hold it, so that it can arrive in one read.
     pub fn recvUntil(
         self: *const Conn,
         io: std.Io,
@@ -247,6 +252,8 @@ pub const TcpConn = struct {
     /// first use because that is the first call that has an `Io`.
     /// Large enough for a run of small frames to arrive in one read.
     read_buf: [16 * 1024]u8 = undefined,
+    /// Takes the place of `read_buf` once a caller expects larger frames.
+    large_buf: []u8 = &.{},
     reader: ?TcpReader = null,
 
     fn recvFrame(ctx: *anyopaque, io: std.Io, allocator: std.mem.Allocator) framing.ReadError![]u8 {
@@ -266,10 +273,23 @@ pub const TcpConn = struct {
         const self: *TcpConn = @ptrCast(@alignCast(ctx));
         if (self.reader == null) self.reader = .init(self.stream, io, &self.read_buf);
         const reader = &self.reader.?;
+        const in = &reader.interface;
+        // Only an empty buffer can be replaced. Growing it is optional: a
+        // frame that does not fit is allocated instead.
+        const room = framing.len_bytes + expected;
+        if (room > in.buffer.len and in.bufferedLen() == 0) {
+            if (framing.allocUnfilled(self.allocator, room)) |buffer| {
+                self.allocator.free(self.large_buf);
+                self.large_buf = buffer;
+                in.buffer = buffer;
+                in.seek = 0;
+                in.end = 0;
+            } else |_| {}
+        }
         reader.deadline = deadline;
         defer reader.deadline = .none;
         reader.stopped = null;
-        return framing.readFrameExpecting(allocator, &reader.interface, expected) catch |err| {
+        return framing.readFrameInPlace(allocator, in) catch |err| {
             if (err == error.ReadFailed) if (reader.stopped) |stopped| return stopped;
             return err;
         };
@@ -294,6 +314,7 @@ pub const TcpConn = struct {
     fn closeFn(ctx: *anyopaque, io: std.Io) void {
         const self: *TcpConn = @ptrCast(@alignCast(ctx));
         self.stream.close(io);
+        self.allocator.free(self.large_buf);
         self.allocator.destroy(self);
     }
 
@@ -1670,7 +1691,6 @@ test "a frame that trickles in before the deadline is delivered" {
     // Null would mean the threaded `Io` no longer takes the timed path, and
     // that every CLI command is back to a second thread per reply.
     const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(20_000), 0)).?;
-    defer test_alloc.free(body);
     try std.testing.expectEqualStrings("slowly", body);
     try group.await(tio);
 }
@@ -1680,7 +1700,6 @@ test "a frame already queued is delivered even past the deadline" {
     defer pair.close();
     try pair.far.send(tio, "in time");
     const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(-50), 0)).?;
-    defer test_alloc.free(body);
     try std.testing.expectEqualStrings("in time", body);
     try std.testing.expectError(
         error.Timeout,
@@ -1761,4 +1780,31 @@ test "a push or a close wakes every reader that is waiting" {
 fn readOnce(dir: *Direction, count: *usize) error{Canceled}!void {
     var buf: [8]u8 = undefined;
     count.* = dir.readInto(tio, &buf) catch 77;
+}
+
+test "replies of any size arrive whole whether or not they were expected" {
+    const pair = try TcpPair.open();
+    defer pair.close();
+    var arena = std.heap.ArenaAllocator.init(test_alloc);
+    defer arena.deinit();
+    const Reply = struct { size: usize, expected: usize };
+    const replies = [_]Reply{
+        .{ .size = 10, .expected = 0 },            .{ .size = 16 * 1024 + 1, .expected = 0 },
+        .{ .size = 100_000, .expected = 0 },       .{ .size = 65_536, .expected = 65_536 },
+        .{ .size = 5, .expected = 65_536 },        .{ .size = 200_000, .expected = 65_536 },
+        .{ .size = 262_144, .expected = 262_144 }, .{ .size = 0, .expected = 262_144 },
+        .{ .size = 7, .expected = 0 },
+    };
+    const body = try test_alloc.alloc(u8, 262_144);
+    defer test_alloc.free(body);
+    for (body, 0..) |*b, i| b.* = @truncate(i *% 31);
+    for (replies) |reply| {
+        _ = arena.reset(.retain_capacity);
+        var group: std.Io.Group = .init;
+        try group.concurrent(tio, sendQuietly, .{ pair.far, body[0..reply.size] });
+        const deadline = afterMs(20_000);
+        const got = (try pair.near.recvUntil(tio, arena.allocator(), deadline, reply.expected)).?;
+        try std.testing.expectEqualSlices(u8, body[0..reply.size], got);
+        try group.await(tio);
+    }
 }

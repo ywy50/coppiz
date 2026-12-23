@@ -33,7 +33,8 @@ pub const Client = struct {
     member_id: [16]u8,
     public_key: [32]u8,
     address: []const u8,
-    /// Message parts are arena-owned and valid until the next recv; the
+    /// Message parts live here or in the connection's read buffer and are
+    /// valid until the next recv; the
     /// arena outlives each `recvMessage` so a returned `read_page`'s records
     /// are safe to process before the next request.
     arena: std.heap.ArenaAllocator,
@@ -110,7 +111,8 @@ pub const Client = struct {
     /// that was asked for, zero for the small fixed ones.
     fn recvMessage(self: *Client, expected: usize) !message.Message {
         _ = self.arena.reset(.retain_capacity);
-        // The body lives in the arena, exactly as long as the message may.
+        // The body lives in the connection's buffer or in the arena, and in
+        // both for as long as the message may be used.
         const body = try self.recvBounded(expected);
         return message.decodeBorrowed(self.arena.allocator(), body);
     }
@@ -349,8 +351,7 @@ pub const Client = struct {
     }
 
     /// The member listing: the node's control fold's members plus its
-    /// epoch and leader view. The reply is arena-owned; it lives until
-    /// `deinit`.
+    /// epoch and leader view. The reply is valid until the next request.
     pub fn members(self: *Client) !message.MembersPage {
         try self.send(.members_req);
         const reply = try self.recvMessage(0);
