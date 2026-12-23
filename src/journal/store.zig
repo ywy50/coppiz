@@ -1727,6 +1727,122 @@ test "appends survive reopen, in order, and read by position" {
     try std.testing.expectEqualStrings("payload", rec.entry.?.payload);
 }
 
+fn expectSameFiles(a: std.Io.Dir, b: std.Io.Dir) !usize {
+    var count: usize = 0;
+    var it = a.iterate();
+    while (try it.next(tio)) |item| : (count += 1) {
+        const want = try a.readFileAlloc(tio, item.name, test_alloc, .unlimited);
+        defer test_alloc.free(want);
+        const got = try b.readFileAlloc(tio, item.name, test_alloc, .unlimited);
+        defer test_alloc.free(got);
+        try std.testing.expectEqualSlices(u8, want, got);
+    }
+    return count;
+}
+
+test "a group leaves the files, index and digests of single appends" {
+    const id = "0123456789abcdef".*;
+    const sizes = [_]usize{ 0, 7, 900, 1, 64, 3000, 12, write_direct_min, 400, 5, 5, 700 };
+    const payload: [write_direct_min]u8 = @splat('p');
+    var records: [sizes.len]segment.Record = undefined;
+    for (&records, sizes, 1..) |*rec, size, seq| rec.* = .{
+        .slot = testSlot(seq),
+        .entry = testEntry(seq, payload[0..size]),
+        .next_offset = 0,
+    };
+    var buf: [1 << 16]u8 = undefined;
+    // From one record per segment to all in one, and from a buffer that
+    // holds no record to one that holds the whole group.
+    for ([_]u64{ 1, 341, 800, 1500, 5000, 1 << 20 }) |threshold| {
+        for ([_]usize{ 0, 340, 347, 1000, 4000, buf.len }) |room| {
+            for ([_]bool{ false, true }) |streaming| {
+                var single_env = TestEnv.init();
+                defer single_env.deinit();
+                var group_env = TestEnv.init();
+                defer group_env.deinit();
+                const options = OpenOptions{ .seal_threshold = threshold, .fsync = .never };
+                const single = try Store.open(test_alloc, tio, try single_env.dataDir(), options);
+                defer single.deinit();
+                const group = try Store.open(test_alloc, tio, try group_env.dataDir(), options);
+                defer group.deinit();
+                for ([_]*Store{ single, group }) |st| {
+                    try st.createJournal(id, @splat(0x77));
+                    try st.trackPrefix(id);
+                    st.streaming = streaming;
+                    try st.append(id, &records[0].slot, &records[0].entry.?);
+                }
+                for (records[1..]) |*rec| try single.append(id, &rec.slot, &rec.entry.?);
+                try group.appendGroup(id, records[1..9], buf[0..room]);
+                try group.appendGroup(id, records[9..], buf[0..room]);
+
+                const a = single.journals.get(id).?;
+                const b = group.journals.get(id).?;
+                try std.testing.expectEqual(a.next_ordinal - 1, try expectSameFiles(a.dir, b.dir));
+                try std.testing.expectEqual(a.head_records_len, b.head_records_len);
+                try std.testing.expectEqualSlices(u8, &single.archive, &group.archive);
+                const want = try single.capturePrefix(id);
+                defer test_alloc.free(want);
+                const got = try group.capturePrefix(id);
+                defer test_alloc.free(got);
+                try std.testing.expectEqualDeep(want, got);
+                if (streaming) continue;
+                var read_buf: [write_direct_min + 512]u8 = undefined;
+                for (&records) |*rec| {
+                    const found = (try group.read(id, rec.slot.position(), &read_buf)).?;
+                    try std.testing.expectEqualDeep(rec.slot, found.slot);
+                    try std.testing.expectEqualDeep(rec.entry, found.entry);
+                }
+            }
+        }
+    }
+}
+
+test "a group syncs its segment once, after its last write" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    const id = "0123456789abcdef".*;
+    const store = try Store.open(test_alloc, TestIo.init(1 << 20), try env.dataDir(), .{});
+    defer store.deinit();
+    try store.createJournal(id, @splat(0));
+    var records: [5]segment.Record = undefined;
+    for (&records, 1..) |*rec, seq| rec.* = .{
+        .slot = testSlot(seq),
+        .entry = testEntry(seq, "payload"),
+        .next_offset = 0,
+    };
+    var buf: [4096]u8 = undefined;
+    _ = TestIo.take();
+    try store.appendGroup(id, &records, &buf);
+    const file = store.journals.get(id).?.segments.items[0].file.handle;
+    try std.testing.expectEqualDeep(&[_]TestIo.Op{
+        .{ .kind = .write, .handle = file },
+        .{ .kind = .sync, .handle = file },
+    }, TestIo.take());
+    try std.testing.expectEqual(Fsync.every, store.fsync);
+}
+
+test "tracking a prefix hashes a segment larger than its read buffer" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    const id = "0123456789abcdef".*;
+    const store = try env.openStore();
+    defer store.deinit();
+    try store.createJournal(id, @splat(0));
+    const payload = try test_alloc.alloc(u8, 2 * write_buffer_max + 12345);
+    defer test_alloc.free(payload);
+    for (payload, 0..) |*byte, i| byte.* = @truncate(i *% 31 >> 3);
+    try store.append(id, &testSlot(1), &testEntry(1, payload));
+    try store.trackPrefix(id);
+    try store.append(id, &testSlot(2), &testEntry(2, "tail"));
+    const parts = try store.capturePrefix(id);
+    defer test_alloc.free(parts);
+    const seg = &store.journals.get(id).?.segments.items[0];
+    const bytes = try test_alloc.alloc(u8, segment.header_len + seg.records_len);
+    defer test_alloc.free(bytes);
+    try std.testing.expectEqual(bytes.len, try seg.file.readPositionalAll(tio, bytes, 0));
+    try std.testing.expectEqualSlices(u8, &segment.recordsHash(bytes), &parts[0].digest);
+}
+
 test "scanFrom starts at an indexed position" {
     var env = TestEnv.init();
     defer env.deinit();
@@ -2510,120 +2626,4 @@ test "compact audit reads sealed payloads and stops at a head that has since rol
         archive.audit(test_alloc, tio, store.data_dir, id, parts[0], &counter),
     );
     try std.testing.expectEqual(0, counter.count);
-}
-
-fn expectSameFiles(a: std.Io.Dir, b: std.Io.Dir) !usize {
-    var count: usize = 0;
-    var it = a.iterate();
-    while (try it.next(tio)) |item| : (count += 1) {
-        const want = try a.readFileAlloc(tio, item.name, test_alloc, .unlimited);
-        defer test_alloc.free(want);
-        const got = try b.readFileAlloc(tio, item.name, test_alloc, .unlimited);
-        defer test_alloc.free(got);
-        try std.testing.expectEqualSlices(u8, want, got);
-    }
-    return count;
-}
-
-test "a group leaves the files, index and digests of single appends" {
-    const id = "0123456789abcdef".*;
-    const sizes = [_]usize{ 0, 7, 900, 1, 64, 3000, 12, write_direct_min, 400, 5, 5, 700 };
-    const payload: [write_direct_min]u8 = @splat('p');
-    var records: [sizes.len]segment.Record = undefined;
-    for (&records, sizes, 1..) |*rec, size, seq| rec.* = .{
-        .slot = testSlot(seq),
-        .entry = testEntry(seq, payload[0..size]),
-        .next_offset = 0,
-    };
-    var buf: [1 << 16]u8 = undefined;
-    // From one record per segment to all in one, and from a buffer that
-    // holds no record to one that holds the whole group.
-    for ([_]u64{ 1, 341, 800, 1500, 5000, 1 << 20 }) |threshold| {
-        for ([_]usize{ 0, 340, 347, 1000, 4000, buf.len }) |room| {
-            for ([_]bool{ false, true }) |streaming| {
-                var single_env = TestEnv.init();
-                defer single_env.deinit();
-                var group_env = TestEnv.init();
-                defer group_env.deinit();
-                const options = OpenOptions{ .seal_threshold = threshold, .fsync = .never };
-                const single = try Store.open(test_alloc, tio, try single_env.dataDir(), options);
-                defer single.deinit();
-                const group = try Store.open(test_alloc, tio, try group_env.dataDir(), options);
-                defer group.deinit();
-                for ([_]*Store{ single, group }) |st| {
-                    try st.createJournal(id, @splat(0x77));
-                    try st.trackPrefix(id);
-                    st.streaming = streaming;
-                    try st.append(id, &records[0].slot, &records[0].entry.?);
-                }
-                for (records[1..]) |*rec| try single.append(id, &rec.slot, &rec.entry.?);
-                try group.appendGroup(id, records[1..9], buf[0..room]);
-                try group.appendGroup(id, records[9..], buf[0..room]);
-
-                const a = single.journals.get(id).?;
-                const b = group.journals.get(id).?;
-                try std.testing.expectEqual(a.next_ordinal - 1, try expectSameFiles(a.dir, b.dir));
-                try std.testing.expectEqual(a.head_records_len, b.head_records_len);
-                try std.testing.expectEqualSlices(u8, &single.archive, &group.archive);
-                const want = try single.capturePrefix(id);
-                defer test_alloc.free(want);
-                const got = try group.capturePrefix(id);
-                defer test_alloc.free(got);
-                try std.testing.expectEqualDeep(want, got);
-                if (streaming) continue;
-                var read_buf: [write_direct_min + 512]u8 = undefined;
-                for (&records) |*rec| {
-                    const found = (try group.read(id, rec.slot.position(), &read_buf)).?;
-                    try std.testing.expectEqualDeep(rec.slot, found.slot);
-                    try std.testing.expectEqualDeep(rec.entry, found.entry);
-                }
-            }
-        }
-    }
-}
-
-test "a group syncs its segment once, after its last write" {
-    var env = TestEnv.init();
-    defer env.deinit();
-    const id = "0123456789abcdef".*;
-    const store = try Store.open(test_alloc, TestIo.init(1 << 20), try env.dataDir(), .{});
-    defer store.deinit();
-    try store.createJournal(id, @splat(0));
-    var records: [5]segment.Record = undefined;
-    for (&records, 1..) |*rec, seq| rec.* = .{
-        .slot = testSlot(seq),
-        .entry = testEntry(seq, "payload"),
-        .next_offset = 0,
-    };
-    var buf: [4096]u8 = undefined;
-    _ = TestIo.take();
-    try store.appendGroup(id, &records, &buf);
-    const file = store.journals.get(id).?.segments.items[0].file.handle;
-    try std.testing.expectEqualDeep(&[_]TestIo.Op{
-        .{ .kind = .write, .handle = file },
-        .{ .kind = .sync, .handle = file },
-    }, TestIo.take());
-    try std.testing.expectEqual(Fsync.every, store.fsync);
-}
-
-test "tracking a prefix hashes a segment larger than its read buffer" {
-    var env = TestEnv.init();
-    defer env.deinit();
-    const id = "0123456789abcdef".*;
-    const store = try env.openStore();
-    defer store.deinit();
-    try store.createJournal(id, @splat(0));
-    const payload = try test_alloc.alloc(u8, 2 * write_buffer_max + 12345);
-    defer test_alloc.free(payload);
-    for (payload, 0..) |*byte, i| byte.* = @truncate(i *% 31 >> 3);
-    try store.append(id, &testSlot(1), &testEntry(1, payload));
-    try store.trackPrefix(id);
-    try store.append(id, &testSlot(2), &testEntry(2, "tail"));
-    const parts = try store.capturePrefix(id);
-    defer test_alloc.free(parts);
-    const seg = &store.journals.get(id).?.segments.items[0];
-    const bytes = try test_alloc.alloc(u8, segment.header_len + seg.records_len);
-    defer test_alloc.free(bytes);
-    try std.testing.expectEqual(bytes.len, try seg.file.readPositionalAll(tio, bytes, 0));
-    try std.testing.expectEqualSlices(u8, &segment.recordsHash(bytes), &parts[0].digest);
 }
