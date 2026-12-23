@@ -459,13 +459,7 @@ pub const Direction = struct {
     /// Accessed atomically even under the mutex, because the waiter
     /// compares it without holding the lock.
     seq: u32 = 0,
-    /// How many readers are in, or about to enter, the wait on `seq`. Kept
-    /// under `mutex`, so a writer that finds it zero knows that any reader
-    /// yet to come will look at the queue first, and skips the system call.
-    waiting: u32 = 0,
     chunks: std.ArrayListUnmanaged([]u8) = .empty,
-    /// How much of the first chunk has been read.
-    offset: usize = 0,
     closed: bool = false,
     /// Overridable so a test can pin the timeout in milliseconds rather
     /// than minutes.
@@ -497,7 +491,7 @@ pub const Direction = struct {
     /// Pushes a header immediately followed by a body as one chunk: one
     /// lock, one copy, one wake, where two `push` calls would each pay
     /// all three. The reader already handles a combined chunk (a partial
-    /// `readInto` remembers where it stopped). Reports `OutOfMemory` for the
+    /// `readInto` re-bases the remainder). Reports `OutOfMemory` for the
     /// same reason `push` does.
     pub fn pushFramed(
         self: *Direction,
@@ -529,7 +523,7 @@ pub const Direction = struct {
     /// from inside the critical section costs it nothing.
     fn wake(self: *Direction, io: std.Io) void {
         _ = @atomicRmw(u32, &self.seq, .Add, 1, .release);
-        if (self.waiting > 0) io.futexWake(u32, &self.seq, std.math.maxInt(u32));
+        io.futexWake(u32, &self.seq, std.math.maxInt(u32));
     }
 
     /// Reads up to `dest.len` bytes, blocking until data or a close.
@@ -546,33 +540,35 @@ pub const Direction = struct {
         while (true) {
             self.mutex.lockUncancelable(io);
             if (self.chunks.items.len > 0) {
-                const rest = self.chunks.items[0][self.offset..];
-                const n = @min(rest.len, dest.len);
-                @memcpy(dest[0..n], rest[0..n]);
-                if (n == rest.len) {
+                const chunk = self.chunks.items[0];
+                const n = @min(chunk.len, dest.len);
+                @memcpy(dest[0..n], chunk[0..n]);
+                if (n == chunk.len) {
                     const taken = self.chunks.orderedRemove(0);
-                    self.offset = 0;
                     self.mutex.unlock(io);
                     self.allocator.free(taken);
                     // An empty frame body (a legal zero-length frame) is
                     // data, not a close: keep reading instead of returning 0.
                     if (n == 0) continue;
                 } else {
-                    self.offset += n;
+                    // A partial read must not store an interior slice of the
+                    // allocation: a later full read would free it. Re-base
+                    // the remainder into its own allocation first.
+                    const remainder = self.allocator.dupe(u8, chunk[n..]) catch {
+                        self.mutex.unlock(io);
+                        return error.OutOfMemory;
+                    };
+                    self.allocator.free(chunk);
+                    self.chunks.items[0] = remainder;
                     self.mutex.unlock(io);
                 }
                 return n;
             }
             const closed = self.closed;
             const expected = @atomicLoad(u32, &self.seq, .acquire);
-            if (!closed) self.waiting += 1;
             self.mutex.unlock(io);
             if (closed) return 0;
-            const waited = io.futexWaitTimeout(u32, &self.seq, expected, deadline);
-            self.mutex.lockUncancelable(io);
-            self.waiting -= 1;
-            self.mutex.unlock(io);
-            try waited;
+            try io.futexWaitTimeout(u32, &self.seq, expected, deadline);
             // `futexWaitTimeout` returns `Cancelable!void`, so an expiry is
             // indistinguishable from a spurious wakeup: the deadline is
             // checked here, the way `Io.Event.waitTimeout` checks its own.
@@ -1385,8 +1381,8 @@ test "a partial read leaves a freeable remainder" {
     var second: [4]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 4), try dir.readInto(tio, &first));
     try std.testing.expectEqualStrings("hell", &first);
-    // The chunk is freed whole once its last byte is read; freeing the
-    // remainder must not free an interior pointer of the original chunk.
+    // The remainder was re-based into its own allocation; freeing it here
+    // must not free an interior pointer of the original chunk.
     try std.testing.expectEqual(@as(usize, 1), try dir.readInto(tio, &second));
     try std.testing.expectEqualStrings("o", second[0..1]);
 }
@@ -1737,7 +1733,6 @@ test "a queue of frames is read in order however it is split" {
         }
         queued -= n;
     }
-    try std.testing.expectEqual(@as(u32, 0), dir.waiting);
 }
 
 test "a push or a close wakes every reader that is waiting" {
@@ -1753,7 +1748,6 @@ test "a push or a close wakes every reader that is waiting" {
     try group.await(tio);
     std.mem.sort(usize, &counts, {}, std.sort.asc(usize));
     try std.testing.expectEqualSlices(usize, &.{ 0, 0, 3 }, &counts);
-    try std.testing.expectEqual(@as(u32, 0), dir.waiting);
 }
 
 fn readOnce(dir: *Direction, count: *usize) error{Canceled}!void {
