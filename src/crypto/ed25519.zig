@@ -68,7 +68,13 @@ pub fn accept(items: []const Item, ok: []bool) void {
 const batch = 256;
 const short = 8;
 
-fn acceptBatch(comptime cap: usize, items: []const Item, rest: []const Item, ok: []bool) void {
+/// Not inline: together, a call for one signature gets the stack of both.
+noinline fn acceptBatch(
+    comptime cap: usize,
+    items: []const Item,
+    rest: []const Item,
+    ok: []bool,
+) void {
     var ks: [cap][32]u8 = undefined;
     challenges(items, ks[0..items.len]);
 
@@ -118,7 +124,7 @@ fn acceptBatch(comptime cap: usize, items: []const Item, rest: []const Item, ok:
     } else {
         for (jobs[0..wide]) |*job| {
             points[count] = .identity;
-            edwards.addWide(&points[count], &base_table, &job.s);
+            edwards.addWide(&points[count], base_table, &job.s);
             edwards.addWide(&points[count], job.table, &job.k);
             owner[count] = job.item;
             count += 1;
@@ -330,8 +336,23 @@ const ready = 3;
 var slots: [32]Slot = std.mem.zeroes([32]Slot);
 var wides: [8]Wide = std.mem.zeroes([8]Wide);
 var wide_count: std.atomic.Value(usize) = .init(0);
-var tables: [8]edwards.Wide = undefined;
-var base_table: edwards.Wide = undefined;
+/// Mapped when a key first earns one. As plain globals these 3.4 MiB made the
+/// kernel back their neighbours with a 2 MiB page in every short command.
+var tables: [8]*edwards.Wide = undefined;
+var base_table: *edwards.Wide = undefined;
+var base_mapped: bool = false;
+
+/// Not filled first, as `create` would do in a safe build: every entry is
+/// written before `ready` is set.
+fn mapTable() ?*edwards.Wide {
+    const alignment: std.mem.Alignment = .of(edwards.Wide);
+    const bytes = std.heap.page_allocator.rawAlloc(
+        @sizeOf(edwards.Wide),
+        alignment,
+        @returnAddress(),
+    ) orelse return null;
+    return @ptrCast(@alignCast(bytes));
+}
 var base_build: Build = std.mem.zeroes(Build);
 var clock: std.atomic.Value(u32) = .init(0);
 /// Serializes changes of key and the assignment of tables.
@@ -393,7 +414,7 @@ fn lookup(key: *const [32]u8, rest: []const Item) ?*const edwards.Wide {
 
 fn readyTable(key: *const [32]u8) ?*const edwards.Wide {
     const count = wide_count.load(.acquire);
-    for (wides[0..count], tables[0..count]) |*w, *t| {
+    for (wides[0..count], tables[0..count]) |*w, t| {
         if (w.build.state.load(.acquire) == ready and std.mem.eql(u8, &w.key, key)) return t;
     }
     return null;
@@ -411,13 +432,23 @@ fn widen(slot: *const Slot) ?*const edwards.Wide {
         return null;
     };
     if (index == count) {
+        // Without memory the small tables go on serving the key.
+        if (!base_mapped) base_table = mapTable() orelse {
+            unlock();
+            return null;
+        };
+        base_mapped = true;
+        tables[index] = mapTable() orelse {
+            unlock();
+            return null;
+        };
         wides[index].key = slot.key;
         wide_count.store(count + 1, .release);
     }
     unlock();
-    obtain(&base_build, &base_point, &base_table);
-    obtain(&wides[index].build, &slot.minus_a, &tables[index]);
-    return &tables[index];
+    obtain(&base_build, &base_point, base_table);
+    obtain(&wides[index].build, &slot.minus_a, tables[index]);
+    return tables[index];
 }
 
 const base_point: edwards.Point = .fromStd(Curve.basePoint);
