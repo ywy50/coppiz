@@ -21,6 +21,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     lib_mod.addOptions("build_options", options);
+    addKernels(b, lib_mod, target, optimize);
 
     const exe = b.addExecutable(.{
         .name = "coppiz",
@@ -97,6 +98,35 @@ pub fn build(b: *std.Build) void {
     embed.dependOn(&header.step);
 
     addChecks(b, lib_mod, exe, sidecar_exe, target, optimize);
+}
+
+/// Copies of the signing kernel compiled for a richer x86-64 than the target,
+/// which `src/crypto/sign.zig` runs only on a CPU that has it. A file belongs
+/// to one module at a time, hence the copies.
+fn addKernels(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    if (target.result.cpu.arch != .x86_64) return;
+    const features = std.Target.x86.featureSet;
+    // `Features` in src/crypto/cpu.zig checks for exactly these.
+    const bmi2 = features(&.{ .bmi, .bmi2, .avx2 });
+    var ifma = features(&.{
+        .avx512f, .avx512dq, .avx512cd, .avx512bw, .avx512vl, .avx512ifma, .avx512vbmi2,
+    });
+    ifma.addFeatureSet(bmi2);
+    const files = b.addWriteFiles();
+    inline for (.{ "basemul_bmi2", "basemul_ifma" }, .{ bmi2, ifma }) |name, extra| {
+        var query: std.Target.Query = .fromTarget(&target.result);
+        query.cpu_features_add.addFeatureSet(extra);
+        mod.addAnonymousImport(name, .{
+            .root_source_file = files.addCopyFile(b.path("src/crypto/basemul.zig"), name ++ ".zig"),
+            .target = b.resolveTargetQuery(query),
+            .optimize = optimize,
+        });
+    }
 }
 
 /// One example host module: the example's main.zig importing the library
@@ -215,6 +245,16 @@ fn addChecks(
     }) });
     const test_step = b.step("test", "Run unit tests and the lint gates");
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
+    // The self-hosted backend of Debug builds cannot assemble the AVX-512
+    // kernel, so the signing tests also run as an optimized LLVM build.
+    const sign_mod = b.createModule(.{
+        .root_source_file = b.path("src/crypto/sign.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    addKernels(b, sign_mod, target, .safe);
+    const sign_tests = b.addTest(.{ .name = "sign", .root_module = sign_mod, .use_llvm = true });
+    test_step.dependOn(&b.addRunArtifact(sign_tests).step);
     // The process-level e2e tests spawn the installed binaries
     // (`zig-out/bin/coppiz` and, for the G2 test, `zig-out/bin/sidecar` —
     // src/main.zig: testAddr/BinTest/G2). The suite never runs the

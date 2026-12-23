@@ -18,6 +18,7 @@
 const std = @import("std");
 const crypto = std.crypto;
 const Sha256 = @import("../crypto/hash.zig").Sha256;
+const signing = @import("../crypto/sign.zig");
 
 /// Slot format version; a reader refuses any other value.
 pub const version: u16 = 1;
@@ -101,9 +102,14 @@ pub fn decode(bytes: *const [encoded_len]u8) Slot {
 /// of the signed region, so the caller fills `slot.signature` from the
 /// result before encoding.
 pub fn sign(kp: crypto.sign.Ed25519.KeyPair, slot: *const Slot) !crypto.sign.Ed25519.Signature {
+    return signWith(&try signing.Key.init(kp), slot);
+}
+
+/// `sign` for a key expanded once, for a caller that signs repeatedly.
+pub fn signWith(key: *const signing.Key, slot: *const Slot) !crypto.sign.Ed25519.Signature {
     var buf: [encoded_len]u8 = undefined;
     encode(slot, &buf);
-    return crypto.sign.Ed25519.KeyPair.sign(kp, buf[0..signed_region_len], null);
+    return key.sign(buf[0..signed_region_len]);
 }
 
 /// Verifies `slot.signature` over the slot's fields against the leader's

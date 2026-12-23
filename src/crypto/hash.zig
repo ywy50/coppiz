@@ -8,84 +8,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-
-const StdSha256 = std.crypto.hash.sha2.Sha256;
-const StdCrc32 = std.hash.Crc32;
-
-// ---------------------------------------------------------------------------
-// CPU detection
-// ---------------------------------------------------------------------------
-
-const Features = packed struct(u8) {
-    /// x86 SHA-NI with SSSE3 and SSE4.1, or the AArch64 SHA-256 extension.
-    sha256: bool = false,
-    /// x86 PCLMULQDQ, or the AArch64 CRC-32 extension.
-    crc32: bool = false,
-    _: u5 = 0,
-    probed: bool = true,
-};
+const cpu = @import("cpu.zig");
 
 const arch = builtin.cpu.arch;
-/// The C backend cannot pass vectors to inline assembly.
-const has_asm = builtin.zig_backend != .stage2_c;
-
-/// Racing first callers probe twice and store the same byte.
-var cached: std.atomic.Value(u8) = .init(0);
-
-inline fn features() Features {
-    const known = cached.load(.monotonic);
-    return if (known != 0) @bitCast(known) else probe();
-}
-
-noinline fn probe() Features {
-    const found = ask();
-    cached.store(@bitCast(found), .monotonic);
-    return found;
-}
-
-fn ask() Features {
-    if (!has_asm) return .{};
-    switch (arch) {
-        .x86_64 => {
-            if (cpuid(0).eax < 7) return .{};
-            const one = cpuid(1);
-            const ssse3 = one.ecx >> 9 & 1 == 1;
-            const sse4_1 = one.ecx >> 19 & 1 == 1;
-            return .{
-                .sha256 = cpuid(7).ebx >> 29 & 1 == 1 and ssse3 and sse4_1,
-                .crc32 = one.ecx >> 1 & 1 == 1,
-            };
-        },
-        .aarch64 => {
-            var found: Features = .{
-                .sha256 = builtin.cpu.has(.aarch64, .sha2),
-                .crc32 = builtin.cpu.has(.aarch64, .crc),
-            };
-            if (builtin.os.tag == .linux) {
-                const linux = std.os.linux;
-                const caps = linux.getauxval(std.elf.AT.HWCAP);
-                if (caps & linux.HWCAP.SHA2 != 0) found.sha256 = true;
-                if (caps & linux.HWCAP.CRC32 != 0) found.crc32 = true;
-            }
-            return found;
-        },
-        else => return .{},
-    }
-}
-
-fn cpuid(leaf: u32) struct { eax: u32, ebx: u32, ecx: u32 } {
-    var eax: u32 = undefined;
-    var ebx: u32 = undefined;
-    var ecx: u32 = undefined;
-    asm volatile ("cpuid"
-        : [_] "={eax}" (eax),
-          [_] "={ebx}" (ebx),
-          [_] "={ecx}" (ecx),
-        : [_] "{eax}" (leaf),
-          [_] "{ecx}" (@as(u32, 0)),
-        : .{ .edx = true });
-    return .{ .eax = eax, .ebx = ebx, .ecx = ecx };
-}
+const has_asm = cpu.has_asm;
+const features = cpu.features;
+const StdSha256 = std.crypto.hash.sha2.Sha256;
+const StdCrc32 = std.hash.Crc32;
 
 // ---------------------------------------------------------------------------
 // SHA-256
@@ -501,9 +430,9 @@ test "sha256 block functions agree: the CPU's and the portable one" {
         compressStd(&portable, buf[0 .. 64 * blocks]);
         try testing.expectEqual(want.s, portable);
         if (features().sha256) {
-            var cpu = Sha256.init(.{}).s;
-            compressCpu(&cpu, buf[0 .. 64 * blocks]);
-            try testing.expectEqual(want.s, cpu);
+            var accelerated = Sha256.init(.{}).s;
+            compressCpu(&accelerated, buf[0 .. 64 * blocks]);
+            try testing.expectEqual(want.s, accelerated);
         }
     }
 }

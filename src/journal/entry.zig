@@ -22,6 +22,7 @@
 const std = @import("std");
 const crypto = std.crypto;
 const Sha256 = @import("../crypto/hash.zig").Sha256;
+const signing = @import("../crypto/sign.zig");
 
 /// 4-byte format marker. Product-derived (ADR 0004); the entry format is
 /// versioned independently of the product name, so a future rename need not
@@ -181,9 +182,14 @@ pub fn signedRegion(header: *const [header_len]u8) []const u8 {
 /// not part of the signed region, so the caller fills `entry.signature` from
 /// the result before encoding.
 pub fn sign(kp: crypto.sign.Ed25519.KeyPair, entry: *const Entry) !crypto.sign.Ed25519.Signature {
+    return signWith(&try signing.Key.init(kp), entry);
+}
+
+/// `sign` for a key expanded once, for a caller that signs repeatedly.
+pub fn signWith(key: *const signing.Key, entry: *const Entry) !crypto.sign.Ed25519.Signature {
     var header: [header_len]u8 = undefined;
     encodeHeader(entry, &header);
-    return crypto.sign.Ed25519.KeyPair.sign(kp, signedRegion(&header), null);
+    return key.sign(signedRegion(&header));
 }
 
 /// Verifies `entry.signature` over the header fields against the author's

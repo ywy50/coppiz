@@ -19,6 +19,7 @@ pub const entry = @import("entry.zig");
 pub const slot = @import("slot.zig");
 pub const store = @import("store.zig");
 const chain = @import("chain.zig");
+pub const signing = @import("../crypto/sign.zig");
 const queue = @import("queue.zig");
 const schema = @import("../settings/schema.zig");
 const validate = @import("../settings/validate.zig");
@@ -83,6 +84,8 @@ pub const Node = struct {
     store: *store.Store,
     queue: *queue.Queue,
     keypair: crypto.sign.Ed25519.KeyPair,
+    /// `keypair`, expanded for signing.
+    signer: signing.Key,
     member_id: [16]u8,
     now: *const fn (std.Io) i64,
     /// The control journal's genesis entry hash — the group identity (PRD
@@ -138,6 +141,7 @@ pub const Node = struct {
             .store = st,
             .queue = q,
             .keypair = keypair,
+            .signer = try signing.Key.init(keypair),
             .member_id = chain.deriveMemberId(keypair.public_key.toBytes()),
             .now = options.now,
             .group_hash = @as([32]u8, @splat(0)),
@@ -389,7 +393,7 @@ pub const Node = struct {
             .signature = undefined,
             .payload = payload,
         };
-        en.signature = (try entry.sign(self.keypair, &en)).toBytes();
+        en.signature = (try entry.signWith(&self.signer, &en)).toBytes();
 
         return en;
     }
@@ -564,7 +568,7 @@ pub const Node = struct {
         };
         en.payload = try self.allocator.dupe(u8, &buf);
         errdefer self.allocator.free(en.payload);
-        en.signature = (try entry.sign(self.keypair, &en)).toBytes();
+        en.signature = (try entry.signWith(&self.signer, &en)).toBytes();
         const sl = try self.slotFor(fold, &en);
 
         // The removal set is computed against the checkpoint's own stamp —
@@ -716,7 +720,7 @@ pub const Node = struct {
             .leader = self.member_id,
             .signature = undefined,
         };
-        sl.signature = (try slot.sign(self.keypair, &sl)).toBytes();
+        sl.signature = (try slot.signWith(&self.signer, &sl)).toBytes();
         return sl;
     }
 
@@ -742,7 +746,7 @@ pub const Node = struct {
             .signature = undefined,
             .payload = payload,
         };
-        en.signature = (try entry.sign(self.keypair, &en)).toBytes();
+        en.signature = (try entry.signWith(&self.signer, &en)).toBytes();
         const sl = try self.slotFor(fold, &en);
         if (fold.is_control) {
             try fold.applyControl(&sl, &en);
@@ -1299,7 +1303,7 @@ pub fn loadMemberKeyPublic(
     const n = try file.readPositionalAll(io, &buf, 0);
     if (n != buf.len) return error.TruncatedKey;
     const sk = try crypto.sign.Ed25519.SecretKey.fromBytes(buf);
-    return crypto.sign.Ed25519.KeyPair.fromSecretKey(sk);
+    return signing.pairFromSecretKey(sk);
 }
 
 fn loadMemberKey(
@@ -1391,7 +1395,7 @@ pub fn init(
     // chains in one store, and `foldAll` picks whichever it finds first.
     if (st.journalCount() != 0) return error.AlreadyInitialized;
 
-    var keypair = crypto.sign.Ed25519.KeyPair.generate(io);
+    var keypair = signing.generatePair(io);
     try writeMemberKey(allocator, io, data_dir, keypair);
     const member_id = chain.deriveMemberId(keypair.public_key.toBytes());
 

@@ -74,7 +74,10 @@ test "all public declarations analyze" {
     // New submodules go here as they are added:
     //     std.testing.refAllDecls(@import("sub/x.zig"));
     std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(@import("crypto/cpu.zig"));
     std.testing.refAllDecls(@import("crypto/hash.zig"));
+    std.testing.refAllDecls(@import("crypto/basemul.zig"));
+    std.testing.refAllDecls(@import("crypto/sign.zig"));
     std.testing.refAllDecls(@import("journal/entry.zig"));
     std.testing.refAllDecls(@import("journal/slot.zig"));
     std.testing.refAllDecls(@import("journal/expiry.zig"));
