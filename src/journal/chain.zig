@@ -16,6 +16,7 @@
 //! `merge.settle_ms` of the last merge.
 
 const std = @import("std");
+const ed25519 = @import("../crypto/ed25519.zig");
 const crypto = std.crypto;
 const entry = @import("entry.zig");
 const slot = @import("slot.zig");
@@ -545,13 +546,48 @@ pub const FoldState = struct {
         }
     }
 
+    /// Sets ok[i] where `verifySlotSignature` and `checkEntrySignature` would
+    /// both pass, checking the signatures in batches.
     fn verifyRange(cluster: *const FoldState, records: []const segment.Record, ok: []bool) void {
-        for (records, ok) |*rec, *valid| {
-            const en = if (rec.entry) |*e| e else continue;
-            const leader = cluster.memberById(rec.slot.leader) orelse continue;
-            verifySlotSignature(leader, &rec.slot) catch continue;
-            checkEntrySignature(cluster, en) catch continue;
-            valid.* = true;
+        const chunk = 128;
+        var keys: [chunk][2][32]u8 = undefined;
+        var slots: [chunk][slot.encoded_len]u8 = undefined;
+        var headers: [chunk][entry.header_len]u8 = undefined;
+        var items: [2 * chunk]ed25519.Item = undefined;
+        var accepted: [2 * chunk]bool = undefined;
+        var index: [chunk]usize = undefined;
+        var at: usize = 0;
+        while (at < records.len) : (at += chunk) {
+            var n: usize = 0;
+            for (records[at..@min(at + chunk, records.len)], at..) |*rec, i| {
+                const en = if (rec.entry) |*e| e else continue;
+                const leader = cluster.memberById(rec.slot.leader) orelse continue;
+                const author = cluster.memberById(en.author) orelse continue;
+                for ([_][32]u8{ leader.public_key, author.public_key }) |key| {
+                    _ = crypto.sign.Ed25519.PublicKey.fromBytes(key) catch break;
+                } else {
+                    if (!en.payload_omitted and
+                        !std.mem.eql(u8, &en.payload_hash, &entry.payloadHash(en.payload)))
+                        continue;
+                    keys[n] = .{ leader.public_key, author.public_key };
+                    slot.encode(&rec.slot, &slots[n]);
+                    entry.encodeHeader(en, &headers[n]);
+                    items[2 * n] = .{
+                        .signature = &rec.slot.signature,
+                        .message = slots[n][0..slot.signed_region_len],
+                        .key = &keys[n][0],
+                    };
+                    items[2 * n + 1] = .{
+                        .signature = &en.signature,
+                        .message = entry.signedRegion(&headers[n]),
+                        .key = &keys[n][1],
+                    };
+                    index[n] = i;
+                    n += 1;
+                }
+            }
+            ed25519.accept(items[0 .. 2 * n], accepted[0 .. 2 * n]);
+            for (index[0..n], 0..) |i, j| ok[i] = accepted[2 * j] and accepted[2 * j + 1];
         }
     }
 
@@ -736,7 +772,23 @@ pub const FoldState = struct {
     pub fn verifySlotSignature(member: Member, sl: *const slot.Slot) Refusal!void {
         const pk = crypto.sign.Ed25519.PublicKey.fromBytes(member.public_key) catch
             return error.BadSignature;
-        slot.verify(pk, sl) catch return error.BadSignature;
+        verifySlot(pk, sl) catch return error.BadSignature;
+    }
+
+    /// `slot.verify` and `entry.verify` through the faster verifier, whose
+    /// verdicts and errors are std's.
+    fn verifySlot(pk: crypto.sign.Ed25519.PublicKey, sl: *const slot.Slot) !void {
+        var buf: [slot.encoded_len]u8 = undefined;
+        slot.encode(sl, &buf);
+        const sig = crypto.sign.Ed25519.Signature.fromBytes(sl.signature);
+        try ed25519.verify(sig, buf[0..slot.signed_region_len], pk);
+    }
+
+    fn verifyEntry(pk: crypto.sign.Ed25519.PublicKey, en: *const entry.Entry) !void {
+        var header: [entry.header_len]u8 = undefined;
+        entry.encodeHeader(en, &header);
+        const sig = crypto.sign.Ed25519.Signature.fromBytes(en.signature);
+        try ed25519.verify(sig, entry.signedRegion(&header), pk);
     }
 
     /// The entry's author must be a member of the cluster, its signature
@@ -748,7 +800,7 @@ pub const FoldState = struct {
         const member = cluster.memberById(en.author) orelse return error.UnknownAuthor;
         const pk = crypto.sign.Ed25519.PublicKey.fromBytes(member.public_key) catch
             return error.BadSignature;
-        entry.verify(pk, en) catch return error.BadSignature;
+        verifyEntry(pk, en) catch return error.BadSignature;
         // The signature pins payload_hash, but a compacted entry's payload
         // bytes are gone by design (PRD 0002 *retain*): the header —
         // signature and hash included — is what survives and still verifies.
@@ -846,8 +898,8 @@ pub const FoldState = struct {
         if (!std.mem.eql(u8, &sl.leader, &founder_id)) return error.BadGenesis;
         const pk = crypto.sign.Ed25519.PublicKey.fromBytes(payload.founder_key) catch
             return error.BadGenesis;
-        entry.verify(pk, en) catch return error.BadSignature;
-        slot.verify(pk, sl) catch return error.BadSignature;
+        verifyEntry(pk, en) catch return error.BadSignature;
+        verifySlot(pk, sl) catch return error.BadSignature;
         if (!std.mem.eql(u8, &en.payload_hash, &entry.payloadHash(en.payload))) {
             return error.BadPayloadHash;
         }
