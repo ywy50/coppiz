@@ -424,12 +424,6 @@ pub const Store = struct {
         return parts;
     }
 
-    /// Whether a record is stored at exactly this position.
-    pub fn holds(self: *const Store, journal_id: [16]u8, position: slot.Position) bool {
-        const jd = self.journals.get(journal_id) orelse return false;
-        return jd.index.get(position) != null;
-    }
-
     /// Reads one record by position, or null when the position is not
     /// indexed. `buf` must hold the record's bytes (a caller may size it by
     /// the entry's max bytes); the returned record borrows it.

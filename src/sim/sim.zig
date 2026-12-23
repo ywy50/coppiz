@@ -1680,6 +1680,26 @@ pub const LoopWorld = struct {
         try self.pump();
     }
 
+    /// Hands node `to` the oldest frame waiting on the link from `from`.
+    fn deliverNext(self: *LoopWorld, from: usize, to: usize) !bool {
+        const wire = &self.wires.items[self.wireIndex(from, to)];
+        if (wire.frames.items.len == 0) return false;
+        const conn_id = self.conn_ids.items[self.wireIndex(to, from)] orelse return error.NoConn;
+        const body = wire.frames.orderedRemove(0);
+        defer self.allocator.free(body);
+        self.nodes.items[to].cn.simDeliver(conn_id, body);
+        return true;
+    }
+
+    /// A client of node `i` writes, now and then to a journal nobody has.
+    fn deliverAppend(self: *LoopWorld, i: usize, round: usize, k: usize, text: []const u8) !void {
+        try self.deliverOwn(i, .{ .append = .{
+            .journal = if (k == 4) "nowhere" else "main",
+            .payload = text[0 .. (round * 37 + k * 101) % text.len],
+            .ttl_ms = 0,
+        } });
+    }
+
     /// Hands node `i` a frame from its operator connection.
     pub fn deliverOwn(self: *LoopWorld, i: usize, m: net.message.Message) !void {
         const body = try self.allocator.alloc(u8, net.message.encodedLen(m));
@@ -1735,6 +1755,8 @@ test "LoopWorld: three members join and replicate over the real loop" {
         );
     }
     try world.assertConverged();
+    // A running loop would have slept through part of this (`tick`).
+    try std.testing.expect(world.skipped_ticks > 0);
 }
 
 test "LoopWorld: a three-member partition elects a second leader and heals" {
@@ -1952,8 +1974,6 @@ test "LoopWorld: the failure detector and eviction run on the world's clock" {
     try std.testing.expectEqual(@as(usize, 1), world.memberCount(0));
     // The founder still leads, now of a one-member cluster.
     try std.testing.expectEqualSlices(u8, &world.memberId(0), &world.leaderOf(0).?);
-    // A running loop would have slept through part of this (`tick`).
-    try std.testing.expect(world.skipped_ticks > 0);
 }
 
 test "LoopWorld: a joiner adopts the cluster's heartbeat cadence before it is suspected" {
@@ -2006,6 +2026,8 @@ test "LoopWorld: bursts that share syncs replicate and ack as single writes do" 
     const Outcome = struct {
         acks: [3]std.ArrayListUnmanaged(net.message.Ack) = @splat(.empty),
         chain: std.ArrayListUnmanaged(entry.Id) = .empty,
+        closed: [12]bool = @splat(false),
+        queued: [3]u64 = @splat(0),
     };
     var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .limited(8) });
     defer owned.deinit();
@@ -2042,37 +2064,44 @@ test "LoopWorld: bursts that share syncs replicate and ack as single writes do" 
             } });
         }
         for (0..12) |round| {
-            // The leader handles its own clients' burst before the forwards.
-            for ([_]usize{ 1, 2, 0 }) |i| for (0..round % 5 + 3) |k| {
-                const journal_name = if (k == 4) "nowhere" else "main";
-                try world.deliverOwn(i, .{ .append = .{
-                    .journal = journal_name,
-                    .payload = text[0 .. (round * 37 + k * 101) % 500],
-                    .ttl_ms = 0,
-                } });
-            };
-            for (world.nodes.items) |*n| n.cn.simGroup(false);
+            const count = round % 5 + 3;
+            for ([_]usize{ 1, 2 }) |i| {
+                for (0..count) |k| try world.deliverAppend(i, round, k, &text);
+                world.nodes.items[i].cn.simGroup(false);
+            }
+            // One forward in the middle of a burst does not verify: it is
+            // refused and closes its connection, what came before it stands,
+            // and what comes after it is slotted without it.
+            const forwards = world.wires.items[world.wireIndex(1, 0)].frames.items;
+            if (round % 4 == 1) {
+                const en = try entry.decode(forwards[1][6..]);
+                forwards[1][6 + std.mem.find(u8, forwards[1][6..], &en.signature).? + 40] ^= 1;
+            }
+            // The leader's own clients write in between the forwards.
+            for (0..count) |k| {
+                try world.deliverAppend(0, round, k, &text);
+                for ([_]usize{ 1, 2 }) |from| _ = try world.deliverNext(from, 0);
+            }
+            world.nodes.items[0].cn.simGroup(false);
+            outcome.closed[round] = world.nodes.items[0].cn.simConnClosing(
+                world.conn_ids.items[world.wireIndex(0, 1)].?,
+            );
             var moved = true;
             while (moved) {
                 moved = false;
                 // Every frame a member has waiting is one burst.
                 for (0..3) |to| for (0..3) |from| {
                     if (from == to) continue;
-                    const wire = &world.wires.items[world.wireIndex(from, to)];
-                    const conn_id = world.conn_ids.items[world.wireIndex(to, from)] orelse continue;
-                    while (wire.frames.items.len != 0) {
-                        const body = wire.frames.orderedRemove(0);
-                        defer test_alloc.free(body);
-                        moved = true;
-                        world.nodes.items[to].cn.simDeliver(conn_id, body);
-                    }
+                    while (try world.deliverNext(from, to)) moved = true;
                     world.nodes.items[to].cn.simGroup(false);
                 };
             }
         }
         const jid = world.nodes.items[0].node.journalIdByName("main").?;
         for (world.nodes.items, &outcome.acks, 0..) |*n, *acks, i| {
-            try std.testing.expectEqual(0, n.node.queue.queued_bytes);
+            // A refused forward stays in its writer's queue.
+            outcome.queued[i] = n.node.queue.queued_bytes;
+            try std.testing.expectEqual(i == 1, n.node.queue.queued_bytes != 0);
             const wire = &world.wires.items[world.wireIndex(i, i)];
             for (wire.frames.items[1..]) |body| {
                 var msg = try net.message.decode(test_alloc, body);
@@ -2104,8 +2133,11 @@ test "LoopWorld: bursts that share syncs replicate and ack as single writes do" 
             try std.testing.expectEqualDeep(outcome.chain.items, chain_ids.items);
         }
     }
-    try std.testing.expect(outcomes[0].chain.items.len > 150);
+    try std.testing.expect(outcomes[0].chain.items.len > 100);
     try std.testing.expectEqualDeep(outcomes[0].chain.items, outcomes[1].chain.items);
+    try std.testing.expectEqual(outcomes[0].queued, outcomes[1].queued);
+    try std.testing.expectEqual(outcomes[0].closed, outcomes[1].closed);
+    try std.testing.expect(!outcomes[0].closed[0] and outcomes[0].closed[1]);
     for (&outcomes[0].acks, &outcomes[1].acks) |*a, *b| {
         try std.testing.expect(a.items.len > 50);
         try std.testing.expectEqualDeep(a.items, b.items);
