@@ -450,16 +450,19 @@ pub const Store = struct {
         return segment.decodeRecord(buf[0..total]) catch return error.Corrupt;
     }
 
-    /// Folds a data journal from two buffers, so that the records of one are
-    /// checked while the other is read. Memory stays at two chunks however
-    /// long the journal is, unless a single record needs more.
+    /// Folds a data journal from a few buffers in turn, so that records are
+    /// checked while the next are read. Memory stays at that however long
+    /// the journal is, unless a single record needs more.
     pub fn replayData(
         self: *const Store,
         fold: *chain.FoldState,
         control: *const chain.FoldState,
     ) !void {
-        return self.replayChunks(fold, control, 1 << 20, null);
+        return self.replayChunks(fold, control, replay_chunk, null);
     }
+
+    /// Small enough to stay in a core's cache between reading and checking.
+    pub const replay_chunk = 256 * 1024;
 
     /// `replayData` with a choice of chunk, which holds at least the length
     /// prefix of a record, and of an end: see `Replay.until`.
@@ -476,12 +479,17 @@ pub const Store = struct {
         try fold.entries.ensureUnusedCapacity(count);
         var own: chain.Workers = .{ .allocator = self.allocator };
         defer own.deinit();
-        var bufs: [2][]u8 = .{ &.{}, &.{} };
-        defer for (bufs) |buf| self.allocator.free(buf);
-        var replay = try chain.Replay.init(fold, control, .reopen, &own, count);
+        // Raw, because `alloc` and `free` would fill the buffers each time.
+        var bufs: [4][]u8 = @splat(&.{});
+        defer for (bufs) |buf| if (buf.len != 0)
+            self.allocator.rawFree(buf, .of(u8), @returnAddress());
+        var bytes: u64 = 0;
+        for (jd.segments.items) |seg| bytes += seg.records_len;
+        const work = chain.Replay.workOf(count, @intCast(bytes));
+        var replay = try chain.Replay.init(fold, control, .reopen, &own, work);
         defer replay.deinit();
         replay.until = until;
-        var marks: [2]u32 = @splat(replay.fed());
+        var marks: [bufs.len]u32 = @splat(replay.fed());
         var turn: usize = 0;
         for (jd.segments.items) |seg| {
             var off: u64 = 0;
@@ -491,9 +499,11 @@ pub const Store = struct {
                 // Records that still wait for their turn borrow the buffer.
                 try replay.foldThrough(marks[turn]);
                 if (bufs[turn].len < len) {
-                    self.allocator.free(bufs[turn]);
+                    const old = bufs[turn];
                     bufs[turn] = &.{};
-                    bufs[turn] = try self.allocator.alloc(u8, len);
+                    if (old.len != 0) self.allocator.rawFree(old, .of(u8), @returnAddress());
+                    const new = self.allocator.rawAlloc(len, .of(u8), @returnAddress());
+                    bufs[turn] = (new orelse return error.OutOfMemory)[0..len];
                 }
                 const buf = bufs[turn][0..len];
                 const n = try seg.file.readPositionalAll(self.io, buf, segment.header_len + off);
@@ -504,7 +514,7 @@ pub const Store = struct {
                     continue;
                 }
                 marks[turn] = replay.fed();
-                turn ^= 1;
+                turn = (turn + 1) % bufs.len;
                 off += used;
                 want = chunk;
             }

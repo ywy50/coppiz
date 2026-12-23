@@ -289,7 +289,12 @@ pub const Node = struct {
                 if (sl.position().order(c.at) == .gt) return error.ScanPastPosition;
                 try c.fold.applyControl(sl, en orelse return c.fold.advanceHead(sl));
             }
-        }.cb) else self.store.replayChunks(fold, &self.control, 1 << 20, at);
+        }.cb) else self.store.replayChunks(
+            fold,
+            &self.control,
+            store.Store.replay_chunk,
+            at,
+        );
         result catch |err| switch (err) {
             error.ScanPastPosition => {},
             else => return err,
