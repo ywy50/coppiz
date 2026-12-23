@@ -3,7 +3,7 @@
 //! as one event-processing task per member over the wire (src/net).
 //!
 //! The loop owns every mutation of the member's state and consumes only
-//! events: frames from connection reader tasks, ticks from a timer task,
+//! events: frames from connection reader tasks, ticks from its own sleep,
 //! accepted/dialed connections, and `stop`. Sockets never touch the fold —
 //! the reader tasks post frames, the loop decides — which is the OQ 27
 //! shape: the same loop is drivable by a deterministic transport.
@@ -172,31 +172,92 @@ const Frame = struct {
     body: []u8,
 };
 
+/// Many posters, one taker (the loop). The loop takes everything that is
+/// waiting under one lock, and a poster makes a system call only when the
+/// loop sleeps.
 const Mailbox = struct {
     allocator: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
-    sem: std.Io.Semaphore = .{},
+    /// Set after every post; the loop sleeps on it.
+    posted: std.Io.Event = .unset,
+    /// Posted, not yet taken. Guarded by `mutex`.
     events: std.ArrayListUnmanaged(Event) = .empty,
+    /// Taken by the loop; `taken.items[next..]` is still to be handled. Only
+    /// the loop touches these while it runs.
+    taken: std.ArrayListUnmanaged(Event) = .empty,
+    next: usize = 0,
+    /// When the next `.tick` is due on the monotonic clock, `never` while
+    /// the loop is not running. Guarded by `mutex`. A tick takes the place
+    /// in the queue that a timer thread posting at that instant would have
+    /// given it: whoever posts first after that instant queues it before its
+    /// own event, and the loop's own sleep ends then when nobody posts.
+    tick_at: u64 = never,
+    /// The distance between two ticks; the loop recomputes it from settings.
+    tick_ms: *const std.atomic.Value(u32),
+
+    const never = std.math.maxInt(u64);
 
     /// False when the event could not be queued (the caller still owns any
     /// memory or connection the event carried).
     fn post(self: *Mailbox, io: std.Io, ev: Event) bool {
-        self.mutex.lockUncancelable(io);
-        self.events.append(self.allocator, ev) catch {
-            self.mutex.unlock(io);
-            return false;
-        };
-        self.mutex.unlock(io);
-        self.sem.post(io);
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.tick_at != never) self.tickIfDue(monotonicMs(io));
+            self.events.append(self.allocator, ev) catch return false;
+        }
+        self.posted.set(io);
         return true;
     }
 
-    fn wait(self: *Mailbox, io: std.Io) error{Canceled}!Event {
-        try self.sem.wait(io);
+    fn tickIfDue(self: *Mailbox, now: u64) void {
+        if (now < self.tick_at) return;
+        self.tick_at = now + self.tick_ms.load(.acquire);
+        self.events.append(self.allocator, .tick) catch {};
+    }
+
+    /// The next taken event, or null when the loop has to `take` again.
+    fn pop(self: *Mailbox) ?Event {
+        if (self.next == self.taken.items.len) return null;
+        defer self.next += 1;
+        return self.taken.items[self.next];
+    }
+
+    /// Moves everything posted into `taken`; false when nothing was.
+    fn take(self: *Mailbox, io: std.Io) bool {
+        std.debug.assert(self.next == self.taken.items.len);
+        self.taken.clearRetainingCapacity();
+        self.next = 0;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        std.debug.assert(self.events.items.len > 0);
-        return self.events.orderedRemove(0);
+        if (self.tick_at != never) self.tickIfDue(monotonicMs(io));
+        std.mem.swap(std.ArrayListUnmanaged(Event), &self.events, &self.taken);
+        return self.taken.items.len != 0;
+    }
+
+    fn setTick(self: *Mailbox, io: std.Io, at: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.tick_at = at;
+    }
+
+    /// Sleeps until something is posted or the next tick is due.
+    fn wait(self: *Mailbox, io: std.Io) error{Canceled}!Event {
+        while (true) {
+            if (self.pop()) |ev| return ev;
+            // Before the look, so a post after the look ends the sleep.
+            self.posted.reset();
+            if (self.take(io)) continue;
+            // Only the loop moves `tick_at` while `events` is empty.
+            const until: std.Io.Timeout = if (self.tick_at == never) .none else .{ .deadline = .{
+                .raw = .fromNanoseconds(@as(i96, self.tick_at) * std.time.ns_per_ms),
+                .clock = .awake,
+            } };
+            self.posted.waitTimeout(io, until) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => |e| return e,
+            };
+        }
     }
 };
 
@@ -276,6 +337,10 @@ pub const ElapsedClock = struct {
 
 /// The default elapsed-time source: the real monotonic clock.
 fn monotonicElapsedMs(_: *anyopaque, io: std.Io) u64 {
+    return monotonicMs(io);
+}
+
+fn monotonicMs(io: std.Io) u64 {
     return @intCast(std.Io.Timestamp.now(io, .awake).toMilliseconds());
 }
 
@@ -358,7 +423,7 @@ pub const ClusterNode = struct {
     /// merge ends and the branch no longer exists.
     branch_start: ?slot.Position = null,
     common_tail: ?slot.Position = null,
-    /// The tick interval, recomputed from settings; read by the timer task.
+    /// The tick interval, recomputed from settings; read by whoever posts.
     tick_ms: std.atomic.Value(u32) = std.atomic.Value(u32).init(100),
     /// Set by `stop`; the loop exits on the next event once it is set.
     stopped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -367,8 +432,12 @@ pub const ClusterNode = struct {
     /// never land while the loop is mid-event (it runs the store and the
     /// fold), or an in-flight compaction would abort with the journal's
     /// segments half-swapped. The loop drains the `.stop` event first, then
-    /// the remaining tasks (timer, accept, readers, dials) are cancelled.
+    /// the remaining tasks (accept, readers, dials) are cancelled.
     loop_exited: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set right after `loop_exited`, for `waitForStop` to sleep on.
+    exited: std.Io.Event = .unset,
+    /// Set once every task has started.
+    running: std.Io.Event = .unset,
 
     /// My own next author_seq per journal, counting entries I built but
     /// that have not slotted yet (the fold only advances when they do).
@@ -420,7 +489,7 @@ pub const ClusterNode = struct {
             .io = io,
             .node = node,
             .options = options,
-            .mailbox = .{ .allocator = allocator },
+            .mailbox = .{ .allocator = allocator, .tick_ms = &self.tick_ms },
         };
         // `deinit` is the only thing that frees the maps these two build
         // (the members table with its duped addresses, `my_seq`, and the
@@ -462,13 +531,17 @@ pub const ClusterNode = struct {
         // Events the loop never processed (it exited on stop while readers
         // and dials were still posting) own their payloads: frame bodies,
         // accepted connections, and dial-failure addresses.
-        for (self.mailbox.events.items) |ev| switch (ev) {
-            .frame => |f| self.allocator.free(f.body),
-            .conn_ready => |ready| ready.conn.close(self.io),
-            .dial_failed => |address| self.allocator.free(address),
-            else => {},
-        };
-        self.mailbox.events.deinit(self.allocator);
+        const mb = &self.mailbox;
+        for ([_][]const Event{ mb.taken.items[mb.next..], mb.events.items }) |left| {
+            for (left) |ev| switch (ev) {
+                .frame => |f| self.allocator.free(f.body),
+                .conn_ready => |ready| ready.conn.close(self.io),
+                .dial_failed => |address| self.allocator.free(address),
+                else => {},
+            };
+        }
+        mb.taken.deinit(self.allocator);
+        mb.events.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -486,19 +559,28 @@ pub const ClusterNode = struct {
             self.stopped.store(true, .release);
             self.group.cancel(self.io);
             self.releaseLocalWaiters();
-            self.loop_exited.store(true, .release);
+            self.noteExited();
         }
-        try self.group.concurrent(self.io, timerMain, .{self});
+        // Starting has always taken a worker besides the loop and the accept
+        // side, and has refused on an `Io` with none to spare. It still does,
+        // but nothing keeps that worker: it goes back to the pool, where the
+        // first connection's reader finds it.
+        try self.group.concurrent(self.io, spareMain, .{self});
         if (self.options.listener) |*l| {
             try self.group.concurrent(self.io, acceptMain, .{ self, l });
         }
         try self.group.concurrent(self.io, loopMain, .{self});
+        self.running.set(self.io);
+    }
+
+    fn spareMain(self: *ClusterNode) error{Canceled}!void {
+        try self.running.wait(self.io);
     }
 
     // -- the simulator seam (OQ 27's second half) ----------------------------
     //
     // `sim.LoopWorld` drives this loop deterministically: no `start()`, so
-    // no loop task, no timer task, no reader task and no sockets. It owns
+    // no loop task, no reader task and no sockets. It owns
     // the wire, connectivity and liveness, and needs exactly these eight
     // entry points to do it. They are `pub` only because the simulator is
     // another module; each is a thin call onto the same handler the running
@@ -591,21 +673,20 @@ pub const ClusterNode = struct {
     }
 
     /// Blocks until the loop has exited, then cancels the remaining tasks
-    /// (timer, accept, readers, dials). Must be called from a task that is
+    /// (accept, readers, dials). Must be called from a task that is
     /// not part of the node's group — the CLI's main, a test.
     pub fn waitForStop(self: *ClusterNode) void {
-        while (!self.loop_exited.load(.acquire)) {
-            std.Io.sleep(
-                self.io,
-                std.Io.Duration.fromMilliseconds(10),
-                .awake,
-            ) catch return;
-        }
+        self.exited.wait(self.io) catch return;
         self.group.cancel(self.io);
         self.group.await(self.io) catch {};
     }
 
-    /// Cancels every task (the loop, readers, timers, dials).
+    fn noteExited(self: *ClusterNode) void {
+        self.loop_exited.store(true, .release);
+        self.exited.set(self.io);
+    }
+
+    /// Cancels every task (the loop, readers, dials).
     pub fn cancel(self: *ClusterNode) void {
         self.group.cancel(self.io);
     }
@@ -830,8 +911,9 @@ pub const ClusterNode = struct {
         // Order matters: release the parked hosts *before* `waitForStop`
         // can return, so a caller that has been told the loop is down knows
         // no host thread is still waiting on it.
-        defer self.loop_exited.store(true, .release);
+        defer self.noteExited();
         defer self.releaseLocalWaiters();
+        self.mailbox.setTick(self.io, monotonicMs(self.io) + self.tick_ms.load(.acquire));
         self.bootstrapDial();
         while (true) {
             const ev = self.mailbox.wait(self.io) catch return;
@@ -895,22 +977,27 @@ pub const ClusterNode = struct {
         }
         self.pending_locals.clearRetainingCapacity();
 
-        self.mailbox.mutex.lockUncancelable(self.io);
-        defer self.mailbox.mutex.unlock(self.io);
-        var i: usize = 0;
-        while (i < self.mailbox.events.items.len) {
-            switch (self.mailbox.events.items[i]) {
+        const mb = &self.mailbox;
+        mb.mutex.lockUncancelable(self.io);
+        defer mb.mutex.unlock(self.io);
+        mb.tick_at = Mailbox.never;
+        for ([_]*std.ArrayListUnmanaged(Event){ &mb.taken, &mb.events }) |list| {
+            const from = if (list == &mb.taken) mb.next else 0;
+            var kept = from;
+            for (list.items[from..]) |ev| switch (ev) {
                 .local_append => |a| {
                     completeLocal(a.completion, self.io, undefined, shutdown_refusal);
-                    _ = self.mailbox.events.orderedRemove(i);
                 },
                 .local_read => |r| {
                     r.completion.err = error.Canceled;
                     r.completion.sem.post(self.io);
-                    _ = self.mailbox.events.orderedRemove(i);
                 },
-                else => i += 1,
-            }
+                else => {
+                    list.items[kept] = ev;
+                    kept += 1;
+                },
+            };
+            list.shrinkRetainingCapacity(kept);
         }
     }
 
@@ -962,18 +1049,6 @@ pub const ClusterNode = struct {
                 self.allocator.free(address);
             }
         };
-    }
-
-    fn timerMain(self: *ClusterNode) error{Canceled}!void {
-        while (true) {
-            const tick = self.tick_ms.load(.acquire);
-            std.Io.sleep(
-                self.io,
-                std.Io.Duration.fromMilliseconds(tick),
-                .awake,
-            ) catch return;
-            _ = self.mailbox.post(self.io, .tick);
-        }
     }
 
     fn acceptMain(self: *ClusterNode, listener: *net.transport.Listener) error{Canceled}!void {
