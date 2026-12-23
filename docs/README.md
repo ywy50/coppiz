@@ -37,11 +37,13 @@ shipped narrative (that is the roadmap).
 | how cleanup works in an append-only store - opt-in, off by default | [PRD 0002](prds/0002-ttl-and-staleness.md), [ADR 0002](adrs/0002-entries-are-immutable-ttl-and-author-staleness-are-the-only-mutations.md) |
 | who is leader at 1, 2, 6 members, and what a partition does | [PRD 0003](prds/0003-membership-and-leadership.md), [RFC 0002](rfcs/0002-how-join-order-is-made-unspoofable.md) |
 | where settings live and why not in a config file | [PRD 0004](prds/0004-settings.md) |
+| what is checked, recovered and rewritten at an open, and why | [PRD 0001](prds/0001-journal-core.md) *Storage*, [ADRs 0011 to 0016](adrs/README.md) |
+| what a command costs | [research 0011](research/0011-cost-of-a-command.md) |
 | how a program embeds it, with clanker as the worked example | [PRD 0005](prds/0005-embedding-the-library-as-the-product.md), [RFC 0001](rfcs/0001-library-first-or-service-first.md) |
 | how it gets to 1,000 or 100,000 instances | [PRD 0006](prds/0006-scaling-to-groups-sharding-and-parity.md) - groups, ownership, parity, and what the core must get right now |
 | what is not decided | the [RFCs](rfcs/README.md) (a decision with options), the [research](research/README.md) notes awaiting measurement |
 
-## Architecture (implemented down to the node loop and the embedded write path; federation is next)
+## Architecture (implemented down to the node loop and the embedded read and write paths; federation is later work)
 
 coppiz is a replicated, append-only store written in Zig 0.17.1 with the
 standard library only ([ADR 0009](adrs/0009-zig-0-17-1.md)),
@@ -98,7 +100,28 @@ ids, chain per journal, self-describing segments, pure validation and
 election, a reserved federation settings scope
 ([PRD 0006](prds/0006-scaling-to-groups-sharding-and-parity.md)).
 
+**Opening is checking.** Every open verifies every record again: both
+signatures, the payload hash, the CRC and the chain. Nothing about an earlier
+check is stored on disk or trusted. The one exception is a writer that a host
+restarts from a signed checkpoint, which trusts the older sealed segments
+([README](../README.md#restarting-from-a-trusted-host-snapshot)).
+
+That makes the checks the main cost, so three
+things keep them cheap. The library has its own signature code, which accepts
+only what the standard library accepts
+([ADR 0011](adrs/0011-check-and-sign-ed25519-with-our-own-code-judged-by-std.md)). It uses
+the processor's instructions, chosen at run time
+([ADR 0012](adrs/0012-choose-cpu-instructions-at-run-time.md)). And threads check ahead
+while one of them folds and refuses in order
+([ADR 0013](adrs/0013-check-records-ahead-on-threads-and-fold-on-one.md)).
+
+**Rewriting beside, never in place.** Compaction and truncation write new segment
+files, sync them, and then delete the old ones. After a crash the open keeps the
+set whose records reach furthest
+([ADR 0014](adrs/0014-keep-the-generation-whose-records-reach-furthest.md)).
+
 **Source layout.** `src/journal/` entry/slot codecs, chain, storage;
+`src/crypto/` signatures, hashes and checksums;
 `src/cluster/` membership fold, election, epochs, merge, node loop (with
 `cluster.ClusterNode.localAppend` and `localReadRange`, the embedded-host
 write and read paths, PRD 0005);
@@ -107,8 +130,9 @@ backfill; `src/config/` local `coppiz.toml` parsing (PRD 0004); the CLI
 lives in `src/main.zig`; `src/api/` (a service API) is deferred behind the
 first non-Zig consumer ([ADR 0007](adrs/0007-the-library-is-the-primary-surface.md)).
 
-`src/root.zig` the library API; `examples/` one host per shape
-(PRD 0005); `src/federation/` (later) group membership, ownership, routing,
+`src/root.zig` the library API; `src/sim/` the deterministic simulator;
+`examples/` one host per shape (PRD 0005) and `embed-c`, an experimental C
+adapter; `src/federation/` (later) group membership, ownership, routing,
 parity. Pure logic (codecs, fold, election, merge, expiry) is kept I/O-free
 so it can be unit-tested and driven by a deterministic simulator
 ([OQ 27](prds/0003-membership-and-leadership.md)).

@@ -39,7 +39,7 @@ What is known on 2026-12-24, for a single member, from the code and
 | tables for checking signatures | 387 KiB per busy key, at most nine | keys, then capped |
 | one segment | up to 64 MiB while `readRange` or a served page reads it | nothing |
 
-Reading 50,000 entries peaked at 9.5 MiB, against 43 MiB with v0.12.0. Members of
+Reading 50,000 entries peaked at 8 to 10 MiB, against 43 MiB with v0.12.0. Members of
 a cluster were not profiled, so the question stays open.
 
 ## Harness (plan)

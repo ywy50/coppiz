@@ -53,8 +53,8 @@ to land. Update it when a PRD changes status.
     2026-08-30 as `sim.LoopWorld`: real `ClusterNode`s over real stores,
     driven without `start()` (no loop, timer or reader task, no sockets),
     with the world owning the wire, connectivity and liveness. Its
-    three-member partition scenario pins PRD 0003's known heal issue, which
-    was intermittent until then
+    three-member partition scenario pinned a heal issue that had been
+    intermittent until then, and it passes since the fix
     ([report](reports/bugs/2026-08-30-three-member-merge-strands-the-losing-follower.md)).
 - **Membership and leadership: wire, node loop, e2e** (2026-08-27) -
   [PRD 0003](prds/0003-membership-and-leadership.md) phases 4–6, on
@@ -86,6 +86,18 @@ to land. Update it when a PRD changes status.
   - G5 (a thread-count test) and G6 (the clanker branch's gated single-call
     proof) are follow-up.
 
+- **Faster checks and safer recovery** (2026-12-24, unreleased) - the design is
+  in ADRs [0011](adrs/0011-check-and-sign-ed25519-with-our-own-code-judged-by-std.md) to
+  [0017](adrs/0017-read-frames-in-place.md), the counts in
+  [research 0011](research/0011-cost-of-a-command.md):
+  - signatures and hashes with code of our own, judged by the standard library,
+    and with the processor's instructions chosen at run time;
+  - an open, a rewrite and a read in bounded memory; a group in a few large
+    writes; a `follow` that verifies only what is new;
+  - an interrupted or failed rewrite, a power loss during a group, and a stale
+    mark no longer lose or lock a journal
+    ([reports](reports/README.md), 2026-12-24);
+  - still open: the same for replication between members, and wall-clock times.
 - **Public releases** - versioned source since v0.1.0 and downloadable
   command-line executables from v0.10.0. [ADR 0010](adrs/0010-verify-packaged-executables-on-each-release-platform.md)
   records CI and the native checks. See [installation and release policy](../RELEASES.md).
@@ -139,7 +151,8 @@ the phases.
   also the only case in which a federation would need an uneven group count
   (OQ 49, resolved: groups use the shipped modes, no count constraint).
 - Archival checkpoints so slot count can be bounded (OQ 24).
-- Service API and/or observer clients (RFC 0001 options B/D), C ABI.
+- Service API and/or observer clients (RFC 0001 options B/D), a stable C ABI. An
+  experimental C adapter for one member exists (`zig build embed-c`).
 - Leader-star or gossip topology past 32 members (OQ 25).
 - Wire encryption off private networks (OQ 23).
 - Blob shape (chunked or content-addressed) for large payloads (OQ 36).
@@ -155,7 +168,8 @@ it becomes concrete.
   member's disk).
 - **Journal-level access control** - may every member append to every
   journal?
-- **Time travel API** (`at_slot`) exposure and cost.
+- **Time travel API** exposure and cost. Settings can be read as of an earlier
+  slot (`Node.settingsAt`); entries and members cannot.
 - **Entry payload validation hooks** - a host-supplied predicate the leader
   runs before slotting, so a consumer can enforce its own schema at the
   journal boundary (would make refusal a chain-wide rule only if every
@@ -167,7 +181,8 @@ it becomes concrete.
   exiting, so no epoch churn on a planned restart.
 - **Platform coverage** - Windows support and macOS-specific locking and
   durability tests remain open. macOS release checks cover an ordinary
-  single-member journal round trip.
+  single-member journal round trip. A sync on macOS
+  [may stop at the drive's cache](reports/bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md).
 - **Locality and placement** - which group a consumer's appends go to when
   several could own a new journal; geography-aware placement is a federation
   policy nobody has specified.

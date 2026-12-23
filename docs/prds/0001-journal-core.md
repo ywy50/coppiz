@@ -59,10 +59,18 @@ This PRD is the data model every other PRD builds on: [0002](0002-ttl-and-stalen
 leadership), [0004](0004-settings.md) (settings), [0005](0005-embedding-the-library-as-the-product.md)
 (embedding). Terms are defined once in [the glossary](../glossary.md).
 
-Known issues, each with its report:
+Known issue: on macOS [a sync does not reach past the drive's
+cache](../reports/bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md), so a
+power loss there may lose acknowledged entries. This was found by reading and not
+tested.
 
-- An ordinary open [does not compare a slot's `entry_hash` with its entry](../reports/bugs/2026-12-24-open-accepts-an-entry-its-slot-does-not-name.md).
-- A power loss while a group is written [can leave a gap that refuses the open](../reports/bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md).
+Fixed and unreleased since v0.12.0: three ways to lose or lock a journal through
+[an interrupted](../reports/bugs/2026-12-24-crash-during-compaction-deletes-the-complete-journal.md),
+[cut](../reports/bugs/2026-12-24-rewrite-cut-behind-a-record-taken-for-complete.md) or
+[failed](../reports/bugs/2026-12-24-leftovers-of-a-failed-rewrite-read-as-records.md)
+rewrite, a group's
+[hole after a power loss](../reports/bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md),
+and [an entry its slot does not name](../reports/bugs/2026-12-24-open-accepts-an-entry-its-slot-does-not-name.md).
 
 Acceptance criteria on one member: **G3** (byte flips and removed slots
 detected at open - store CRC scan plus fold chain refusal; the command line
@@ -247,8 +255,9 @@ is what lets every member validate who marked ([PRD
 | `signature` | 64 | Ed25519 over the fields above, by the leader's key |
 
 `slot_hash` = SHA-256 over the slot. The chain is over slots, so the chain
-covers order *and* content (via `entry_hash`) *and* who ordered it. The content
-half holds only where the comparison is made, see *Known issues* in the status.
+covers order *and* content (via `entry_hash`) *and* who ordered it. Every member
+compares `entry_hash` with the entry beside the slot, and refuses a mismatch with
+`bad_signature`.
 
 **Clock assumptions.** `slot_ts_ms` is the leader's wall clock and is the
 only time basis PRD 0002's expiry uses; failure detection is the one path
@@ -324,6 +333,7 @@ one of a single append, once per group, and it decides what a crash leaves:
 | while the queue is written or synced | the start of the group, journal untouched | cuts a torn queue record, slots the entries before it |
 | after the queue sync | the whole group in the queue | slots all of it |
 | while the segment is written | the queue, and a segment that ends inside a record | cuts the segment there, takes the rest from the queue |
+| power loss before the segment sync | the queue, and a segment that may have holes with valid records behind them | cuts at the first hole if everything from there on waits in the queue, takes the rest from it |
 | after the segment sync | everything twice | recognises the slotted entries by id |
 | after the queue is emptied | everything once | nothing to do |
 
@@ -456,7 +466,7 @@ creates them is the source of truth):
 | `prev_slot_hash` mismatch | refused; the receiving member suspects its own history or the sender's and enters reconciliation (PRD 0003 *merge*); it does not overwrite |
 | Torn write at the segment tail | truncated at open; the entries lost were never acknowledged past `local` |
 | Crash or full disk while segments are rewritten | the old files stay valid until the new ones are complete; the open picks one set and deletes the other after it has loaded. A file it cannot delete refuses the open |
-| Hole in a segment with valid records behind it | refused as damage (`Corrupt`), also when a group caused it, see *Known issues* |
+| Hole in a segment with valid records behind it | refused as damage (`Corrupt`), unless every record from the hole on waits in the queue of a single member. Then it is what a power loss left of a group, and the queue fills it |
 | Payload larger than `journal.max_entry_bytes` | refused at `append` with `too_large` before anything is written |
 | Unknown entry or segment `version` | refused with `unsupported_version`; a directory that holds one does not open |
 | Author's `author_seq` has a gap | accepted (OQ 11, resolved); a number that was used before for another entry is refused `duplicate_conflict` |

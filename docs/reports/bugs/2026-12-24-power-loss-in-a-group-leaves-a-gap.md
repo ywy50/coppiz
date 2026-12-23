@@ -8,13 +8,14 @@
   open refuses that as damage (`Corrupt`).
 - **Impact:** the journal does not open, although nothing is lost: the synced
   queue still holds every entry of the group.
-- **Resolution:** open. Present in v0.12.0 and on the current branch.
+- **Resolution:** fixed, unreleased (`b2a0adf`): the open cuts at the hole and
+  takes the rest from the queue. Present in v0.12.0.
 
 ## Status
 
-Open - 2026-12-24. The refusal is reproduced with a hole made by hand. That a
-real power loss leaves such a hole is inferred from how file systems order
-writes; none was observed.
+Fixed, unreleased - 2026-12-24. The refusal is confirmed on the published v0.12.0
+executable with a hole made by hand. That a real power loss leaves such a hole
+is inferred from how file systems order writes; none was observed.
 
 ## Symptom and impact
 
@@ -32,7 +33,7 @@ it was, and that part cannot be read either while the journal refuses to open.
 4. Run `coppiz head`.
 
 Expected: the open cuts the segment at the hole and takes the rest from the
-queue. Actual: `error: Corrupt`.
+queue, 67 records in all. Actual with v0.12.0: `error: Corrupt`.
 
 ## Root cause
 
@@ -43,22 +44,32 @@ next is written. A group breaks the assumption.
 
 ## Resolution
 
-None yet. The queue holds what is needed to tell the cases apart: if every
-record behind the hole is also in the synced queue, cutting loses nothing.
+Before it refuses, the open now looks into the queue. It cuts at the hole only if
+every record behind it also waits there, and if the first missing record is not
+older than the group. The replay of the queue then slots the entries again.
+Damage to an older record is refused as before, whatever the queue holds.
+
+A cluster member does not use this. Its queue is forwarded to the leader instead
+of being slotted at the open (`replay_forward`), and it can fetch the records
+from a peer.
 
 ## Verification
 
-The steps above, on v0.12.0 and on the current branch, with the same result.
-The undamaged file opened with all 67 records before and after.
+- The steps above: `Corrupt` with v0.12.0, all 67 records with the fix.
+- `a hole that a power loss left in an unsynced group is filled from the queue`
+  and `damage to an acknowledged record is refused whatever the queue holds`,
+  both in `src/journal/journal.zig`. The first puts one or two holes at every
+  block of a group.
+- The power was never cut. The tests write zeros where a block is missing.
 
 ## Follow-up
 
-Until this is fixed, a directory in this state needs a backup or a manual cut
-of the segment at the hole. Neither has a runbook.
+None.
 
 ## References
 
 - Investigation: none
 - Code: `src/journal/store.zig` (`appendGroup`, `cutTornTail`,
-  `findValidRecordAfter`), `src/journal/journal.zig` (`appendGroup`)
+  `queueCovers`), `src/journal/journal.zig` (`appendGroup`)
+- Fix: `b2a0adf`
 - Related: [mid-file corruption in the queue](2026-08-28-queue-open-truncates-on-corruption.md)

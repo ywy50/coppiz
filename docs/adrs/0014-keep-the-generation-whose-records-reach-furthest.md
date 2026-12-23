@@ -51,7 +51,8 @@ Four rules make that reliable:
   directory it may not write to.
 - Directories are now synced when a journal or a segment is created and before
   old files are deleted, unless `storage.fsync = never`. `coppiz init` makes
-  nine syncs instead of five. An append makes as many as before.
+  nine syncs instead of five. Each new segment and each compaction costs one
+  more. An append makes as many as before.
 - Reading both sets to compare them costs time, but only after an interrupted
   rewrite. A journal with one set never pays for it.
 - A real power loss was not tested.

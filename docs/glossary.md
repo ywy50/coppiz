@@ -27,9 +27,13 @@ record. When a PRD needs a new term, add it here in the same commit.
 | **frozen journal** | a journal with `journal.allow_append = false`: it takes no new `data` entries and is refused `journal_frozen`, while its `settings`, `stale` and `checkpoint` entries still fold, so it can wind down and be unfrozen. A journal's end state, since coppiz has no drop | PRD 0001, RFC 0019 |
 | **validation** | the pure rule every member applies to a `(slot, entry)` before accepting it; a refusal names its reason | PRD 0001 |
 | **unslotted queue** | a member's durable list of entries it authored or received that have no slot yet | PRD 0001 |
+| **group append** | up to 1,024 entries that a single member writes with the syncs of one; not to be confused with a *group* of members | PRD 0001 |
+| **replay** | folding a journal's stored records again at an open; every check is repeated | PRD 0001, ADR 0013 |
+| **lean node** | a node opened with `keep_entries = false`: it folds without the table of entries, and can only append and read ranges | PRD 0005 |
 | **backfill** | a member fetching slots it lacks from any member, verified against the chain | PRD 0001 |
 | **cursor** | a read position `(epoch, seq)` from which reads and follows continue | PRD 0001, OQ 42 |
-| **follow** | pushing each new slot to a consumer callback as it lands, from a cursor; no polling | PRD 0001, PRD 0005 |
+| **follow** | pushing each new slot to a consumer callback as it lands, from a cursor; no polling. The command `coppiz follow` is a separate process and does poll, every 100 ms | PRD 0001, PRD 0005, ADR 0016 |
+| **parked node** | the verified node that `coppiz follow` keeps in memory between two looks, without holding a lock or a file | ADR 0016 |
 | **snapshot** | a verified fold at a named slot, written so restart or join bounds work instead of replaying from genesis | PRD 0001, OQ 17 |
 | **head** | a member's latest verified slot | PRD 0001 |
 | **leader** | the member that assigns slots in the current epoch | PRD 0003 |
@@ -60,7 +64,7 @@ record. When a PRD needs a new term, add it here in the same commit.
 | **expiry instant** | `slot_ts_ms + effective TTL`; computed from the slot, never from the author's clock | PRD 0002 |
 | **stale** | hidden from default reads but physically present; by author mark or by TTL under `mark_stale` | PRD 0002 |
 | **expired** | past its expiry instant under `ttl.action = delete`; hidden, awaiting a checkpoint | PRD 0002 |
-| **removed** | payload (and under `retain = none`, header) dropped by a checkpoint; the slot stays | PRD 0002 |
+| **removed** | payload (and under `retain = none`, header) dropped by a checkpoint; the slot stays; only `data` entries are ever removed | PRD 0002 |
 | **checkpoint** | the leader's control entry that makes removal deterministic: "drop everything expired/stale through slot X"; stale entries join the removal set only under `stale.cleanup = delete` | PRD 0002 |
 | **retain** | what a removal keeps: `header` or `none` | PRD 0002 |
 | **grace** | read-side skew tolerance in ms; affects visibility on one member, never bytes | PRD 0002 |
@@ -83,6 +87,7 @@ record. When a PRD needs a new term, add it here in the same commit.
 | **sharding** | splitting one journal across groups by range key (`journal id + range key → group`), each group sequencing its ranges; distinct from ownership, which assigns whole journals | PRD 0006 |
 | **instance** | a running coppiz process - the same thing as a *node*; the unit the tier table counts | PRD 0006, ROADMAP |
 | **segment** | one on-disk file of slots and their entries in chain order, each record length-prefixed and CRC-checked; its header carries the format version, the journal id and the id of the group that sequenced it | PRD 0001 |
+| **generation** | one complete set of a journal's segment files; compaction and truncation write a new one beside the old one, and after a crash the open keeps the one whose records reach furthest | PRD 0001, ADR 0014 |
 | **sealed segment** | a storage segment behind the head that will never be appended to; has a recorded hash; the unit of parity | PRD 0001, PRD 0006 |
 | **parity** | k-of-m erasure coding of sealed segments across groups; any k groups reconstruct | PRD 0006 |
 | **tier** | which scaling mechanisms are on: 0 (one process), 1 (one group), 2 (groups), 3 (groups of groups), parity | PRD 0006, ROADMAP |

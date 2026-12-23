@@ -200,8 +200,9 @@ resolved, twenty were fixed
 - [2026-12-24 - marking a settings entry, a mark or a checkpoint stale makes the journal unopenable after the next checkpoint](bugs/2026-12-24-marking-a-control-entry-stale-bricks-the-journal.md) - fixed, unreleased
 - [2026-12-24 - started without standard descriptors, `read` prints the journal into its own lock file](bugs/2026-12-24-closed-descriptors-print-into-the-cli-lock.md) - **open**
 - [2026-12-24 - `checkpoint.pending_bytes` counts entries that earlier checkpoints already removed](bugs/2026-12-24-pending-bytes-counts-removed-entries.md) - **open**
-- [2026-12-24 - a power loss while a group is written can leave a gap that refuses the open](bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md) - **open**
-- [2026-12-24 - an ordinary open accepts an entry that is not the one its slot was signed for](bugs/2026-12-24-open-accepts-an-entry-its-slot-does-not-name.md) - **open**
+- [2026-12-24 - a power loss while a group is written can leave a gap that refuses the open](bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md) - fixed, unreleased
+- [2026-12-24 - an ordinary open accepts an entry that is not the one its slot was signed for](bugs/2026-12-24-open-accepts-an-entry-its-slot-does-not-name.md) - fixed, unreleased
+- [2026-12-24 - on macOS a sync does not reach past the drive's cache](bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md) - **open**
 
 ### Investigations
 
