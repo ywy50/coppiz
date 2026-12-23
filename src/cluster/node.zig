@@ -1532,14 +1532,10 @@ pub const ClusterNode = struct {
     ) error{ StopServing, OutOfMemory }!void {
         const size = segment.recordSize(sl, en);
         if (bytes.* > 0 and bytes.* + size > @as(usize, max_bytes)) return error.StopServing;
-        // A few steps to the usual page size rather than one per half again.
-        // A requester that asks for more only gets the room as it is used.
-        const need = records.items.len + size;
-        const step = @min(records.capacity *| 16, max_bytes, 64 * 1024);
-        if (need > records.capacity and need <= step) {
-            try records.ensureTotalCapacityPrecise(self.allocator, step);
-        } else try records.ensureTotalCapacity(self.allocator, need);
-        segment.encodeRecord(sl, en, records.addManyAsSliceAssumeCapacity(size));
+        const buf = try self.allocator.alloc(u8, size);
+        defer self.allocator.free(buf);
+        segment.encodeRecord(sl, en, buf);
+        try records.appendSlice(self.allocator, buf);
         bytes.* += size;
     }
 
