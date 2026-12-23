@@ -971,13 +971,20 @@ pub const Store = struct {
             defer self.allocator.free(bytes);
             if (try file.readPositionalAll(self.io, bytes, 0) != size) return error.Truncated;
             var skip: usize = segment.header_len;
+            // The checkpoint's own digest is the start of the head's running
+            // one, so the bytes before it are hashed once.
+            var digest = Sha256.init(.{});
+            var hashed: usize = 0;
             if (ordinal == boundary) {
                 if (!std.mem.eql(u8, &self.archive, &expected_archive)) return error.BadArchive;
                 if (start) |part| {
                     if (part.sealed or part.size < skip or part.size > size)
                         return error.BadCheckpoint;
                     skip = @intCast(part.size);
-                    if (!std.mem.eql(u8, &part.digest, &segment.recordsHash(bytes[0..skip])))
+                    digest.update(bytes[0..skip]);
+                    hashed = skip;
+                    var saved = digest;
+                    if (!std.mem.eql(u8, &part.digest, &saved.finalResult()))
                         return error.BadCheckpoint;
                 }
             }
@@ -988,8 +995,7 @@ pub const Store = struct {
             }
             try ctx.consume(bytes[skip..]);
             if (ordinal == count) {
-                var digest = Sha256.init(.{});
-                digest.update(bytes);
+                digest.update(bytes[hashed..]);
                 jd.head_records_len = size - segment.header_len;
                 try jd.segments.append(self.allocator, .{
                     .file = file,

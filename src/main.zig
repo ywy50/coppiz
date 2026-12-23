@@ -854,29 +854,42 @@ const Tail = struct {
     pub fn consume(self: *Tail, bytes: []const u8) !void {
         var rest = bytes;
         if (rest.len == 0) return;
-        const records = try self.fold.allocator.alloc(journal.store.StreamRecord, 1024);
+        // Slot-only records are shorter, but the first one ends the stream.
+        const shortest = 8 + slot.encoded_len + entry.header_len;
+        const window = @min(1024, 1 + bytes.len / shortest);
+        const records = try self.fold.allocator.alloc(journal.store.StreamRecord, window);
         defer self.fold.allocator.free(records);
         while (rest.len != 0) {
             var n: usize = 0;
             while (n < records.len and rest.len != 0) : (n += 1) {
-                const r = try Part.decode(rest);
-                const en = r.entry orelse return error.UnsupportedHistory;
+                const r = Part.decode(rest) catch |err| return refusal(records[0..n], err);
+                const en = r.entry orelse
+                    return refusal(records[0..n], error.UnsupportedHistory);
                 if (en.kind != .data or en.ttl_ms != 0 or en.payload_omitted or
                     r.slot.epoch != 1 or en.author_seq != r.slot.seq or
                     !std.mem.eql(u8, &en.author, &self.control.members.items[0].id))
-                    return error.UnsupportedHistory;
-                if (!std.mem.eql(u8, &r.slot.entry_hash, &entry.entryHash(&en)))
-                    return error.Corrupt;
+                    return refusal(records[0..n], error.UnsupportedHistory);
                 records[n] = r;
                 rest = rest[r.next_offset..];
             }
-            try self.fold.applyBatch(self.control, records[0..n], .prefix);
+            // Checks every entry's hash, along with everything else.
+            self.fold.applyBatch(self.control, records[0..n], .prefix) catch |err|
+                return refusal(records[0..n], err);
             for (records[0..n]) |*r| try self.frames.emit(&r.slot, &r.entry.?);
             self.last = records[n - 1].slot.entry_hash;
             self.fold.entries.clearRetainingCapacity();
         }
     }
 };
+
+/// A changed entry anywhere in the window outranks any other refusal in it.
+fn refusal(records: []const journal.store.StreamRecord, err: anyerror) anyerror {
+    for (records) |*r| {
+        if (!std.mem.eql(u8, &r.slot.entry_hash, &entry.entryHash(&r.entry.?)))
+            return error.Corrupt;
+    }
+    return err;
+}
 
 fn forgetStreamEntries(node: *journal.Node, jid: [16]u8) [32]u8 {
     const fold = &node.journals.get(jid).?.fold;
@@ -1716,6 +1729,21 @@ test "the shipped allocator serves small, spilled and concurrent requests" {
         thread.* = try std.Thread.spawn(.{}, Worker.run, .{ @as(u8, @intCast(i * 31)), flag });
     for (threads) |thread| thread.join();
     for (ok) |flag| try std.testing.expect(flag);
+}
+
+test "a changed entry outranks every other refusal in a resumed window" {
+    var en: entry.Entry = std.mem.zeroInit(entry.Entry, .{ .kind = .data, .payload = "" });
+    var records: [3]journal.store.StreamRecord = undefined;
+    for (&records, 1..) |*r, seq| {
+        en.author_seq = seq;
+        var sl = std.mem.zeroes(slot.Slot);
+        sl.entry_hash = entry.entryHash(&en);
+        r.* = .{ .slot = sl, .entry = en, .next_offset = 0 };
+    }
+    try std.testing.expectEqual(error.BadSignature, refusal(&records, error.BadSignature));
+    records[2].entry.?.author_ts_ms ^= 1;
+    try std.testing.expectEqual(error.Corrupt, refusal(&records, error.BadSignature));
+    try std.testing.expectEqual(error.BadCrc, refusal(records[0..2], error.BadCrc));
 }
 
 test "hex key parsing round-trips" {
