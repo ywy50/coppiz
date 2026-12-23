@@ -46,6 +46,9 @@ pub const MemberView = struct {
 };
 
 const reconfigurable_key = schema.keyIndex("leadership.reconfigurable").?;
+const mode_key = schema.keyIndex("leadership.mode").?;
+const fallback_key = schema.keyIndex("leadership.fallback").?;
+const authorities_key = schema.keyIndex("leadership.authorities").?;
 
 /// Whether a settings entry may touch `key_index` in the state in force
 /// before it. `always` keys are free; both leadership gates reduce to "is
@@ -98,21 +101,12 @@ pub fn validateState(
 ) CrossKeyError!void {
     const ttl_enforce = schema.keyIndex("ttl.enforce").?;
     const ttl_default = schema.keyIndex("ttl.default_ms").?;
-    if (std.mem.eql(u8, state.getEnum(ttl_enforce), "all") and
-        state.getU64(ttl_default) == 0)
-    {
+    if (state.enumIs(ttl_enforce, "all") and state.getU64(ttl_default) == 0) {
         return error.TtlEnforceAllNeedsDefault;
     }
 
-    const mode = schema.keyIndex("leadership.mode").?;
-    const fallback = schema.keyIndex("leadership.fallback").?;
-    const authorities = schema.keyIndex("leadership.authorities").?;
-    const mode_name = state.getEnum(mode);
-    const fallback_name = state.getEnum(fallback);
-    const list = state.getList(authorities);
-    const empty_ok = std.mem.eql(u8, mode_name, "seniority") or
-        std.mem.eql(u8, fallback_name, "seniority") or
-        member_count <= 1;
+    const list = state.getList(authorities_key);
+    const empty_ok = emptyAuthoritiesOk(state, member_count);
     if (list.len == 0 and !empty_ok) return error.EmptyAuthoritiesNeedsFallback;
     for (list) |entry| {
         if (entry.len == 0) return error.EmptyAuthorityEntry;
@@ -138,38 +132,37 @@ pub fn validateState(
     }
 }
 
+/// Whether the leadership settings can elect somebody without naming a
+/// member: under seniority (as the mode or as the fallback), or alone.
+fn emptyAuthoritiesOk(state: *const schema.SettingsState, member_count: u32) bool {
+    return state.enumIs(mode_key, "seniority") or
+        state.enumIs(fallback_key, "seniority") or
+        member_count <= 1;
+}
+
+/// Whether `validateState` reads its `members` argument for this state and
+/// count. A caller that would have to build the member views asks first:
+/// under the default `leadership.mode = seniority` nothing ever reads them.
+pub fn readsMembers(state: *const schema.SettingsState, member_count: u32) bool {
+    return state.getList(authorities_key).len > 0 and !emptyAuthoritiesOk(state, member_count);
+}
+
 /// Whether any authority entry names a member — verbatim address or 32-hex
-/// member id — the same matching `authorityIndex` (election.zig) uses when
-/// `leader()` scans for an authority.
+/// member id, either letter case. Each entry is parsed once and then
+/// compared with every member as an id.
 fn anyAuthorityResolves(list: []const []const u8, members: []const MemberView) bool {
+    const IdVec = @Vector(16, u8);
     for (list) |authority| {
+        var id: [16]u8 = undefined;
+        const names_an_id = authority.len == 32 and
+            if (std.fmt.hexToBytes(&id, authority)) |_| true else |_| false;
         for (members) |m| {
-            if (std.mem.eql(u8, authority, m.address)) return true;
-            if (authority.len == 32 and isHexId(authority, m.id)) return true;
+            if (authority.len == m.address.len and
+                std.mem.eql(u8, authority, m.address)) return true;
+            if (names_an_id and @reduce(.And, @as(IdVec, id) == @as(IdVec, m.id))) return true;
         }
     }
     return false;
-}
-
-fn hexNibble(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
-}
-
-/// Whether `text` is the hex of `id` (either letter case) — the id form an
-/// `authorities` entry may name. Mirrors election.zig `isHexId`.
-fn isHexId(text: []const u8, id: [16]u8) bool {
-    var i: usize = 0;
-    while (i < 16) : (i += 1) {
-        const hi = hexNibble(text[i * 2]) orelse return false;
-        const lo = hexNibble(text[i * 2 + 1]) orelse return false;
-        if ((hi << 4) | lo != id[i]) return false;
-    }
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -321,4 +314,105 @@ test "validateState does not mutate the state it inspects" {
     // The state still holds the change (validateState only inspects); the
     // fold's apply path is what must clone-before-commit (fold.zig).
     try std.testing.expectEqualStrings("all", state.getEnum(test_ttl_enforce));
+}
+
+test "validateState answers exactly as the string-comparing reference does" {
+    const reference = struct {
+        fn hexIs(text: []const u8, id: [16]u8) bool {
+            for (id, 0..) |byte, i| {
+                const hi = std.fmt.charToDigit(text[i * 2], 16) catch return false;
+                const lo = std.fmt.charToDigit(text[i * 2 + 1], 16) catch return false;
+                if ((hi << 4) | lo != byte) return false;
+            }
+            return true;
+        }
+
+        fn resolves(list: []const []const u8, members: []const MemberView) bool {
+            for (list) |authority| for (members) |m| {
+                if (std.mem.eql(u8, authority, m.address)) return true;
+                if (authority.len == 32 and hexIs(authority, m.id)) return true;
+            };
+            return false;
+        }
+
+        fn f(
+            state: *const schema.SettingsState,
+            member_count: u32,
+            members: []const MemberView,
+        ) CrossKeyError!void {
+            if (std.mem.eql(u8, state.getEnum(test_ttl_enforce), "all") and
+                state.getU64(test_ttl_default) == 0) return error.TtlEnforceAllNeedsDefault;
+            const list = state.getList(test_authorities);
+            const empty_ok = std.mem.eql(u8, state.getEnum(test_mode), "seniority") or
+                std.mem.eql(u8, state.getEnum(test_fallback), "seniority") or
+                member_count <= 1;
+            if (list.len == 0 and !empty_ok) return error.EmptyAuthoritiesNeedsFallback;
+            for (list) |entry| {
+                if (entry.len == 0) return error.EmptyAuthorityEntry;
+                if (entry.len > authority_entry_max) return error.AuthorityEntryTooLong;
+            }
+            if (!empty_ok and list.len > 0 and !resolves(list, members))
+                return error.AuthoritiesMatchNoMember;
+            const max_entry_bytes = schema.keyIndex("journal.max_entry_bytes").?;
+            if (state.getU64(max_entry_bytes) > @as(u64, framing.max_body_bytes) - 4096)
+                return error.MaxEntryBytesExceedsFrameCap;
+        }
+    }.f;
+
+    var prng = std.Random.DefaultPrng.init(0xa117);
+    const r = prng.random();
+    var first_id: [16]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&first_id, "0123456789abcdeffedcba9876543210");
+    const members = [_]MemberView{
+        .{ .id = first_id, .address = "a:1" },
+        // An address written like an id: this rule, unlike the election's,
+        // matches an entry against both forms.
+        .{ .id = @splat(0x22), .address = "33333333333333333333333333333333" },
+        .{ .id = @splat(0x44), .address = "" },
+    };
+    const too_long: [authority_entry_max + 1]u8 = @splat('a');
+    const pool = [_][]const u8{
+        "a:1",
+        "a:2",
+        "0123456789abcdeffedcba9876543210",
+        "0123456789ABCDEFfedcba9876543210",
+        "0123456789abcdeffedcba987654321g",
+        "33333333333333333333333333333333",
+        "44444444444444444444444444444444",
+        "4444444444444444444444444444444",
+        "55555555555555555555555555555555",
+        too_long[1..],
+        "",
+        &too_long,
+    };
+    var state = try schema.SettingsState.initDefaults(std.testing.allocator);
+    defer state.deinit();
+    const max_entry_bytes = schema.keyIndex("journal.max_entry_bytes").?;
+    const cap = @as(u64, framing.max_body_bytes) - 4096;
+    var seen_ok: usize = 0;
+    for (0..20_000) |_| {
+        // Enum index 0 is seniority for the mode and stall for the fallback.
+        try state.set(test_mode, .{ .enum_value = r.uintLessThan(u16, 3) });
+        try state.set(test_fallback, .{ .enum_value = @intFromBool(r.uintLessThan(u8, 4) == 0) });
+        try state.set(test_ttl_enforce, .{ .enum_value = r.uintLessThan(u16, 3) });
+        try state.set(test_ttl_default, .{ .u64 = @intFromBool(r.uintLessThan(u8, 4) != 0) });
+        try state.set(max_entry_bytes, .{ .u64 = cap - 4 + r.uintLessThan(u64, 6) });
+        var list: [3][]const u8 = undefined;
+        const len = r.uintAtMost(usize, list.len);
+        // The last two names are refused outright, so they are drawn rarely.
+        const names = if (r.uintLessThan(u8, 8) == 0) pool.len else pool.len - 2;
+        for (list[0..len]) |*name| name.* = pool[r.uintLessThan(usize, names)];
+        try state.set(test_authorities, .{ .string_list = list[0..len] });
+
+        const count = r.uintAtMost(u32, 4);
+        const table = members[0..r.uintAtMost(usize, members.len)];
+        const want = reference(&state, count, table);
+        try std.testing.expectEqual(want, validateState(&state, count, table));
+        // What `readsMembers` promises: a no means the table changes nothing.
+        if (!readsMembers(&state, count)) {
+            try std.testing.expectEqual(want, validateState(&state, count, &.{}));
+        }
+        if (want) |_| seen_ok += 1 else |_| {}
+    }
+    try std.testing.expect(seen_ok > 1000);
 }

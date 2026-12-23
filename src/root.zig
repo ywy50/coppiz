@@ -74,6 +74,16 @@ test "all public declarations analyze" {
     // New submodules go here as they are added:
     //     std.testing.refAllDecls(@import("sub/x.zig"));
     std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(@import("crypto/cpu.zig"));
+    std.testing.refAllDecls(@import("crypto/crc.zig"));
+    std.testing.refAllDecls(@import("crypto/hash.zig"));
+    std.testing.refAllDecls(@import("crypto/kernel.zig"));
+    std.testing.refAllDecls(@import("crypto/basemul.zig"));
+    std.testing.refAllDecls(@import("crypto/invert.zig"));
+    std.testing.refAllDecls(@import("crypto/lanes.zig"));
+    std.testing.refAllDecls(@import("crypto/scalar.zig"));
+    std.testing.refAllDecls(@import("crypto/sha512.zig"));
+    std.testing.refAllDecls(@import("crypto/sign.zig"));
     std.testing.refAllDecls(@import("journal/entry.zig"));
     std.testing.refAllDecls(@import("journal/slot.zig"));
     std.testing.refAllDecls(@import("journal/expiry.zig"));
@@ -87,6 +97,8 @@ test "all public declarations analyze" {
     std.testing.refAllDecls(@import("settings/render.zig"));
     std.testing.refAllDecls(@import("config/local.zig"));
     std.testing.refAllDecls(@import("journal/journal.zig"));
+    std.testing.refAllDecls(@import("journal/parked.zig"));
+    std.testing.refAllDecls(@import("crypto/mac.zig"));
     std.testing.refAllDecls(@import("cluster/membership.zig"));
     std.testing.refAllDecls(@import("cluster/election.zig"));
     std.testing.refAllDecls(@import("cluster/epoch.zig"));
@@ -96,6 +108,9 @@ test "all public declarations analyze" {
     std.testing.refAllDecls(@import("net/framing.zig"));
     std.testing.refAllDecls(@import("net/message.zig"));
     std.testing.refAllDecls(@import("net/transport.zig"));
+    std.testing.refAllDecls(@import("crypto/ed25519.zig"));
+    std.testing.refAllDecls(@import("crypto/edwards.zig"));
+    std.testing.refAllDecls(@import("crypto/ifma.zig"));
 }
 
 test "version round-trips the zon text the build hands over" {

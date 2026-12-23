@@ -61,12 +61,10 @@ pub const max_redial_backoff_ms: u64 = 8000;
 /// milliseconds; this is generous for a busy leader.
 pub const sync_response_timeout_ms: u64 = 5000;
 
-/// Entries that arrive together share one sync, as long as every one of them
-/// starts in the same page of the file as the first. All but the last then
-/// lie within that page, so a crash cannot keep a later entry and lose an
-/// earlier one: opening the file refuses such a gap as damage, where a torn
-/// tail is only cut off. Syncing each entry alone never left one either.
-const sync_page_bytes = 4096;
+/// How many waiting writes are handled as one group, and up to how many bytes
+/// of entries. A tick, or anything else that is not a write, ends a group too.
+const max_group = 64;
+const max_group_bytes = 256 * 1024;
 
 // ---------------------------------------------------------------------------
 // Mailbox
@@ -358,15 +356,8 @@ const Origin = union(enum) {
     client: u64,
     /// An embedded host's append.
     local: *LocalCompletion,
-    /// An entry of an earlier term from the queue, whose writer may still be
-    /// waiting.
-    queue,
     /// A follower's forward; the broadcast is its answer.
     forward: u64,
-    /// The leader's live broadcast.
-    slot: u64,
-    /// A backfill page.
-    page: u64,
 };
 
 /// Signature checks done ahead of the fold, for data records that arrived
@@ -387,15 +378,17 @@ const Ahead = struct {
     control: [32]u8 = @splat(0),
 };
 
-/// An entry that is written, and whose sync and every message about it wait
-/// for the entries that arrived with it.
+/// A write that waits for the ones behind it. One of mine has its number but
+/// no signature yet.
+const Write = struct { en: entry.Entry, origin: Origin };
+
+/// A write of mine that is slotted while the sync of its slot, its broadcast
+/// and its ack wait for the ones behind it.
 const Staged = struct {
     id: entry.ScopedId,
     origin: Origin,
-    /// The frame to send once it is durable: the leader's broadcast in
-    /// `slots`, a follower's forward in `queued`. The leader keeps the entry
-    /// it is about to slot in the same shape. Empty when there is none.
-    body: []u8 = &.{},
+    /// The broadcast.
+    body: []const u8,
 };
 
 // ---------------------------------------------------------------------------
@@ -574,31 +567,23 @@ pub const ClusterNode = struct {
     /// act on, other than time passing (`nextTick`).
     stirred: bool = true,
     /// Set by the running loop, which ends every group it opens. Whoever
-    /// drives the handlers directly gets each entry synced on its own.
+    /// drives the handlers directly gets each write handled on its own.
     grouping: bool = false,
-    /// Slots written to `slots_journal`'s head segment and not yet synced,
-    /// starting in page `slots_page` of it. Nothing that was not durable
-    /// before leaves this member while any are here (`commit`).
+    /// Data entries that this leader has to slot, or this follower to queue
+    /// and forward, in the order they arrived: all for one journal, and all
+    /// mine or all forwarded to me. Nothing about them has left this member,
+    /// and nothing that arrived after them has been handled (`commit`).
+    writes: std.ArrayListUnmanaged(Write) = .empty,
+    writes_bytes: u64 = 0,
+    /// Of those, the ones in `slots_journal`'s head segment that share the
+    /// sync to come (`slotMine`).
     slots: std.ArrayListUnmanaged(Staged) = .empty,
     slots_journal: [16]u8 = @splat(0),
-    slots_page: u64 = 0,
-    /// Whether this member slotted them (and broadcasts them), or received
-    /// them; one group is all of one kind.
-    slots_mine: bool = false,
-    /// Writes that wait for the queue's sync, in the order they arrived: a
-    /// follower's own, to be forwarded after it, and the leader's, to be
-    /// slotted after it. Those the leader was forwarded are not in the queue,
-    /// but wait their turn.
-    queued: std.ArrayListUnmanaged(Staged) = .empty,
-    /// Where the first of them starts, as pages of the queue and of the
-    /// segment it will be slotted in, and where the next one will start there.
-    queued_page: u64 = 0,
-    segment_page: u64 = 0,
-    segment_at: u64 = 0,
-    /// Whether the queue held nothing before them.
-    queue_was_empty: bool = false,
-    /// Holds the frames of both lists. Emptied when they are, by the commit
-    /// that nobody else's commit is waiting on.
+    /// Entries of mine that are slotted here and answered, but that the queue
+    /// file still holds.
+    trims: std.ArrayListUnmanaged(entry.ScopedId) = .empty,
+    /// Holds what `writes` and `slots` point to. Emptied when they are, by
+    /// the commit that no other commit is waiting on.
     staging: std.heap.ArenaAllocator,
     committing: bool = false,
     ahead: Ahead = .{},
@@ -657,8 +642,9 @@ pub const ClusterNode = struct {
         var sit = self.seed_retry.keyIterator();
         while (sit.next()) |addr| self.allocator.free(addr.*);
         self.seed_retry.deinit(self.allocator);
+        self.writes.deinit(self.allocator);
         self.slots.deinit(self.allocator);
-        self.queued.deinit(self.allocator);
+        self.trims.deinit(self.allocator);
         self.staging.deinit();
         self.next_checkpoint_ms.deinit(self.allocator);
         self.last_scan_head.deinit(self.allocator);
@@ -794,7 +780,7 @@ pub const ClusterNode = struct {
     /// here on, and end the open group. `on` is false for the end alone.
     pub fn simGroup(self: *ClusterNode, on: bool) void {
         if (on) self.grouping = true;
-        _ = self.commit();
+        self.commit();
     }
 
     /// Backdates the last heartbeat heard from `member_id`, which is what a
@@ -1009,20 +995,21 @@ pub const ClusterNode = struct {
                 continue;
             }
             if (leads) {
-                self.slotData(&en, .queue, null) catch |err| {
+                _ = self.slotAndBroadcast(&en, false) catch |err| {
                     refused = true;
                     // The embedded host's completion and the wire client's
                     // ack are resolved on both outcomes, with the refusal on
                     // the error path — otherwise the host hangs (bug
                     // 2026-08-29-reforward-queue-loses-local-completion).
                     self.refusePending(en.scopedId(), clientRefusalName(err));
+                    continue;
                 };
+                self.completePendingFor(&en);
             } else {
                 self.sendForward(&en) catch continue;
             }
         }
         if (!leads) return;
-        if (!self.commit()) return; // what is not durable stays queued
         if (!refused) return self.node.queue.clear();
         var slotted = std.ArrayListUnmanaged(entry.ScopedId).empty;
         defer slotted.deinit(self.allocator);
@@ -1030,7 +1017,7 @@ pub const ClusterNode = struct {
             if (!self.entryKnown(en.journal, en.id())) continue;
             try slotted.append(self.allocator, en.scopedId());
         }
-        self.node.queue.removeAll(slotted.items) catch {};
+        self.node.queue.exchange(slotted.items, &.{}) catch {};
     }
 
     fn foldFor(self: *ClusterNode, journal_id: [16]u8) ?*chain.FoldState {
@@ -1074,10 +1061,10 @@ pub const ClusterNode = struct {
             const ev = self.mailbox.pop() orelse ev: {
                 if (self.mailbox.take(self.io)) continue;
                 // Nobody else is waiting to share the sync.
-                _ = self.commit();
+                self.commit();
                 break :ev self.mailbox.wait(self.io) catch return;
             };
-            if (!staysInGroup(ev)) _ = self.commit();
+            if (!staysInGroup(ev)) self.commit();
             switch (ev) {
                 .stop => return,
                 .tick => {
@@ -1434,7 +1421,8 @@ pub const ClusterNode = struct {
         if (!self.conns.contains(conn_id)) return;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const msg = message.decode(arena.allocator(), body) catch {
+        // `body` outlives this call, so the message can point into it.
+        const msg = message.decodeBorrowed(arena.allocator(), body) catch {
             // A malformed frame is a protocol violation: drop the connection.
             self.closeConn(conn_id);
             return;
@@ -1818,10 +1806,7 @@ pub const ClusterNode = struct {
                     true;
                 if (!dirty) continue;
                 try self.last_scan_head.put(self.allocator, jid, head);
-                const removed =
-                    self.node.checkpointRemovalSet(jid, head, @intCast(now)) catch continue;
-                const pending = removableBytes(removed, fold);
-                self.allocator.free(removed);
+                const pending = self.node.removableBytes(jid, @intCast(now)) catch continue;
                 emit = pending >= pending_cap;
             }
             if (!emit) continue;
@@ -1850,19 +1835,6 @@ pub const ClusterNode = struct {
         }
     }
 
-    /// The payload bytes a removal set would reclaim (PRD 0002
-    /// `checkpoint.pending_bytes`).
-    fn removableBytes(
-        removed: []const entry.Id,
-        fold: *const chain.FoldState,
-    ) u64 {
-        var total: u64 = 0;
-        for (removed) |id| {
-            if (fold.entries.get(id)) |info| total +|= info.payload_len;
-        }
-        return total;
-    }
-
     /// The connection to sync from: any connected member (the admitter
     /// first, but any member serves pages).
     fn syncPeerConn(self: *ClusterNode) ?u64 {
@@ -1886,7 +1858,7 @@ pub const ClusterNode = struct {
     }
 
     fn sendMessage(self: *ClusterNode, conn_id: u64, m: message.Message) !void {
-        _ = self.commit();
+        self.commit();
         const cs = self.conns.get(conn_id) orelse return error.NoConn;
         const len = message.encodedLen(m);
         // Room for any ack, request or hello; only pages are larger.
@@ -1973,7 +1945,7 @@ pub const ClusterNode = struct {
 
     /// Sends a page whose frame has been completed.
     fn sendPage(self: *ClusterNode, conn_id: u64, page: *const Page) !void {
-        _ = self.commit();
+        self.commit();
         const cs = self.conns.get(conn_id) orelse return error.NoConn;
         try cs.conn.send(self.io, page.body.items);
     }
@@ -2013,7 +1985,7 @@ pub const ClusterNode = struct {
     /// with EOF), and the reader's peer-gone notice destroys it — the loop
     /// never frees a conn its reader may still be using.
     fn closeConn(self: *ClusterNode, conn_id: u64) void {
-        _ = self.commit();
+        self.commit();
         self.stirred = true;
         const cs = self.conns.getPtr(conn_id) orelse return;
         if (cs.closing) return;
@@ -2453,291 +2425,243 @@ pub const ClusterNode = struct {
         ttl_ms: u64,
         origin: Origin,
     ) !void {
-        const en = try self.signedEntry(.data, jid, payload, ttl_ms);
         const q = self.node.queue;
-        try self.makeRoom(&en, true);
-        // What a refused write leaves there must not wait for a later commit.
+        var en = self.unsignedEntry(jid, payload, ttl_ms);
+        const size = queueSize(&en);
+        try self.makeRoom(jid, size, true);
+        // What a group before this one leaves in the queue is gone by now.
+        if (q.queued_bytes + size > q.max_bytes) return error.QueueFull;
         errdefer self.emptyStaging();
-        const body = try forwardFrame(self.staging.allocator(), &en);
-        {
-            const policy = q.fsync;
-            q.fsync = .never; // `commitQueued` does it
-            defer q.fsync = policy;
-            try q.append(&en);
-        }
+        // A host's own bytes stay where they are until it is answered.
+        if (origin != .local) en.payload = try self.staging.allocator().dupe(u8, payload);
         try self.noteBuilt(jid, en.author_seq);
-        self.queued.appendAssumeCapacity(.{ .id = en.scopedId(), .origin = origin, .body = body });
-        if (!self.grouping) _ = self.commit();
+        self.writes.appendAssumeCapacity(.{ .en = en, .origin = origin });
+        self.writes_bytes += size;
+        if (!self.grouping) self.commit();
     }
 
     /// Takes a follower's entry to be slotted in its turn.
-    fn queueForwarded(self: *ClusterNode, en: *const entry.Entry, conn_id: u64) !void {
-        try self.makeRoom(en, false);
-        const body = try forwardFrame(self.staging.allocator(), en);
-        self.queued.appendAssumeCapacity(.{
-            .id = en.scopedId(),
-            .origin = .{ .forward = conn_id },
-            .body = body,
-        });
-        if (!self.grouping) _ = self.commit();
+    fn writeForwarded(self: *ClusterNode, en: *const entry.Entry, conn_id: u64) !void {
+        const size = queueSize(en);
+        try self.makeRoom(en.journal, size, false);
+        var copy = en.*;
+        copy.payload = try self.staging.allocator().dupe(u8, en.payload);
+        self.writes.appendAssumeCapacity(.{ .en = copy, .origin = .{ .forward = conn_id } });
+        self.writes_bytes += size;
+        if (!self.grouping) self.commit();
     }
 
-    /// Ends the group in `queued` unless `en` can share its syncs: the
-    /// queue's, if `en` goes there, and the segment's. That also bounds what
-    /// the group holds to a page and one entry.
-    fn makeRoom(self: *ClusterNode, en: *const entry.Entry, in_queue: bool) !void {
-        const q = self.node.queue;
-        const queue_page = (queue.header_len + q.queued_bytes) / sync_page_bytes;
-        if (self.queued.items.len != 0) {
-            const same = (!in_queue or queue_page == self.queued_page) and
-                self.segment_at / sync_page_bytes == self.segment_page and
-                std.mem.eql(u8, &en.journal, &self.queued.items[0].id.journal);
-            if (!same) _ = self.commit();
-        }
-        try self.queued.ensureUnusedCapacity(self.allocator, 1);
-        if (self.queued.items.len == 0) {
-            const jd = self.node.store.journals.get(en.journal);
-            self.segment_at = segment.header_len + if (jd) |j| j.head_records_len else 0;
-            self.segment_page = self.segment_at / sync_page_bytes;
-            self.queue_was_empty = q.queued_bytes == 0;
-            // A forward ahead of the group's first own entry changes nothing
-            // about where that one lands.
-            self.queued_page = (queue.header_len + q.queued_bytes) / sync_page_bytes;
-        }
-        self.segment_at += segment.record_prefix_len + slot.encoded_len +
-            entry.header_len + en.payload.len;
-    }
-
-    /// Slots a data entry as the leader. Its sync, its broadcast and the
-    /// answer to `origin` are shared with whatever else is waiting. An error
-    /// means it was not slotted.
-    fn slotData(
+    fn unsignedEntry(
         self: *ClusterNode,
-        en: *const entry.Entry,
-        origin: Origin,
-        ready: ?struct { *const slot.Slot, bool },
-    ) !void {
-        if (!self.joinGroup(en.journal, true)) {
-            _ = try self.slotAndBroadcast(en, false);
-            self.answer(origin, en.scopedId(), true);
-            return;
+        journal_id: [16]u8,
+        payload: []const u8,
+        ttl_ms: u64,
+    ) entry.Entry {
+        return .{
+            .kind = .data,
+            .journal = journal_id,
+            .author = self.node.member_id,
+            .author_seq = self.nextAuthorSeq(journal_id),
+            .author_ts_ms = self.nowMs(),
+            .ttl_ms = ttl_ms,
+            .payload_hash = undefined, // both by `entry.sealMany`
+            .signature = undefined,
+            .payload_len = @intCast(payload.len),
+            .payload_omitted = false,
+            .payload = payload,
+        };
+    }
+
+    fn queueSize(en: *const entry.Entry) u64 {
+        return queue.record_prefix_len + entry.header_len + en.payload.len;
+    }
+
+    /// Ends the group in `writes` unless another write can join it.
+    fn makeRoom(self: *ClusterNode, journal_id: [16]u8, size: u64, mine: bool) !void {
+        const q = self.node.queue;
+        if (self.writes.items.len != 0) {
+            const first = &self.writes.items[0];
+            const joins = self.writes.items.len < max_group and
+                self.writes_bytes + size <= max_group_bytes and
+                mine == (first.origin != .forward) and
+                std.mem.eql(u8, &journal_id, &first.en.journal);
+            if (!joins) self.commit();
         }
-        try self.slots.ensureUnusedCapacity(self.allocator, 1);
-        const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
-        // A slot made ahead is this entry's as long as the one before it was
-        // not refused.
-        const sl, const checked = if (ready) |r|
-            if (std.mem.eql(u8, &r[0].prev_slot_hash, &fold.head_slot_hash))
-                .{ r[0].*, r[1] }
-            else
-                .{ try self.node.slotFor(fold, en), false }
-        else
-            .{ try self.node.slotFor(fold, en), false };
-        const body = try slotFrame(self.staging.allocator(), &sl, en, false);
-        try self.applyStaged(en.journal, &sl, en, body[slot_record_at..], checked);
-        self.slots.appendAssumeCapacity(.{ .id = en.scopedId(), .origin = origin, .body = body });
+        // Nothing is refused for the room that others only take for now.
+        if (mine and q.queued_bytes + self.writes_bytes + size > q.max_bytes) self.commit();
+        try self.writes.ensureUnusedCapacity(self.allocator, 1);
     }
 
     // -- group commit --------------------------------------------------------
 
-    /// Whether the next record of a data journal may share a sync with the
-    /// ones already waiting. Ends the group it cannot join. False when it has
-    /// to be written and synced on its own.
-    fn joinGroup(self: *ClusterNode, journal_id: [16]u8, mine: bool) bool {
-        const st = self.node.store;
-        const page = page: {
-            if (!self.grouping or st.fsync != .every) break :page null;
-            if (std.mem.eql(u8, &journal_id, &self.node.control.journal_id)) break :page null;
-            const jd = st.journals.get(journal_id) orelse break :page null;
-            // The append seals this segment and starts the next.
-            if (jd.head_records_len >= st.seal_threshold) break :page null;
-            break :page (segment.header_len + jd.head_records_len) / sync_page_bytes;
-        } orelse {
-            _ = self.commit();
-            return false;
-        };
-        if (self.slots.items.len != 0 and
-            (page != self.slots_page or mine != self.slots_mine or
-                !std.mem.eql(u8, &journal_id, &self.slots_journal)))
-        {
-            _ = self.commit();
-        }
-        self.slots_page = page;
-        self.slots_journal = journal_id;
-        self.slots_mine = mine;
-        return true;
-    }
-
-    /// `applyReplicated` for a record that `commit` syncs, and whose copy in
-    /// the queue `commit` removes after that sync.
-    fn applyStaged(
-        self: *ClusterNode,
-        journal_id: [16]u8,
-        sl: *const slot.Slot,
-        en: *const entry.Entry,
-        record: []const u8,
-        checked: bool,
-    ) !void {
-        self.node.store.fsync = .batched;
-        self.node.checked = checked;
-        const kept = self.node.keep_queued;
-        self.node.keep_queued = true;
-        defer {
-            self.node.store.fsync = .every;
-            self.node.keep_queued = kept;
-            self.node.checked = false;
-        }
-        try self.node.applyReplicated(journal_id, sl, en, false, record);
-    }
-
-    /// Makes everything staged durable, then sends what waited for that, in
-    /// the order it was written. False when a sync failed; the entries'
-    /// origins then get the answer a failed write gives them.
-    fn commit(self: *ClusterNode) bool {
-        if (self.slots.items.len == 0 and self.queued.items.len == 0) return true;
+    /// Handles the writes that wait, and says so to whoever waits for them.
+    /// Afterwards nothing is open: all that this member has said it holds is
+    /// as durable as `storage.fsync` makes it.
+    fn commit(self: *ClusterNode) void {
+        if (self.writes.items.len + self.slots.items.len + self.trims.items.len == 0) return;
         const outermost = !self.committing;
         self.committing = true;
-        const slots_ok = self.commitSlots();
-        const queued_ok = self.queued.items.len == 0 or self.commitQueued();
+        self.commitSlots();
+        if (self.writes.items.len != 0) {
+            const group = self.writes;
+            self.writes = .empty;
+            self.writes_bytes = 0;
+            if (group.items[0].origin == .forward)
+                self.slotAll(group.items, false)
+            else
+                self.commitMine(group.items);
+            // `redo` may have started a list of its own.
+            self.writes.deinit(self.allocator);
+            self.writes = group;
+            self.writes.clearRetainingCapacity();
+        }
+        if (self.trims.items.len != 0) {
+            self.node.queue.exchange(self.trims.items, &.{}) catch {};
+            self.trims.clearRetainingCapacity();
+        }
         if (outermost) self.committing = false;
         self.emptyStaging();
-        return slots_ok and queued_ok;
     }
 
     fn emptyStaging(self: *ClusterNode) void {
-        if (self.committing or self.slots.items.len + self.queued.items.len != 0) return;
+        if (self.committing or self.slots.items.len + self.writes.items.len != 0) return;
         _ = self.staging.reset(.{ .retain_with_limit = 64 * 1024 });
     }
 
-    fn commitSlots(self: *ClusterNode) bool {
-        if (self.slots.items.len == 0) return true;
-        var group = self.takeGroup(&self.slots);
-        defer self.returnGroup(&self.slots, &group);
-        var rest = group.items;
-        while (rest.len != 0) : (rest = rest[1..]) {
-            self.node.store.syncHead(self.slots_journal) catch {
-                // The first one's own sync failed, as far as anyone could
-                // tell. The next one gets a sync of its own, as it always did.
-                self.answer(rest[0].origin, rest[0].id, false);
-                continue;
-            };
-            self.trimQueue(rest);
-            if (self.slots_mine) self.broadcastGroup(rest);
-            for (rest) |item| self.answer(item.origin, item.id, true);
-            break;
-        }
-        return rest.len == group.items.len;
-    }
-
-    fn commitQueued(self: *ClusterNode) bool {
-        var group = self.takeGroup(&self.queued);
-        defer self.returnGroup(&self.queued, &group);
-        const q = self.node.queue;
-        if (q.fsync != .never) for (group.items, 0..) |item, i| {
-            if (item.origin == .forward) continue;
-            q.file.sync(self.io) catch {
-                self.writeSingly(group.items, i);
-                return false;
-            };
-            break;
-        };
-        if (self.isLeader()) {
-            self.slotGroup(group.items);
-            return self.commitSlots();
-        }
-        // With no leader reachable, or a send that fails, the entries stay
-        // queued; `reforwardQueue` sends them once a leader exists.
-        if (self.leaderConnId()) |lid| if (self.conns.get(lid)) |cs| {
-            self.sendGroup(cs.conn, group.items);
-        };
-        for (group.items) |item| switch (item.origin) {
-            .client => |conn_id| self.pending_clients.put(self.allocator, item.id, conn_id) catch
-                self.closeConn(conn_id),
-            .local => |completion| self.pending_locals.put(
-                self.allocator,
-                item.id,
-                completion,
-            ) catch completeLocal(completion, self.io, undefined, "internal"),
-            else => unreachable, // a follower queues only its own entries
-        };
-        return true;
-    }
-
-    /// Carries on after the queue's sync has failed as if no write had shared
-    /// it. It was the sync of `group[failed]`, the first one in the queue: that
-    /// one is refused, though it stays in the file, and its number is not used
-    /// up. What comes after it is written again, one at a time.
-    fn writeSingly(self: *ClusterNode, group: []const Staged, failed: usize) void {
+    /// My own writes: sign them, make them durable in the queue, then slot
+    /// them as the leader, or forward them to it.
+    fn commitMine(self: *ClusterNode, group: []Write) void {
+        const was_empty = self.node.queue.queued_bytes == 0;
+        const queued, const failure, const whole = self.queueAll(group);
+        if (self.isLeader())
+            self.slotAll(group[0..queued], was_empty and whole)
+        else
+            self.forwardAll(group[0..queued]);
+        const err = failure orelse return;
+        // The first one that is not in the queue is refused, and its number is
+        // not used up. The ones behind it are written again one at a time, as
+        // if they had only arrived now.
+        const failed = &group[queued];
+        self.my_seq.putAssumeCapacity(failed.en.journal, failed.en.author_seq);
         const grouping = self.grouping;
         self.grouping = false;
         defer self.grouping = grouping;
-        const q = self.node.queue;
-        var behind: u64 = 0;
-        for (group[failed + 1 ..]) |item| {
-            if (item.origin != .forward) behind += queue.record_prefix_len + item.body.len - 6;
-        }
-        q.file.setLength(self.io, queue.header_len + q.queued_bytes - behind) catch {};
-        q.queued_bytes -= behind;
-        const first = group[failed].id;
-        self.my_seq.putAssumeCapacity(first.journal, first.id.author_seq);
-        for (group, 0..) |item, i| {
-            if (i == failed) {
-                self.answer(item.origin, item.id, false);
-                continue;
-            }
-            const en = entry.decode(item.body[6..]) catch unreachable;
-            const written = if (item.origin == .forward)
-                self.slotData(&en, item.origin, null)
-            else
-                self.writeOwn(en.journal, en.payload, en.ttl_ms, item.origin);
-            written catch |err| self.refuseWrite(item.origin, clientRefusalName(err));
+        self.refuseWrite(failed.origin, clientRefusalName(err));
+        for (group[queued + 1 ..]) |*w| {
+            self.writeOwn(w.en.journal, w.en.payload, w.en.ttl_ms, w.origin) catch |e|
+                self.refuseWrite(w.origin, clientRefusalName(e));
         }
     }
 
-    /// Slots the leader's waiting writes, in the order they arrived. The slots
-    /// are made and every signature is checked for all of them first, a batch
+    /// Signs a group and makes it durable in the queue. Returns how many are,
+    /// why the next one is not, and whether they went there as one, which also
+    /// makes the queue file's own name durable.
+    fn queueAll(self: *ClusterNode, group: []Write) struct { usize, ?anyerror, bool } {
+        const q = self.node.queue;
+        var entries: [max_group]entry.Entry = undefined;
+        const all = entries[0..group.len];
+        for (all, group) |*en, *w| en.* = w.en;
+        const key = self.node.key() catch |err| return .{ 0, err, false };
+        entry.sealMany(key, all) catch |err| return .{ 0, err, false };
+        for (all, group) |*en, *w| w.en = en.*;
+        // Several records written before one sync may survive a power loss
+        // with a hole in front of them, and the queue then refuses to open. So
+        // each has a sync of its own - or all go into a new file that takes
+        // the old one's place whole, which costs two however many there are.
+        if (q.fsync != .never and all.len > 1 and q.queued_bytes <= 64 * 1024) {
+            if (q.exchange(self.trims.items, all)) {
+                self.trims.clearRetainingCapacity();
+                return .{ all.len, null, true };
+            } else |err| if (err == error.NotDurable) {
+                // A sync that fails refuses the first write that meets it,
+                // and leaves that one in the file.
+                const policy = q.fsync;
+                q.fsync = .never;
+                defer q.fsync = policy;
+                q.append(&all[0]) catch |e| return .{ 0, e, false };
+                return .{ 0, err, false };
+            }
+            // Otherwise it was only this way of writing them that failed.
+        }
+        for (all, 0..) |*en, i| q.append(en) catch |err| return .{ i, err, false };
+        return .{ all.len, null, false };
+    }
+
+    /// Forwards entries that are durable in the queue. With no leader
+    /// reachable, or a send that fails, they stay there; `reforwardQueue`
+    /// sends them once a leader exists.
+    fn forwardAll(self: *ClusterNode, group: []const Write) void {
+        if (self.leaderConnId()) |lid| if (self.conns.get(lid)) |cs| {
+            var bodies: [max_group][]const u8 = undefined;
+            const arena = self.staging.allocator();
+            const n = for (group, 0..) |*w, i| {
+                bodies[i] = forwardFrame(arena, &w.en) catch break i;
+            } else group.len;
+            if (n != 0) cs.conn.sendAll(self.io, bodies[0..n]) catch {};
+        };
+        for (group) |*w| {
+            const id = w.en.scopedId();
+            switch (w.origin) {
+                .client => |conn_id| self.pending_clients.put(self.allocator, id, conn_id) catch
+                    self.closeConn(conn_id),
+                .local => |completion| self.pending_locals.put(
+                    self.allocator,
+                    id,
+                    completion,
+                ) catch completeLocal(completion, self.io, undefined, "internal"),
+                .forward => unreachable, // `commit` slots those
+            }
+        }
+    }
+
+    /// Slots entries as the leader, in the order they arrived. The slots are
+    /// made and every signature is checked for all of them first, a batch
     /// costing far less than as many single checks. What a batch does not
     /// accept is checked again at its turn, and so is refused as it always
     /// was; after a refusal the rest get slots that chain on without it.
-    fn slotGroup(self: *ClusterNode, group: []const Staged) void {
-        const max = 32;
-        var entries: [max]entry.Entry = undefined;
-        var records: [max]segment.Record = undefined;
-        var ok: [max]bool = @splat(false);
-        for (group, 0..) |item, i| {
-            // Encoded by `forwardFrame` from an entry that decoded.
-            const en = entry.decode(item.body[6..]) catch unreachable;
-            if (i < max) entries[i] = en;
+    ///
+    /// `alone` says that they are mine, all that the queue holds, and durable
+    /// there. Then
+    /// they share one sync of the segment. Until it returns, a power loss can
+    /// leave any part of what was written, also behind a hole; the open cuts
+    /// at the hole, because the queue has all of it (`Store.queueCovers`), and
+    /// `reforwardQueue` slots the rest again. Any other record would be gone,
+    /// or taken for damage, so it is synced before the next one is written.
+    fn slotAll(self: *ClusterNode, group: []const Write, alone: bool) void {
+        if (group.len == 0) return;
+        var records: [max_group]segment.Record = undefined;
+        var ok: [max_group]bool = @splat(false);
+        const ready = group.len > 1 and self.slotAhead(group, records[0..group.len], &ok);
+        var share = alone and group.len > 1 and self.grouping and
+            self.node.store.fsync == .every;
+        for (group, 0..) |*w, i| {
+            const made = if (ready) &records[i].slot else null;
+            self.slotOne(&w.en, w.origin, made, ok[i], share) catch |err| {
+                // It stays in the queue, which from here on holds more than
+                // the slots to come.
+                share = false;
+                self.refuseWrite(w.origin, clientRefusalName(err));
+            };
         }
-        const ready = if (group.len > 1 and group.len <= max)
-            self.slotAhead(entries[0..group.len], records[0..group.len], &ok)
-        else
-            false;
-        for (group, 0..) |item, i| {
-            const en = entry.decode(item.body[6..]) catch unreachable;
-            self.slotData(
-                &en,
-                item.origin,
-                if (ready) .{ &records[i].slot, ok[i] } else null,
-            ) catch |err| self.refuseWrite(item.origin, clientRefusalName(err));
-        }
+        self.commitSlots();
     }
 
-    /// Fills in the slots `entries` get if none is refused, and checks them.
+    /// Fills in the slots a group gets if none of it is refused, and checks
+    /// them.
     fn slotAhead(
         self: *ClusterNode,
-        entries: []const entry.Entry,
+        group: []const Write,
         records: []segment.Record,
         ok: []bool,
     ) bool {
-        const fold = self.foldFor(entries[0].journal) orelse return false;
+        const fold = self.foldFor(group[0].en.journal) orelse return false;
         const number = self.epochNumber();
         var last_ts = fold.last_slot_ts_ms;
         var prev_hash = fold.head_slot_hash;
         var seq: u64 = if (fold.head) |h| if (h.epoch == number) h.seq + 1 else 1 else 1;
-        for (entries, records) |*en, *rec| {
-            const sl = self.reslot(en, prev_hash, seq, last_ts) catch return false;
-            rec.* = .{ .slot = sl, .entry = en.*, .next_offset = 0 };
+        for (group, records) |*w, *rec| {
+            const sl = self.reslot(&w.en, prev_hash, seq, last_ts) catch return false;
+            rec.* = .{ .slot = sl, .entry = w.en, .next_offset = 0 };
             prev_hash = slot.slotHash(&sl);
             last_ts = sl.slot_ts_ms;
             seq += 1;
@@ -2746,71 +2670,91 @@ pub const ClusterNode = struct {
         return true;
     }
 
-    /// Empties `list` for the answers to be sent under: sending commits what
-    /// is staged, and this group no longer is.
-    fn takeGroup(
-        _: *ClusterNode,
-        list: *std.ArrayListUnmanaged(Staged),
-    ) std.ArrayListUnmanaged(Staged) {
-        defer list.* = .empty;
-        return list.*;
-    }
-
-    fn returnGroup(
+    /// Slots one entry, and answers `origin` once it is durable: now, or with
+    /// the others in `slots` when it shares their sync. An error means it was
+    /// not slotted.
+    fn slotOne(
         self: *ClusterNode,
-        list: *std.ArrayListUnmanaged(Staged),
-        group: *std.ArrayListUnmanaged(Staged),
-    ) void {
-        group.clearRetainingCapacity();
-        // `writeSingly` stages into the list while its group is out.
-        if (list.capacity != 0) list.deinit(self.allocator);
-        list.* = group.*;
-    }
-
-    fn broadcastGroup(self: *ClusterNode, group: []const Staged) void {
-        var it = self.conns.valueIterator();
-        while (it.next()) |cs| {
-            if (cs.member_id != null) self.sendGroup(cs.conn, group);
-        }
-    }
-
-    fn sendGroup(self: *ClusterNode, conn: net.transport.Conn, group: []const Staged) void {
-        var bodies: [16][]const u8 = undefined;
-        var rest = group;
-        while (rest.len != 0) {
-            const n = @min(rest.len, bodies.len);
-            for (rest[0..n], bodies[0..n]) |item, *body| body.* = item.body;
-            conn.sendAll(self.io, bodies[0..n]) catch return;
-            rest = rest[n..];
-        }
-    }
-
-    /// Drops entries of mine from the queue now that their slots are durable.
-    fn trimQueue(self: *ClusterNode, group: []const Staged) void {
-        const q = self.node.queue;
-        if (q.queued_bytes == 0) return;
-        var ids: [32]entry.ScopedId = undefined;
-        var n: usize = 0;
-        var bytes: u64 = 0;
-        for (group) |item| {
-            // Those of an earlier term are dropped as a whole.
-            if (item.origin == .queue) return;
-            if (!std.mem.eql(u8, &item.id.id.author, &self.node.member_id)) continue;
-            if (n == ids.len) {
-                q.removeAll(&ids) catch {};
-                n = 0;
+        en: *const entry.Entry,
+        origin: Origin,
+        made: ?*const slot.Slot,
+        checked: bool,
+        share: bool,
+    ) !void {
+        const st = self.node.store;
+        const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
+        const jd = st.journals.get(en.journal) orelse return error.UnknownJournal;
+        // An append to a full segment seals it and starts the next.
+        const shares = share and jd.head_records_len < st.seal_threshold;
+        if (!shares) self.commitSlots();
+        try self.slots.ensureUnusedCapacity(self.allocator, 1);
+        // A slot made ahead is this entry's as long as the one before it was
+        // not refused.
+        const ready = made != null and
+            std.mem.eql(u8, &made.?.prev_slot_hash, &fold.head_slot_hash);
+        const sl = if (ready) made.?.* else try self.node.slotFor(fold, en);
+        const body = try slotFrame(self.staging.allocator(), &sl, en, false);
+        {
+            const policy = st.fsync;
+            if (shares) st.fsync = .batched; // `commitSlots` does it
+            self.node.keep_queued = shares;
+            self.node.checked = ready and checked;
+            self.node.slotting = true;
+            defer {
+                st.fsync = policy;
+                self.node.keep_queued = false;
+                self.node.checked = false;
+                self.node.slotting = false;
             }
-            ids[n] = item.id;
-            n += 1;
-            const slotted = item.body.len -| (slot_record_at + slot.encoded_len);
-            bytes += switch (item.origin) {
-                .client, .local => slotted, // the queue's record is that much
-                else => 0,
-            };
+            try self.node.applyReplicated(en.journal, &sl, en, false, body[slot_record_at..]);
         }
-        // The usual end of the leader's own group: it is all there is.
-        if (self.queue_was_empty and bytes == q.queued_bytes) return q.clear() catch {};
-        q.removeAll(ids[0..n]) catch {};
+        const id = en.scopedId();
+        if (shares) {
+            self.slots_journal = en.journal;
+            self.slots.appendAssumeCapacity(.{ .id = id, .origin = origin, .body = body });
+        } else {
+            self.broadcast(&.{body});
+            self.answer(origin, id);
+        }
+    }
+
+    /// Syncs the slots that share a sync, then drops their entries from the
+    /// queue, broadcasts them and answers their writers.
+    fn commitSlots(self: *ClusterNode) void {
+        if (self.slots.items.len == 0) return;
+        var group = self.slots;
+        self.slots = .empty;
+        defer {
+            group.clearRetainingCapacity();
+            self.slots.deinit(self.allocator);
+            self.slots = group;
+        }
+        var rest = group.items;
+        while (rest.len != 0) : (rest = rest[1..]) {
+            self.node.store.syncHead(self.slots_journal) catch {
+                // The first one's own sync failed, as far as anyone could
+                // tell. The next one gets a sync of its own, as it always did.
+                self.refuseWrite(rest[0].origin, "failed");
+                continue;
+            };
+            self.dropQueued(rest);
+            var bodies: [max_group][]const u8 = undefined;
+            for (rest, bodies[0..rest.len]) |item, *body| body.* = item.body;
+            self.broadcast(bodies[0..rest.len]);
+            for (rest) |item| self.answer(item.origin, item.id);
+            return;
+        }
+    }
+
+    /// Drops entries from the queue, which held nothing but their group.
+    fn dropQueued(self: *ClusterNode, group: []const Staged) void {
+        const q = self.node.queue;
+        var bytes: u64 = 0;
+        for (group) |item| bytes += item.body.len - slot_record_at - slot.encoded_len;
+        if (bytes == q.queued_bytes) return q.clear() catch {};
+        var ids: [max_group]entry.ScopedId = undefined;
+        for (group, ids[0..group.len]) |item, *id| id.* = item.id;
+        q.exchange(ids[0..group.len], &.{}) catch {};
     }
 
     /// Tells whoever wrote an entry why it was not slotted.
@@ -2820,29 +2764,16 @@ pub const ClusterNode = struct {
                 self.closeConn(conn_id),
             .local => |completion| completeLocal(completion, self.io, undefined, refusal),
             .forward => |conn_id| self.closeConn(conn_id),
-            .queue, .slot, .page => unreachable, // their callers answer
         }
     }
 
-    /// Tells whoever wrote an entry what became of it.
-    fn answer(self: *ClusterNode, origin: Origin, id: entry.ScopedId, ok: bool) void {
+    /// Tells whoever wrote an entry that it is slotted and durable. A
+    /// follower's forward is answered by the broadcast.
+    fn answer(self: *ClusterNode, origin: Origin, id: entry.ScopedId) void {
         switch (origin) {
-            .client => |conn_id| if (ok)
-                self.ackClient(conn_id, id, "") catch self.closeConn(conn_id)
-            else
-                self.refuseWrite(origin, "failed"),
-            .local => |completion| if (ok)
-                completeLocal(completion, self.io, id.id, "")
-            else
-                self.refuseWrite(origin, "failed"),
-            .queue => if (ok) self.completePending(id) else self.refusePending(id, "failed"),
-            .forward => if (!ok) self.refuseWrite(origin, "failed"),
-            .slot, .page => |conn_id| {
-                if (ok) return self.completePending(id);
-                // The fold is ahead of the disk; see `onSlot`.
-                if (origin == .slot) self.fatal();
-                self.closeConn(conn_id);
-            },
+            .client => |conn_id| self.ackClient(conn_id, id, "") catch self.closeConn(conn_id),
+            .local => |completion| completeLocal(completion, self.io, id.id, ""),
+            .forward => {},
         }
     }
 
@@ -3015,16 +2946,16 @@ pub const ClusterNode = struct {
             if (self.entryKnown(en.journal, en.id())) return; // already slotted
             // One that is still waiting for its turn may be this very entry,
             // and one of mine may take the number of one that is.
-            const waits = for (self.queued.items) |item| {
-                if (std.meta.eql(item.id, en.scopedId())) break true;
+            const waits = for (self.writes.items) |*w| {
+                if (std.meta.eql(w.en.scopedId(), en.scopedId())) break true;
             } else false;
             const mine = std.mem.eql(u8, &en.author, &self.node.member_id);
             if (waits or mine) {
-                _ = self.commit();
+                self.commit();
                 if (self.entryKnown(en.journal, en.id())) return;
             }
-            try self.queueForwarded(&en, conn_id);
-            if (mine) _ = self.commit();
+            try self.writeForwarded(&en, conn_id);
+            if (mine) self.commit();
         } else if (self.leaderConnId()) |lid| {
             try self.sendMessage(lid, .{ .forward = f });
         }
@@ -3078,7 +3009,7 @@ pub const ClusterNode = struct {
             .signature = undefined,
             .payload = payload,
         };
-        en.signature = (try entry.sign(self.node.keypair, &en)).toBytes();
+        en.signature = (try entry.signWith(try self.node.key(), &en)).toBytes();
         return en;
     }
 
@@ -3092,7 +3023,7 @@ pub const ClusterNode = struct {
         en: *const entry.Entry,
         reslotted: bool,
     ) !slot.Slot {
-        _ = self.commit();
+        self.commit();
         const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
         const sl = try self.node.slotFor(fold, en);
         // Branch facts use the pre-apply epoch number: the fold's epoch
@@ -3102,6 +3033,8 @@ pub const ClusterNode = struct {
         const prev_epoch_number = if (self.node.control.epoch) |ep| ep.number else 0;
         const body = try slotFrame(self.allocator, &sl, en, reslotted);
         defer self.allocator.free(body);
+        self.node.slotting = true;
+        defer self.node.slotting = false;
         try self.node.applyReplicated(en.journal, &sl, en, reslotted, body[slot_record_at..]);
         self.stirred = true;
         if (en.kind == .epoch) {
@@ -3192,13 +3125,15 @@ pub const ClusterNode = struct {
             .leader = self.node.member_id,
             .signature = undefined,
         };
-        sl.signature = (try slot.sign(self.node.keypair, &sl)).toBytes();
+        sl.signature = (try slot.signWith(try self.node.key(), &sl)).toBytes();
         const prev_head = self.node.control.head;
         // Encode once for the store write and the broadcast, as in
         // `slotAndBroadcast`.
         const body = try slotFrame(self.allocator, &sl, &en, false);
         defer self.allocator.free(body);
         const record = body[slot_record_at..];
+        self.node.slotting = true;
+        defer self.node.slotting = false;
         try self.node.applyReplicated(fold.journal_id, &sl, &en, false, record);
         self.branch_start = sl.position();
         self.common_tail = prev_head;
@@ -3340,19 +3275,20 @@ pub const ClusterNode = struct {
             if (self.node.control.epoch) |ep| prev_epoch_number = ep.number;
         }
 
-        // The leader's records that are already here share one sync, and an
-        // ack to a client of mine waits for it.
         // What this member still has to slot arrived first.
-        if (self.queued.items.len != 0 and self.isLeader()) _ = self.commit();
-        const staged = en.kind == .data and !m.reslotted and m.record.len != 0 and
-            self.joinGroup(jid, false);
-        if (staged) {
-            try self.slots.ensureUnusedCapacity(self.allocator, 1);
-        } else _ = self.commit();
-        const applied = if (staged)
-            self.applyStaged(jid, &m.sl, &en, m.record, self.slot_checked)
-        else
-            self.node.applyReplicated(jid, &m.sl, &en, m.reslotted, m.record);
+        if (self.writes.items.len != 0 and self.isLeader()) self.commit();
+        const applied = applied: {
+            const live = en.kind == .data and !m.reslotted;
+            self.node.checked = live and self.slot_checked;
+            // Rewriting the queue for each entry of mine costs a sync of its
+            // own; `commit` drops the ones of a burst together.
+            self.node.keep_queued = live and self.grouping;
+            defer {
+                self.node.checked = false;
+                self.node.keep_queued = false;
+            }
+            break :applied self.node.applyReplicated(jid, &m.sl, &en, m.reslotted, m.record);
+        };
         applied catch |err| switch (err) {
             error.BadPrevHash => {
                 // The peer's chain does not chain to mine: a healed
@@ -3399,10 +3335,11 @@ pub const ClusterNode = struct {
                 return e;
             },
         };
-        if (staged) {
-            const origin: Origin = .{ .slot = conn_id };
-            self.slots.appendAssumeCapacity(.{ .id = en.scopedId(), .origin = origin });
-            return;
+        if (self.grouping and en.kind == .data and !m.reslotted and
+            std.mem.eql(u8, &en.author, &self.node.member_id))
+        {
+            self.trims.append(self.allocator, en.scopedId()) catch
+                self.node.queue.remove(jid, en.id()) catch {};
         }
         // Branch facts only move for a *live* epoch (a new term); a
         // re-slotted epoch from a merge broadcast must not move them (the
@@ -3450,10 +3387,6 @@ pub const ClusterNode = struct {
         if (self.pending_locals.fetchRemove(id)) |kv| {
             completeLocal(kv.value, self.io, id.id, "");
         }
-    }
-
-    fn closing(self: *ClusterNode, conn_id: u64) bool {
-        return if (self.conns.getPtr(conn_id)) |cs| cs.closing else false;
     }
 
     fn isSyncing(self: *const ClusterNode) bool {
@@ -3696,25 +3629,12 @@ pub const ClusterNode = struct {
             const raw = p.records[off .. off + rec.next_offset];
             const prev_control_head = self.node.control.head;
             const prev_epoch_number = if (self.node.control.epoch) |ep| ep.number else 0;
-            // Most of a page is entries that can share their syncs.
-            const staged = e.kind == .data and self.joinGroup(p.journal_id, false);
-            if (!staged) _ = self.commit();
-            if (self.closing(conn_id)) return; // that sync failed
-            const applied = if (staged) applied: {
-                self.slots.ensureUnusedCapacity(self.allocator, 1) catch |err|
-                    break :applied err;
-                break :applied self.applyStaged(p.journal_id, &rec.slot, &e, raw, checked);
-            } else self.node.applyReplicated(p.journal_id, &rec.slot, &e, false, raw);
-            applied catch {
+            self.node.checked = checked and e.kind == .data;
+            defer self.node.checked = false;
+            self.node.applyReplicated(p.journal_id, &rec.slot, &e, false, raw) catch {
                 self.closeConn(conn_id);
                 return;
             };
-            if (staged) {
-                const origin: Origin = .{ .page = conn_id };
-                self.slots.appendAssumeCapacity(.{ .id = e.scopedId(), .origin = origin });
-                off += rec.next_offset;
-                continue;
-            }
             if (e.kind == .epoch and
                 std.mem.eql(u8, &p.journal_id, &self.node.control.journal_id))
             {
@@ -3731,7 +3651,6 @@ pub const ClusterNode = struct {
             self.completePendingFor(&e);
             off += rec.next_offset;
         }
-        if (!self.commit() or self.closing(conn_id)) return;
         const full = p.records.len >= provisional_page_bytes / 2;
         if (!self.isSyncing()) {
             const after = self.headFor(p.journal_id);
@@ -3812,7 +3731,7 @@ pub const ClusterNode = struct {
         sl: *const slot.Slot,
         record: []const u8,
     ) !bool {
-        _ = self.commit();
+        self.commit();
         const fold = self.foldFor(journal_id) orelse return error.UnknownJournal;
         if (slot.Position.order(sl.position(), self.headFor(journal_id)) != .gt) return true;
         if (!std.mem.eql(u8, &sl.prev_slot_hash, &self.headHashFor(journal_id))) return false;
@@ -4359,7 +4278,7 @@ pub const ClusterNode = struct {
             .leader = self.node.member_id,
             .signature = undefined,
         };
-        sl.signature = (try slot.sign(self.node.keypair, &sl)).toBytes();
+        sl.signature = (try slot.signWith(try self.node.key(), &sl)).toBytes();
         return sl;
     }
 
@@ -8644,14 +8563,12 @@ test "two journals' appends by one author do not share a pending-completion key"
 /// `tio`, watching what the segment and queue files hold that is not synced.
 const SyncIo = struct {
     var vtable: std.Io.VTable = undefined;
-    var unsynced: std.AutoArrayHashMapUnmanaged(std.Io.File.Handle, u64) = .empty;
+    /// The bytes of each file written since its last sync.
+    var unsynced: std.AutoArrayHashMapUnmanaged(std.Io.File.Handle, [2]u64) = .empty;
     var syncs: usize = 0;
     /// How many more syncs succeed, and how many fail after them.
     var passing: usize = std.math.maxInt(usize);
     var failing: usize = std.math.maxInt(usize);
-    /// A write that a crash could keep without an earlier unsynced one.
-    var gap = false;
-    var rewriting: ?std.Io.File.Handle = null;
     /// A frame left while something it may speak of was not synced.
     var early = false;
 
@@ -8664,7 +8581,6 @@ const SyncIo = struct {
         syncs = 0;
         passing = std.math.maxInt(usize);
         failing = std.math.maxInt(usize);
-        gap = false;
         early = false;
         return .{ .userdata = tio.userdata, .vtable = &vtable };
     }
@@ -8687,16 +8603,12 @@ const SyncIo = struct {
         splat: usize,
         offset: u64,
     ) std.Io.File.WritePositionalError!usize {
-        // `Queue.remove` rewrites the file and leaves it unsynced: losing that
-        // brings back an entry that is recognised as slotted. A rewrite starts
-        // with the header.
-        const rewrite = offset == 0 or (offset == queue.header_len and rewriting == file.handle);
-        rewriting = if (offset == 0) file.handle else null;
-        if (rewrite) return tio.vtable.fileWritePositional(ctx, file, header, data, splat, offset);
+        const n = try tio.vtable.fileWritePositional(ctx, file, header, data, splat, offset);
         const at = unsynced.getOrPut(test_alloc, file.handle) catch @panic("OOM");
-        if (!at.found_existing) at.value_ptr.* = offset / sync_page_bytes;
-        if (offset / sync_page_bytes != at.value_ptr.*) gap = true;
-        return tio.vtable.fileWritePositional(ctx, file, header, data, splat, offset);
+        if (!at.found_existing) at.value_ptr.* = .{ offset, offset };
+        at.value_ptr.*[0] = @min(at.value_ptr.*[0], offset);
+        at.value_ptr.*[1] = @max(at.value_ptr.*[1], offset + n);
+        return n;
     }
 
     fn sync(ctx: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
@@ -8829,13 +8741,13 @@ test "entries that share a sync are the entries that were written one at a time"
             for (&n.wires) |*wire| sent -%= wire.frames.items.len;
             // Whatever left just now left after a sync of what came before.
             try std.testing.expectEqual(0, n.cn.slots.items.len);
-            if (sent != 0) try std.testing.expect(n.cn.queued.items.len <= 1);
-            if (n.cn.queued.items.len == 0) try std.testing.expectEqual(0, SyncIo.unsynced.count());
+            if (sent != 0) try std.testing.expect(n.cn.writes.items.len <= 1);
+            if (n.cn.writes.items.len == 0) try std.testing.expectEqual(0, SyncIo.unsynced.count());
             // The loop ends a group whenever nobody else is waiting.
-            if (random.uintLessThan(u8, 12) == 0) try std.testing.expect(n.cn.commit());
+            if (random.uintLessThan(u8, 12) == 0) n.cn.commit();
         }
-        try std.testing.expect(n.cn.commit());
-        try std.testing.expect(!SyncIo.gap and !SyncIo.early);
+        n.cn.commit();
+        try std.testing.expect(!SyncIo.early);
         try std.testing.expectEqual(0, SyncIo.unsynced.count());
         try std.testing.expectEqual(0, n.node.queue.queued_bytes);
         count.* = SyncIo.syncs;
@@ -8867,9 +8779,9 @@ test "a group whose sync fails acks nothing and broadcasts nothing" {
         for (0..3) |_| {
             try n.cn.onAppend(1, .{ .journal = "main", .payload = "x", .ttl_ms = 0 });
         }
-        try std.testing.expectEqual(3, n.cn.queued.items.len);
+        try std.testing.expectEqual(3, n.cn.writes.items.len);
         SyncIo.passing = passing;
-        try std.testing.expect(!n.cn.commit());
+        n.cn.commit();
         SyncIo.passing = std.math.maxInt(usize);
         // None is lost either: the queue still has them, as it had the one.
         try std.testing.expect(n.node.queue.queued_bytes != 0);
@@ -8952,7 +8864,7 @@ test "records checked in a batch fold like records checked alone, and a forged o
                     .next = sync.sync_page.next,
                     .records = records,
                 });
-                try std.testing.expectEqual(forged != null, b.cn.closing(Leader.member));
+                try std.testing.expectEqual(forged != null, b.cn.simConnClosing(Leader.member));
             }
             const kept = forged orelse count;
             const head: slot.Position = .{ .epoch = 1, .seq = kept };
@@ -8963,9 +8875,9 @@ test "records checked in a batch fold like records checked alone, and a forged o
             defer test_alloc.free(got);
             try std.testing.expect(std.mem.startsWith(u8, want, got));
             if (forged == null) try std.testing.expectEqual(want.len, got.len);
-            // About eight of these records start in a page.
-            try std.testing.expect(SyncIo.syncs <= kept / 4 + 1);
-            try std.testing.expect(!SyncIo.gap and !SyncIo.early);
+            // Nothing but this member's own queue could fill a hole.
+            try std.testing.expectEqual(kept, SyncIo.syncs);
+            try std.testing.expect(!SyncIo.early);
         }
     }
 }
@@ -9040,7 +8952,7 @@ test "a leader's burst through the loop leaves what its events leave one at a ti
         count.* = SyncIo.syncs;
     }
     try std.testing.expect(syncs[1] * 2 < syncs[0]);
-    try std.testing.expect(!SyncIo.gap and !SyncIo.early);
+    try std.testing.expect(!SyncIo.early);
     const alone = try nodes[0].segment1();
     defer test_alloc.free(alone);
     const together = try nodes[1].segment1();
@@ -9080,7 +8992,7 @@ test "a refused write of the leader stays queued, as it did when all of them wer
     try std.testing.expect(n.cn.chainStamp() != n.cn.refused_at.?);
     try n.cn.onTick();
     try std.testing.expectEqual(n.cn.chainStamp(), n.cn.refused_at.?);
-    // The bound still refuses, though    try std.testing.expectEqual(0, n.cn.queued.items.len);
+    // The bound still refuses, though    try std.testing.expectEqual(0, n.cn.writes.items.len);
     // The bound counts it.
     n.node.queue.max_bytes = n.node.queue.queued_bytes + 100;
     try n.cn.onAppend(1, .{ .journal = "main", .payload = "full", .ttl_ms = 0 });
@@ -9302,10 +9214,10 @@ test "a follower's writes that share the queue's sync lie in one page of it" {
         const payload: [100]u8 = @splat(0x44);
         const len = if (i % 7 == 0) i else i % 9;
         try n.cn.onAppend(1, .{ .journal = "main", .payload = payload[0..len], .ttl_ms = 0 });
-        if (i % 40 == 39) try std.testing.expect(n.cn.commit());
+        if (i % 40 == 39) n.cn.commit();
     }
-    try std.testing.expect(n.cn.commit());
-    try std.testing.expect(!SyncIo.gap and !SyncIo.early);
+    n.cn.commit();
+    try std.testing.expect(!SyncIo.early);
     try std.testing.expect(SyncIo.syncs < 40);
     try std.testing.expectEqual(100, n.cn.pending_clients.count());
     // Every one of them is in the file, in order.
@@ -9326,7 +9238,18 @@ test "a disk that fails some syncs refuses the same writes whether or not they s
     defer template.cleanup();
     const io = SyncIo.init();
     defer SyncIo.deinit();
-    for ([_]bool{ true, false }) |leads| for (0..4) |passing| for ([_]usize{ 1, 1000 }) |failing| {
+    //
+    // Alone, a write syncs the queue and then the segment. A group syncs the
+    // new queue file, its name and the segment.
+    const Point = struct { leads: bool, alone: usize, group: usize };
+    for ([_]Point{
+        .{ .leads = true, .alone = 0, .group = 0 },
+        .{ .leads = true, .alone = 0, .group = 1 },
+        .{ .leads = true, .alone = 1, .group = 2 },
+        .{ .leads = false, .alone = 0, .group = 0 },
+        .{ .leads = false, .alone = 0, .group = 1 },
+    }) |point| for ([_]usize{ 1, 1000 }) |failing| {
+        const leads = point.leads;
         var nodes: [2]Leader = undefined;
         var live: usize = 0;
         defer for (nodes[0..live]) |*n| n.deinit();
@@ -9338,32 +9261,26 @@ test "a disk that fails some syncs refuses the same writes whether or not they s
             // Some writes that work, each with syncs of its own.
             for (0..2) |_| {
                 try n.cn.onAppend(1, .{ .journal = "main", .payload = "before", .ttl_ms = 0 });
-                try std.testing.expect(n.cn.commit());
+                n.cn.commit();
             }
-            // Then either the shared sync fails, or the ones it stands for.
-            const shared: usize = if (leads) 2 else 1;
-            if (passing >= shared) {
-                SyncIo.passing = std.math.maxInt(usize);
-            } else {
-                SyncIo.passing = passing;
-                SyncIo.failing = failing;
-            }
+            SyncIo.passing = if (grouped == 1) point.group else point.alone;
+            SyncIo.failing = failing;
             for (0..5) |i| {
                 const payload: [5]u8 = @splat(@intCast(i));
                 const client = 1 + i % 2;
                 try n.cn.onAppend(client, .{ .journal = "main", .payload = &payload, .ttl_ms = 7 });
             }
-            _ = n.cn.commit();
+            n.cn.commit();
             SyncIo.passing = std.math.maxInt(usize);
             SyncIo.failing = std.math.maxInt(usize);
             try n.cn.onAppend(1, .{ .journal = "main", .payload = "after", .ttl_ms = 0 });
-            _ = n.cn.commit();
+            n.cn.commit();
         }
         // The one exception is a disk that goes for good between the queue's
         // sync and the segment's. The writes behind the first were not slotted
         // then, and now are, though neither way durably: all are refused, and
         // what is slotted next, if ever, has a higher position.
-        const gone = leads and passing == 1 and failing == 1000;
+        const gone = point.alone == 1 and failing == 1000;
         for (&nodes[0].wires, &nodes[1].wires) |*a, *b| {
             try std.testing.expectEqual(a.frames.items.len, b.frames.items.len);
             const same = a.frames.items.len - @intFromBool(gone and a.frames.items.len != 0);
@@ -9388,7 +9305,7 @@ test "a disk that fails some syncs refuses the same writes whether or not they s
     };
 }
 
-test "a write whose sync fails stays queued though the ones before it are done" {
+test "a write whose sync fails stays queued though the ones behind it are done" {
     var template = try Leader.template();
     defer template.cleanup();
     const io = SyncIo.init();
@@ -9397,32 +9314,26 @@ test "a write whose sync fails stays queued though the ones before it are done" 
     try n.init(template.dir, io);
     defer n.deinit();
     n.cn.grouping = true;
-    try n.cn.onAppend(1, .{ .journal = "main", .payload = "first", .ttl_ms = 0 });
-    // A stranger's entry is refused in between, which ends what came before.
-    var en = try n.cn.signedEntry(.data, n.jid, "stranger", 0);
-    en.author = @splat(0x77);
-    const bytes = try test_alloc.alloc(u8, entry.header_len + en.payload.len);
-    defer test_alloc.free(bytes);
-    try entry.encode(&en, bytes);
-    try n.cn.onForward(Leader.member, .{ .entry_bytes = bytes });
-    try n.cn.onAppend(2, .{ .journal = "main", .payload = "second", .ttl_ms = 0 });
-    try std.testing.expectEqual(3, n.cn.queued.items.len);
-
-    SyncIo.passing = 2; // the queue's and the first entry's
-    try std.testing.expect(!n.cn.commit());
-    SyncIo.passing = std.math.maxInt(usize);
-    try std.testing.expect(n.cn.closing(Leader.member));
-    for ([_]usize{ 1, 2 }, [_][]const u8{ "", "failed" }) |client, refusal| {
-        try std.testing.expectEqual(1, n.wires[client].frames.items.len);
-        var msg = try message.decode(test_alloc, n.wires[client].frames.items[0]);
+    for ([_][]const u8{ "first", "second", "third" }, 0..) |payload, i| {
+        try n.cn.onAppend(1 + i % 2, .{ .journal = "main", .payload = payload, .ttl_ms = 0 });
+    }
+    SyncIo.passing = 2; // the new queue file and its name
+    SyncIo.failing = 1; // the segment
+    n.cn.commit();
+    for ([_]usize{ 1, 1, 2 }, [_]usize{ 0, 1, 0 }, [_][]const u8{ "failed", "", "" }) |
+        client,
+        at,
+        refusal,
+    | {
+        var msg = try message.decode(test_alloc, n.wires[client].frames.items[at]);
         defer msg.deinit(test_alloc);
         try std.testing.expectEqualStrings(refusal, msg.ack.refusal);
     }
-    try std.testing.expectEqual(1, n.wires[Leader.member].frames.items.len);
+    try std.testing.expectEqual(2, n.wires[Leader.member].frames.items.len);
     var seen: usize = 0;
     try n.node.queue.scan(&seen, struct {
         fn cb(c: *usize, left: *const entry.Entry) anyerror!void {
-            try std.testing.expectEqualStrings("second", left.payload);
+            try std.testing.expectEqualStrings("first", left.payload);
             c.* += 1;
         }
     }.cb);

@@ -21,6 +21,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     lib_mod.addOptions("build_options", options);
+    addKernels(b, lib_mod, target, optimize);
 
     const exe = b.addExecutable(.{
         .name = "coppiz",
@@ -34,6 +35,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    // The usual process limit. std's 16 MiB default makes every start raise
+    // the limit first; the busiest commands touch less than 128 KiB.
+    exe.stack_size = 8 * 1024 * 1024;
     b.installArtifact(exe);
     // Fetched packages omit the examples and repository-only lint inputs.
     if (!b.isRoot()) return;
@@ -97,6 +101,43 @@ pub fn build(b: *std.Build) void {
     embed.dependOn(&header.step);
 
     addChecks(b, lib_mod, exe, sidecar_exe, target, optimize);
+}
+
+/// Copies of the signing kernel compiled for a richer x86-64 than the target,
+/// which `src/crypto/sign.zig` runs only on a CPU that has it. A file belongs
+/// to one module at a time, hence the copies.
+fn addKernels(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    if (target.result.cpu.arch != .x86_64) return;
+    const features = std.Target.x86.featureSet;
+    // `Features` in src/crypto/cpu.zig checks for exactly these.
+    const bmi2 = features(&.{ .bmi, .bmi2, .avx2 });
+    var ifma = features(&.{
+        .avx512f,    .avx512dq, .avx512cd, .avx512bw, .avx512vl, .avx512ifma, .avx512vbmi2,
+        .vpclmulqdq,
+    });
+    ifma.addFeatureSet(bmi2);
+    const files = b.addWriteFiles();
+    inline for (.{ "kernel_bmi2", "kernel_ifma" }, .{ bmi2, ifma }) |name, extra| {
+        var query: std.Target.Query = .fromTarget(&target.result);
+        query.cpu_features_add.addFeatureSet(extra);
+        for ([_][]const u8{
+            "basemul.zig", "crc.zig", "invert.zig", "lanes.zig", "scalar.zig", "sha512.zig",
+        }) |file| {
+            const source = b.path(b.pathJoin(&.{ "src/crypto", file }));
+            _ = files.addCopyFile(source, b.pathJoin(&.{ name, file }));
+        }
+        const copy = b.pathJoin(&.{ name, "kernel.zig" });
+        mod.addAnonymousImport(name, .{
+            .root_source_file = files.addCopyFile(b.path("src/crypto/kernel.zig"), copy),
+            .target = b.resolveTargetQuery(query),
+            .optimize = optimize,
+        });
+    }
 }
 
 /// One example host module: the example's main.zig importing the library
@@ -215,6 +256,16 @@ fn addChecks(
     }) });
     const test_step = b.step("test", "Run unit tests and the lint gates");
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
+    // The self-hosted backend of Debug builds cannot assemble the AVX-512
+    // kernels, so the tests of src/crypto also run as an optimized LLVM build.
+    const sign_mod = b.createModule(.{
+        .root_source_file = b.path("src/crypto/sign.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    addKernels(b, sign_mod, target, .safe);
+    const sign_tests = b.addTest(.{ .name = "sign", .root_module = sign_mod, .use_llvm = true });
+    test_step.dependOn(&b.addRunArtifact(sign_tests).step);
     // The process-level e2e tests spawn the installed binaries
     // (`zig-out/bin/coppiz` and, for the G2 test, `zig-out/bin/sidecar` —
     // src/main.zig: testAddr/BinTest/G2). The suite never runs the
@@ -231,6 +282,28 @@ fn addChecks(
     exe_tests_run.step.dependOn(&install_sidecar.step);
     test_step.dependOn(&exe_tests_run.step);
     test_step.dependOn(&b.addRunArtifact(build_tests).step);
+    // The AVX-512 verification kernels are inline assembly the self-hosted
+    // backend cannot assemble, so a Debug test build skips them; this one
+    // runs them through LLVM on a CPU that has them.
+    const crypto_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/crypto/ed25519.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(crypto_tests).step);
+    // The backend of Debug builds cannot assemble the digest that guards
+    // `follow`, so its tests and that guard's also run in an LLVM build.
+    const digest_tests = b.addTest(.{
+        .name = "digest",
+        .root_module = lib_mod,
+        // The first one makes the imports that bring in the others.
+        .filters = &.{ "all public declarations", "crypto.mac", "journal.parked" },
+        .use_llvm = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(digest_tests).step);
     const adapter = exampleModule(b, lib_mod, target, optimize, "embed-c");
     const adapter_tests = b.addTest(.{ .root_module = adapter });
     test_step.dependOn(&b.addRunArtifact(adapter_tests).step);

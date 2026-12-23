@@ -6,7 +6,7 @@
 //! decodes and applies it with the same pure rule, so settings cannot be
 //! disagreed on: keys must exist and parse, must be live-changeable in the
 //! state before the entry, and the resulting state must be valid as a
-//! whole. Application is clone -> validate -> commit, so a refused entry
+//! whole. Application is copy -> validate -> commit, so a refused entry
 //! leaves the state untouched.
 //!
 //! Payload layout (all little-endian):
@@ -173,19 +173,45 @@ pub fn applySettings(
     for (payload.changes) |change| {
         if (!validate.isLiveChangeable(change.key, state)) return error.NotLiveChangeable;
     }
-    var candidate = try state.clone();
-    defer candidate.deinit();
-    for (payload.changes) |change| {
-        try candidate.set(change.key, change.value);
+    try commitChanges(state, payload.changes, member_count, members);
+}
+
+/// The atomic half both apply paths share. The candidate is a stack copy of
+/// the value table that borrows every unchanged value, so the only
+/// allocations are the clones the changes themselves need. All of them
+/// happen before the validation, and the commit after it cannot fail: a
+/// failure part-way through a commit would leave the entry half-applied
+/// *and* refused - a replicated fold that silently diverges from every
+/// member that did not fail there (bug
+/// 2026-08-28-settings-apply-partial-commit).
+fn commitChanges(
+    state: *schema.SettingsState,
+    changes: []const validate.Change,
+    member_count: u32,
+    members: []const validate.MemberView,
+) !void {
+    const allocator = state.allocator;
+    var values: [schema.key_count]schema.Value = state.values[0..schema.key_count].*;
+    // The keys whose entry in `values` is a clone this function owns.
+    var changed = std.StaticBitSet(schema.key_count).empty;
+    errdefer {
+        var it = changed.iterator(.{});
+        while (it.next()) |i| values[i].deinit(allocator);
     }
+    for (changes) |change| {
+        const fresh = try change.value.clone(allocator);
+        // A key named twice in one entry: the last value wins.
+        if (changed.isSet(change.key)) values[change.key].deinit(allocator);
+        values[change.key] = fresh;
+        changed.set(change.key);
+    }
+    const candidate = schema.SettingsState{ .allocator = allocator, .values = &values };
     try validate.validateState(&candidate, member_count, members);
-    // Commit by swapping the validated candidate in. Re-applying the changes
-    // to `state` would clone again, and a failure part-way through would
-    // leave the entry half-applied *and* refused - a replicated fold that
-    // silently diverges from every member that did not fail there (bug
-    // 2026-08-28-settings-apply-partial-commit). After the swap, `candidate`
-    // holds the old state and the defer frees it.
-    std.mem.swap(schema.SettingsState, state, &candidate);
+    var it = changed.iterator(.{});
+    while (it.next()) |i| {
+        state.values[i].deinit(allocator);
+        state.values[i] = values[i];
+    }
 }
 
 /// Applies genesis initial settings. Genesis is the offline bootstrap, so
@@ -196,16 +222,9 @@ pub fn applyGenesis(
     state: *schema.SettingsState,
     changes: []const validate.Change,
 ) !void {
-    var candidate = try state.clone();
-    defer candidate.deinit();
-    for (changes) |change| {
-        try candidate.set(change.key, change.value);
-    }
     // Genesis runs at n = 1, where the empty-authority exception exempts the
     // ghost rule too; no member table exists before the founder is appended.
-    try validate.validateState(&candidate, 1, &.{});
-    // Atomic commit, as in `applySettings`.
-    std.mem.swap(schema.SettingsState, state, &candidate);
+    try commitChanges(state, changes, 1, &.{});
 }
 
 // ---------------------------------------------------------------------------
@@ -492,4 +511,127 @@ const FuzzCtx = struct {
 
 test "the settings payload decoder fuzzes over untrusted bytes" {
     try std.testing.fuzz(FuzzCtx{}, FuzzCtx.fuzzOne, .{});
+}
+
+/// `applySettings` and `applyGenesis` as they were when the candidate was a
+/// heap clone of the whole state, kept as the reference model.
+fn referenceApply(
+    state: *schema.SettingsState,
+    changes: []const validate.Change,
+    live: bool,
+    member_count: u32,
+    members: []const validate.MemberView,
+) !void {
+    if (live) for (changes) |change| {
+        if (!validate.isLiveChangeable(change.key, state)) return error.NotLiveChangeable;
+    };
+    var candidate = try state.clone();
+    defer candidate.deinit();
+    for (changes) |change| try candidate.set(change.key, change.value);
+    try validate.validateState(&candidate, member_count, members);
+    std.mem.swap(schema.SettingsState, state, &candidate);
+}
+
+test "applying changes in place answers exactly as the cloned candidate did" {
+    var prng = std.Random.DefaultPrng.init(0xf01d);
+    const r = prng.random();
+    const names = [_][]const u8{ "node-a:1", "node-b:1", "", "11111111111111111111111111111111" };
+    const members = [_]validate.MemberView{
+        .{ .id = @splat(0x11), .address = "" },
+        .{ .id = @splat(0x22), .address = "node-a:1" },
+    };
+    // Two states run side by side for the whole test, so a difference in one
+    // step would also show in every later one.
+    var got = try schema.SettingsState.initDefaults(test_alloc);
+    defer got.deinit();
+    var want = try schema.SettingsState.initDefaults(test_alloc);
+    defer want.deinit();
+    var applied: usize = 0;
+    var refused: usize = 0;
+    for (0..3_000) |round| {
+        var lists: [6][3][]const u8 = undefined;
+        var changes: [6]validate.Change = undefined;
+        const n = r.uintAtMost(usize, changes.len);
+        for (changes[0..n], lists[0..n]) |*change, *list| {
+            // Half the draws come from the keys the whole-state rules read,
+            // so refusals and repeated keys are both common.
+            const key: u16 = if (r.boolean())
+                r.uintLessThan(u16, schema.key_count)
+            else
+                ([_]u16{
+                    schema.keyIndex("leadership.mode").?,
+                    schema.keyIndex("leadership.authorities").?,
+                    schema.keyIndex("leadership.fallback").?,
+                    schema.keyIndex("ttl.enforce").?,
+                    schema.keyIndex("ttl.default_ms").?,
+                })[r.uintLessThan(usize, 5)];
+            change.* = .{
+                .key = key,
+                .value = switch (schema.keys[key].value_type) {
+                    // Turning `reconfigurable` off is final, so it is drawn rarely.
+                    .boolean => .{ .boolean = r.uintLessThan(u8, 40) != 0 },
+                    .u64 => .{ .u64 = r.uintLessThan(u64, 3) },
+                    .u32 => .{ .u32 = r.int(u32) },
+                    .u16 => .{ .u16 = r.int(u16) },
+                    .string_enum => .{
+                        .enum_value = r.uintLessThan(u16, @intCast(schema.keys[key].allowed.len)),
+                    },
+                    .string_list => blk: {
+                        const len = r.uintAtMost(usize, list.len);
+                        for (list[0..len]) |*name| name.* = names[r.uintLessThan(usize, names.len)];
+                        break :blk .{ .string_list = list[0..len] };
+                    },
+                },
+            };
+        }
+        const payload = SettingsPayload{
+            .scope = .cluster,
+            .journal_id = @splat(0),
+            .changes = changes[0..n],
+        };
+        const live = r.uintLessThan(u8, 8) != 0;
+        const count: u32 = if (live) r.uintAtMost(u32, 3) else 1;
+        const table: []const validate.MemberView =
+            if (live) members[0..r.uintAtMost(usize, 2)] else &.{};
+        // Every allocation of the step fails once before the step is let
+        // through; a failure names OutOfMemory and leaves the state alone.
+        if (round % 4 == 0) {
+            var fail_index: usize = 0;
+            while (true) : (fail_index += 1) {
+                var failing = std.testing.FailingAllocator.init(test_alloc, .{
+                    .fail_index = fail_index,
+                });
+                var probe = schema.SettingsState{ .allocator = test_alloc, .values = got.values };
+                probe = try probe.clone();
+                probe.allocator = failing.allocator();
+                defer probe.deinit();
+                const result = if (live)
+                    applySettings(&probe, payload, count, table)
+                else
+                    applyGenesis(&probe, payload.changes);
+                if (!failing.has_induced_failure) break;
+                try std.testing.expectError(error.OutOfMemory, result);
+                for (probe.values, got.values) |a, b| try std.testing.expect(a.eql(b));
+            }
+        }
+        const expected = referenceApply(&want, payload.changes, live, count, table);
+        const actual = if (live)
+            applySettings(&got, payload, count, table)
+        else
+            applyGenesis(&got, payload.changes);
+        if (expected) |_| {
+            try actual;
+            applied += 1;
+        } else |err| {
+            try std.testing.expectError(err, actual);
+            refused += 1;
+        }
+        for (want.values, got.values) |a, b| try std.testing.expect(a.eql(b));
+        // Once frozen, or stuck invalid, start over from the defaults.
+        if (round % 50 == 49) for ([_]*schema.SettingsState{ &got, &want }) |state| {
+            state.deinit();
+            state.* = try schema.SettingsState.initDefaults(test_alloc);
+        };
+    }
+    try std.testing.expect(applied > 300 and refused > 300);
 }

@@ -18,11 +18,14 @@
 const std = @import("std");
 const entry = @import("entry.zig");
 const store = @import("store.zig");
+const crc32 = @import("../crypto/hash.zig").crc32;
+const crc32From = @import("../crypto/hash.zig").crc32From;
 
 pub const magic: [4]u8 = "CPPQ".*;
 pub const version: u16 = 1;
 pub const header_len = 4 + 2;
 pub const record_prefix_len = 8; // len u32 | crc u32
+const record_head_len = record_prefix_len + entry.header_len;
 
 pub const QueueError = error{
     QueueFull,
@@ -51,6 +54,12 @@ pub const Queue = struct {
     /// The queue file's directory, for the atomic temp-file rename in
     /// `remove` (bug 2026-08-30-queue-remove-not-atomic). Not owned.
     dir: std.Io.Dir,
+    /// What `remove` reads the file into, kept until the queue is empty: a
+    /// drain would otherwise map and fault in a queue's worth of fresh pages
+    /// for every entry that leaves.
+    scratch: []u8 = &.{},
+    /// `file` is closed: see `Store.detach`.
+    detached: bool = false,
 
     /// Opens (or creates) the queue file and recovers a torn tail.
     pub fn open(
@@ -76,8 +85,8 @@ pub const Queue = struct {
         var len = try file.length(io);
         if (len < header_len) {
             // A brand-new (or truncated-before-the-header) file: write the
-            // header and treat the file as empty.
-            try file.setLength(io, header_len);
+            // header and treat the file as empty. The write alone sets the
+            // length: a crash leaves a shorter file, which lands here again.
             var header: [header_len]u8 = undefined;
             writeHeader(&header);
             try file.writePositionalAll(io, &header, 0);
@@ -94,7 +103,6 @@ pub const Queue = struct {
                 // 2026-08-30-queue-fresh-header-window). Anything larger
                 // with a bad magic is genuine corruption.
                 if (len > header_len) return error.BadMagic;
-                try file.setLength(io, header_len);
                 var fresh: [header_len]u8 = undefined;
                 writeHeader(&fresh);
                 try file.writePositionalAll(io, &fresh, 0);
@@ -142,19 +150,24 @@ pub const Queue = struct {
     }
 
     pub fn deinit(self: *Queue) void {
-        self.file.close(self.io);
+        self.dropScratch();
+        if (!self.detached) self.file.close(self.io);
         self.* = undefined;
+    }
+
+    fn dropScratch(self: *Queue) void {
+        self.allocator.free(self.scratch);
+        self.scratch = &.{};
     }
 
     /// Appends one entry to the queue; refuses `queue_full` past the bound.
     pub fn append(self: *Queue, en: *const entry.Entry) !void {
         const size = recordSize(en);
         if (self.queued_bytes + size > self.max_bytes) return error.QueueFull;
-        const buf = try self.allocator.alloc(u8, size);
-        defer self.allocator.free(buf);
-        encodeRecord(en, buf);
+        var head: [record_head_len]u8 = undefined;
+        encodeRecordHead(en, &head);
         const offset = header_len + self.queued_bytes;
-        try self.file.writePositionalAll(self.io, buf, offset);
+        try store.writeRecord(self.file, self.io, &head, en.payload, offset);
         self.queued_bytes += size;
         // The append barrier honors the knob (RFC 0003, Option A): `.never`
         // risks the tail the way the store's un-fsynced records do, `.every`
@@ -165,21 +178,49 @@ pub const Queue = struct {
     /// Stage a complete group before any slot is written. A crash after
     /// this barrier is handled by the same ordered replay as single writes.
     pub fn stageGroup(self: *Queue, entries: []const entry.Entry) !void {
+        const buf = try self.allocator.alloc(u8, store.write_buffer_max);
+        defer self.allocator.free(buf);
+        try self.stage(entries, buf);
+        try self.sync();
+    }
+
+    /// The barrier `stage` leaves to its caller.
+    pub fn sync(self: *Queue) std.Io.File.SyncError!void {
+        return self.file.sync(self.io);
+    }
+
+    /// Writes a group, encoding through the caller's buffer. The caller
+    /// must `sync` before it slots any of them: a crash until then leaves a
+    /// prefix of the group and a torn tail, however many writes the buffer
+    /// made of it.
+    pub fn stage(self: *Queue, entries: []const entry.Entry, buf: []u8) !void {
         if (self.queued_bytes != 0) return error.PendingEntries;
         var total: usize = 0;
         for (entries) |*en| total = try std.math.add(usize, total, recordSize(en));
         if (total > self.max_bytes) return error.QueueFull;
-        const bytes = try self.allocator.alloc(u8, total);
-        defer self.allocator.free(bytes);
-        var offset: usize = 0;
+        var offset: u64 = header_len;
+        var used: usize = 0;
         for (entries) |*en| {
             const size = recordSize(en);
-            encodeRecord(en, bytes[offset..][0..size]);
-            offset += size;
+            const direct = size > buf.len or size >= store.write_direct_min;
+            if (direct or size > buf.len - used) {
+                try self.file.writePositionalAll(self.io, buf[0..used], offset);
+                offset += used;
+                used = 0;
+            }
+            var head: [record_head_len]u8 = undefined;
+            encodeRecordHead(en, &head);
+            if (direct) {
+                try store.writeRecord(self.file, self.io, &head, en.payload, offset);
+                offset += size;
+                continue;
+            }
+            buf[used..][0..head.len].* = head;
+            @memcpy(buf[used + head.len ..][0..en.payload.len], en.payload);
+            used += size;
         }
-        try self.file.writePositionalAll(self.io, bytes, header_len);
+        try self.file.writePositionalAll(self.io, buf[0..used], offset);
         self.queued_bytes = total;
-        try self.file.sync(self.io);
     }
 
     /// Iterates the queued entries (for replay at open and after a crash).
@@ -204,56 +245,69 @@ pub const Queue = struct {
     }
 
     /// Removes one queued entry by its journal and id — its slot landed. A
-    /// missing entry is a no-op (already trimmed). The queue file is
-    /// rewritten without it; kept records are copied verbatim from the on-disk
-    /// bytes (the decode→re-encode round-trip produced identical bytes and
-    /// was pure CPU on the cluster write path, where one slot lands per
-    /// forwarded entry).
+    /// missing entry is a no-op (already trimmed). Kept records keep their
+    /// on-disk bytes: the last record is cut off the file, and any other is
+    /// dropped by rewriting the file without it.
     pub fn remove(self: *Queue, journal_id: [16]u8, id: entry.Id) !void {
-        const len = try self.file.length(self.io);
-        const records_len = len - header_len;
-        const records = try self.allocator.alloc(u8, @intCast(records_len));
-        defer self.allocator.free(records);
+        if (self.queued_bytes == 0) return;
+        const len: usize = @intCast(try self.file.length(self.io));
+        if (self.scratch.len < len) {
+            self.dropScratch();
+            self.scratch = try self.allocator.alloc(u8, len);
+        }
+        defer if (self.queued_bytes == 0) self.dropScratch();
+        const bytes = self.scratch[0..len];
+        const records = bytes[header_len..];
         const m = try self.file.readPositionalAll(self.io, records, header_len);
         if (m != records.len) return error.Truncated;
-        var kept = std.ArrayListUnmanaged(u8).empty;
-        defer kept.deinit(self.allocator);
+        var kept: usize = 0;
+        var moved = false;
         var off: usize = 0;
         while (off < records.len) {
             const rec_len = try scanRecord(records[off..]);
-            const body = records[off + record_prefix_len .. off + rec_len];
             // The match key comes from a header-only decode (it borrows the
-            // payload — no allocation), which also keeps the old scan's
-            // magic/version/kind refusal semantics. Kept records are copied
-            // as raw spans: the on-disk bytes are already exactly what the
-            // old decode→re-encode round-trip produced.
-            var en = try entry.decode(body);
+            // payload — no allocation), which also keeps the magic, version
+            // and kind refusals for the records that stay.
+            const en = try entry.decode(records[off + record_prefix_len .. off + rec_len]);
             const matches = std.mem.eql(u8, &en.journal, &journal_id) and
                 std.mem.eql(u8, &en.author, &id.author) and
                 en.author_seq == id.author_seq;
             if (!matches) {
-                try kept.appendSlice(self.allocator, records[off .. off + rec_len]);
+                if (kept != off) {
+                    moved = true;
+                    @memmove(records[kept..][0..rec_len], records[off..][0..rec_len]);
+                }
+                kept += rec_len;
             }
             off += rec_len;
         }
-        if (kept.items.len == @as(usize, @intCast(self.queued_bytes))) return; // nothing to trim
+        if (kept == @as(usize, @intCast(self.queued_bytes))) return; // nothing to trim
+        if (!moved) {
+            // Only the tail goes, which is every removal while one entry at
+            // a time is in flight. The truncate is atomic and never touches
+            // the kept records; no sync, as in `clear`.
+            try self.file.setLength(self.io, header_len + kept);
+            self.queued_bytes = kept;
+            return;
+        }
         // Rewrite atomically: write the kept bytes to a temp file and rename
         // it over the queue file. An in-place rewrite left a crash mid-write
         // with a partial kept prefix followed by intact old records, which
         // the next open refused as mid-file corruption (bug
-        // 2026-08-30-queue-remove-not-atomic). No sync, per Option A: a
-        // crash before the rename leaves the old file, and the trimmed
-        // record's replay is an idempotent no-op.
-        var header: [header_len]u8 = undefined;
-        writeHeader(&header);
+        // 2026-08-30-queue-remove-not-atomic). A crash before the rename
+        // leaves the old file, and the trimmed record's replay is an
+        // idempotent no-op, so the removal needs no sync (Option A). The
+        // records that stay do: `append` synced them in the old file, and a
+        // power loss after the rename must not find the new one empty.
+        writeHeader(bytes[0..header_len]);
         const tmp = try self.dir.createFile(self.io, "unslotted.queue.tmp", .{
             .read = true,
             .truncate = true,
             .permissions = store.data_file_perm,
         });
         errdefer self.dir.deleteFile(self.io, "unslotted.queue.tmp") catch {};
-        try tmp.writePositionalAll(self.io, &header, 0);
-        try tmp.writePositionalAll(self.io, kept.items, header_len);
+        try tmp.writePositionalAll(self.io, bytes[0 .. header_len + kept], 0);
+        if (self.fsync != .never) try tmp.sync(self.io);
         try std.Io.Dir.rename(
             self.dir,
             "unslotted.queue.tmp",
@@ -266,17 +320,33 @@ pub const Queue = struct {
         const old = self.file;
         self.file = tmp;
         old.close(self.io);
-        self.queued_bytes = @intCast(kept.items.len);
+        self.queued_bytes = kept;
     }
 
-    /// `remove` for several entries, with one read and at most one rewrite of
-    /// the file. The file ends up as the single removals would leave it.
-    pub fn removeAll(self: *Queue, ids: []const entry.ScopedId) !void {
-        if (self.queued_bytes == 0 or ids.len == 0) return;
-        const len = try self.file.length(self.io);
-        const bytes = try self.allocator.alloc(u8, @intCast(len));
+    /// Drops the entries `gone` names and appends `added`, all or nothing: on
+    /// an error the queue is as it was. When it returns the added ones are
+    /// durable, unless `fsync` is `never`. `NotDurable` says that the disk
+    /// failed a sync; any other error is one of doing it this way.
+    ///
+    /// Added entries go into a new file that takes the old one's place, never
+    /// behind the old ones: a power loss before a sync that several records
+    /// share can leave a hole in front of one that landed, and the open
+    /// refuses that as damage.
+    pub fn exchange(
+        self: *Queue,
+        gone: []const entry.ScopedId,
+        added: []const entry.Entry,
+    ) !void {
+        if (added.len == 0 and (gone.len == 0 or self.queued_bytes == 0)) return;
+        var more: u64 = 0;
+        for (added) |*en| more += recordSize(en);
+        const len = header_len + self.queued_bytes;
+        // More than the records is what a failed append left. That is damage
+        // to whoever scans the file, and stays.
+        if (try self.file.length(self.io) != len) return error.Truncated;
+        const bytes = try self.allocator.alloc(u8, @intCast(len + more));
         defer self.allocator.free(bytes);
-        const records = bytes[header_len..];
+        const records = bytes[header_len..@intCast(len)];
         if (try self.file.readPositionalAll(self.io, records, header_len) != records.len)
             return error.Truncated;
         var kept: usize = 0;
@@ -285,7 +355,7 @@ pub const Queue = struct {
         while (off < records.len) {
             const rec_len = try scanRecord(records[off..]);
             const en = try entry.decode(records[off + record_prefix_len .. off + rec_len]);
-            const goes = for (ids) |id| {
+            const goes = for (gone) |id| {
                 if (std.meta.eql(id, en.scopedId())) break true;
             } else false;
             if (!goes) {
@@ -297,36 +367,62 @@ pub const Queue = struct {
             }
             off += rec_len;
         }
-        if (kept == records.len) return;
-        if (!moved) {
+        if (kept + more > self.max_bytes) return error.QueueFull;
+        if (added.len == 0) {
+            if (kept == records.len) return;
             // Only the end of the file goes; see `clear`.
-            try self.file.setLength(self.io, header_len + kept);
-            self.queued_bytes = kept;
-            return;
+            if (!moved) {
+                try self.file.setLength(self.io, header_len + kept);
+                self.queued_bytes = kept;
+                return;
+            }
         }
-        // By rename, for the reason `remove` gives.
         writeHeader(bytes[0..header_len]);
+        var end = header_len + kept;
+        for (added) |*en| {
+            encodeRecordHead(en, bytes[end..][0..record_head_len]);
+            end += record_head_len;
+            @memcpy(bytes[end..][0..en.payload.len], en.payload);
+            end += en.payload.len;
+        }
         const tmp = try self.dir.createFile(self.io, "unslotted.queue.tmp", .{
             .read = true,
             .truncate = true,
             .permissions = store.data_file_perm,
         });
-        errdefer {
-            tmp.close(self.io);
-            self.dir.deleteFile(self.io, "unslotted.queue.tmp") catch {};
+        {
+            errdefer {
+                tmp.close(self.io);
+                self.dir.deleteFile(self.io, "unslotted.queue.tmp") catch {};
+            }
+            try tmp.writePositionalAll(self.io, bytes[0..end], 0);
+            if (self.fsync != .never) tmp.sync(self.io) catch return error.NotDurable;
+            try std.Io.Dir.rename(
+                self.dir,
+                "unslotted.queue.tmp",
+                self.dir,
+                "unslotted.queue",
+                self.io,
+            );
         }
-        try tmp.writePositionalAll(self.io, bytes[0 .. header_len + kept], 0);
-        try std.Io.Dir.rename(
-            self.dir,
-            "unslotted.queue.tmp",
-            self.dir,
-            "unslotted.queue",
-            self.io,
-        );
         const old = self.file;
         self.file = tmp;
         old.close(self.io);
-        self.queued_bytes = kept;
+        self.queued_bytes = end - header_len;
+        if (added.len == 0 or self.fsync == .never) return;
+        // The new entries are durable once the new name is. If that cannot be
+        // had, they are taken out again, whatever it means for the old ones:
+        // those are in the old file too, synced, under the name it may keep.
+        const names = std.Io.File{ .handle = self.dir.handle, .flags = .{ .nonblocking = false } };
+        names.sync(self.io) catch |err| {
+            self.file.setLength(self.io, header_len + kept) catch {};
+            self.queued_bytes = kept;
+            return switch (err) {
+                error.InputOutput, error.NoSpaceLeft, error.DiskQuota => error.NotDurable,
+                // This file system does not sync directories.
+                else => error.Unsupported,
+            };
+        };
     }
 
     /// Empties the queue (all queued entries have been slotted).
@@ -349,14 +445,12 @@ fn recordSize(en: *const entry.Entry) usize {
     return record_prefix_len + entry.header_len + en.payload.len;
 }
 
-fn encodeRecord(en: *const entry.Entry, buf: []u8) void {
-    std.mem.writeInt(u32, buf[0..4], @intCast(buf.len - record_prefix_len), .little);
-    var header: [entry.header_len]u8 = undefined;
-    entry.encodeHeader(en, &header);
-    @memcpy(buf[record_prefix_len .. record_prefix_len + entry.header_len], &header);
-    @memcpy(buf[record_prefix_len + entry.header_len ..], en.payload);
-    const crc = std.hash.Crc32.hash(buf[record_prefix_len..]);
-    std.mem.writeInt(u32, buf[4..8], crc, .little);
+/// Encodes a record up to its payload; the CRC covers the payload too.
+fn encodeRecordHead(en: *const entry.Entry, head: *[record_head_len]u8) void {
+    std.mem.writeInt(u32, head[0..4], @intCast(entry.header_len + en.payload.len), .little);
+    entry.encodeHeader(en, head[record_prefix_len..]);
+    const crc = crc32From(crc32(head[record_prefix_len..]), en.payload);
+    std.mem.writeInt(u32, head[4..8], crc, .little);
 }
 
 /// Whether any valid record begins at or after `from` — the test that tells
@@ -386,7 +480,7 @@ fn scanRecord(bytes: []const u8) error{ Truncated, BadCrc }!usize {
     if (total > bytes.len) return error.Truncated;
     const body = bytes[record_prefix_len..total];
     const want_crc = std.mem.readInt(u32, bytes[4..8], .little);
-    if (std.hash.Crc32.hash(body) != want_crc) return error.BadCrc;
+    if (crc32(body) != want_crc) return error.BadCrc;
     return total;
 }
 
@@ -488,7 +582,7 @@ test "removing several entries at once leaves the file that single removals leav
                 }
             }
             if (at_once == 1) {
-                try queue.removeAll(ids[0..n]);
+                try queue.exchange(ids[0..n], &.{});
             } else for (ids[0..n]) |id| try queue.remove(jid, id.id);
             file.* = try env.tmp.dir.readFileAlloc(tio, "unslotted.queue", test_alloc, .unlimited);
             try std.testing.expectEqual(file.len - header_len, queue.queued_bytes);
@@ -705,4 +799,125 @@ test "a queue record length near max u32 is Truncated, not a wrap-around slice" 
     var q = try Queue.open(test_alloc, tio, env.tmp.dir, 1 << 20, .every);
     defer q.deinit();
     try std.testing.expectEqual(@as(u64, 0), q.queued_bytes);
+}
+
+test "removing from the middle syncs the new file before it takes the old one's place" {
+    // The entries that stay were synced when they were queued. A rename to a
+    // file that was not could lose all of them in a power loss.
+    var env = TestEnv.init();
+    defer env.deinit();
+    for ([_]store.Fsync{ .every, .batched, .never }) |fsync| {
+        const io = store.TestIo.init(1 << 30);
+        var q = try Queue.open(test_alloc, io, env.tmp.dir, 1 << 20, fsync);
+        defer q.deinit();
+        try q.clear();
+        var ids: [3]entry.Id = undefined;
+        var en = testEntry("queued");
+        for (&ids, 1..) |*id, seq| {
+            en.author_seq = seq;
+            id.* = en.id();
+            try q.append(&en);
+        }
+        _ = store.TestIo.take();
+        try q.remove(en.journal, ids[0]);
+        var synced = false;
+        for (store.TestIo.take()) |op| {
+            if (op.kind == .sync and op.handle == q.file.handle) synced = true;
+        }
+        try std.testing.expectEqual(fsync != .never, synced);
+    }
+}
+
+test "remove leaves the kept records' bytes, and only cuts the file when the last one goes" {
+    const jid = "0123456789abcdef".*;
+    const payloads = [_][]const u8{ "one", "", "a longer third payload", "4" };
+    for (0..payloads.len + 1) |gone| {
+        for (1..payloads.len + 1) |count| {
+            var env = TestEnv.init();
+            defer env.deinit();
+            const io = store.TestIo.init(1 << 20);
+            var queue = try Queue.open(test_alloc, io, env.tmp.dir, 1 << 20, .never);
+            defer queue.deinit();
+            var want = std.ArrayListUnmanaged(u8).empty;
+            defer want.deinit(test_alloc);
+            try want.appendSlice(test_alloc, &(magic ++ [_]u8{ version, 0 }));
+            for (payloads[0..count], 0..) |payload, i| {
+                var en = testEntry(payload);
+                en.author_seq = i + 1;
+                try queue.append(&en);
+                if (i == gone) continue;
+                var head: [record_head_len]u8 = undefined;
+                encodeRecordHead(&en, &head);
+                try want.appendSlice(test_alloc, &head);
+                try want.appendSlice(test_alloc, payload);
+            }
+            _ = store.TestIo.take();
+            try queue.remove(jid, .{ .author = "fedcba9876543210".*, .author_seq = gone + 1 });
+
+            const got = try env.tmp.dir.readFileAlloc(
+                tio,
+                "unslotted.queue",
+                test_alloc,
+                .unlimited,
+            );
+            defer test_alloc.free(got);
+            try std.testing.expectEqualSlices(u8, want.items, got);
+            try std.testing.expectEqual(want.items.len - header_len, queue.queued_bytes);
+            const ops = store.TestIo.take();
+            if (gone >= count) {
+                try std.testing.expectEqual(0, ops.len);
+            } else {
+                try std.testing.expectEqual(1, ops.len);
+                try std.testing.expectEqual(gone + 1 == count, ops[0].kind == .truncate);
+            }
+            // The swapped or cut file still takes appends.
+            const next = testEntry("next");
+            try queue.append(&next);
+            var seen: usize = 0;
+            try queue.scan(&seen, struct {
+                fn cb(c: *usize, _: *const entry.Entry) anyerror!void {
+                    c.* += 1;
+                }
+            }.cb);
+            try std.testing.expectEqual(count + 1 - @intFromBool(gone < count), seen);
+        }
+    }
+}
+
+test "staging a group writes the bytes of single appends whatever its buffer holds" {
+    const large = store.write_direct_min;
+    const payload: [large]u8 = @splat('q');
+    var entries: [8]entry.Entry = undefined;
+    for (&entries, [_]usize{ 5, 0, 3000, 40, 700, 0, 9, large }, 1..) |*en, size, seq| {
+        en.* = testEntry(payload[0..size]);
+        en.author_seq = seq;
+    }
+    var one = TestEnv.init();
+    defer one.deinit();
+    var single = try Queue.open(test_alloc, tio, one.tmp.dir, 1 << 20, .never);
+    defer single.deinit();
+    for (&entries) |*en| try single.append(en);
+    const want = try one.tmp.dir.readFileAlloc(tio, "unslotted.queue", test_alloc, .unlimited);
+    defer test_alloc.free(want);
+
+    var buf: [1 << 13]u8 = undefined;
+    for ([_]usize{ 0, 172, 180, 1000, 4000, buf.len }) |room| {
+        var env = TestEnv.init();
+        defer env.deinit();
+        const io = store.TestIo.init(1 << 20);
+        var queue = try Queue.open(test_alloc, io, env.tmp.dir, 1 << 20, .every);
+        defer queue.deinit();
+        _ = store.TestIo.take();
+        try queue.stage(&entries, buf[0..room]);
+        try queue.sync();
+        const ops = store.TestIo.take();
+        for (ops, 1..) |op, i| try std.testing.expectEqual(i == ops.len, op.kind == .sync);
+        // The small ones together, the large one alone, one sync.
+        if (room == buf.len) try std.testing.expectEqual(3, ops.len);
+        const got = try env.tmp.dir.readFileAlloc(tio, "unslotted.queue", test_alloc, .unlimited);
+        defer test_alloc.free(got);
+        try std.testing.expectEqualSlices(u8, want, got);
+        try std.testing.expectEqual(single.queued_bytes, queue.queued_bytes);
+        try std.testing.expectError(error.PendingEntries, queue.stage(&entries, &buf));
+    }
 }

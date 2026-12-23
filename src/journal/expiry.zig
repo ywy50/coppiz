@@ -41,11 +41,10 @@ pub const k_stale_cleanup = schema.keyIndex("stale.cleanup").?;
 /// The effective TTL for an entry, per the enforce x entry-ttl matrix
 /// (PRD 0002). `null` means the entry never expires.
 pub fn effectiveTtl(entry_ttl_ms: u64, settings: *const schema.SettingsState) ?u64 {
-    const enforce = settings.getEnum(k_ttl_enforce);
-    if (std.mem.eql(u8, enforce, "off")) return null;
+    if (settings.enumIs(k_ttl_enforce, "off")) return null;
     const requested: u64 = if (entry_ttl_ms > 0)
         entry_ttl_ms
-    else if (std.mem.eql(u8, enforce, "per_entry"))
+    else if (settings.enumIs(k_ttl_enforce, "per_entry"))
         return null // no TTL on the entry, per_entry: never expires
     else
         settings.getU64(k_ttl_default); // enforce=all: the journal's default
@@ -63,10 +62,7 @@ pub fn expiresAt(slot_ts_ms: u64, entry_ttl_ms: u64, settings: *const schema.Set
 
 /// The expiry action in force for the entry's settings.
 pub fn action(settings: *const schema.SettingsState) TtlAction {
-    return if (std.mem.eql(u8, settings.getEnum(k_ttl_action), "delete"))
-        .delete
-    else
-        .mark_stale;
+    return if (settings.enumIs(k_ttl_action, "delete")) .delete else .mark_stale;
 }
 
 /// Whether an entry that was never removed reads as stale at local time
@@ -176,8 +172,7 @@ pub fn canRemoveAnything(
     stale_removable: bool,
 ) bool {
     if (expiry_deletes) return true;
-    return stale_removable and
-        std.mem.eql(u8, settings.getEnum(k_stale_cleanup), "delete");
+    return stale_removable and cleansStale(settings);
 }
 
 /// Whether an entry stamped with these frozen facts feeds
@@ -208,7 +203,7 @@ pub fn removalSet(
     settings: *const schema.SettingsState,
     skip_removed: bool,
 ) ![]const SlottedEntry {
-    const cleanup_delete = std.mem.eql(u8, settings.getEnum(k_stale_cleanup), "delete");
+    const cleanup_delete = cleansStale(settings);
     var out = std.ArrayListUnmanaged(SlottedEntry).empty;
     errdefer out.deinit(allocator);
     for (entries) |se| {
@@ -218,18 +213,45 @@ pub fn removalSet(
         // which bytes to drop (bug
         // 2026-08-30-removed-entries-re-enter-the-removal-set).
         if (skip_removed and se.removed) continue;
-        if (slot.Position.order(se.position, expire_through) == .gt) continue;
-        const past = se.expires_at != null and se.expires_at.? <= checkpoint_ts_ms;
-        const expired = se.ttl_action == .delete and past;
-        const ttl_stale = se.ttl_action == .mark_stale and past;
-        const author_stale = se.stale_marked and
-            (se.stale_position == null or
-                slot.Position.order(se.stale_position.?, expire_through) != .gt);
-        if (expired or (cleanup_delete and (author_stale or ttl_stale))) {
-            try out.append(allocator, se);
-        }
+        if (removes(
+            se.position,
+            se.expires_at,
+            se.ttl_action,
+            se.stale_marked,
+            se.stale_position,
+            expire_through,
+            checkpoint_ts_ms,
+            cleanup_delete,
+        )) try out.append(allocator, se);
     }
     return out.toOwnedSlice(allocator);
+}
+
+/// `removalSet`'s rule for one entry, which the fold also applies directly
+/// to its own table. `cleanup_delete` is `cleansStale` of the settings.
+pub fn removes(
+    position: slot.Position,
+    expires_at: ?u64,
+    ttl_action: TtlAction,
+    stale_marked: bool,
+    stale_position: ?slot.Position,
+    expire_through: slot.Position,
+    checkpoint_ts_ms: u64,
+    cleanup_delete: bool,
+) bool {
+    if (slot.Position.order(position, expire_through) == .gt) return false;
+    const past = expires_at != null and expires_at.? <= checkpoint_ts_ms;
+    const expired = ttl_action == .delete and past;
+    const ttl_stale = ttl_action == .mark_stale and past;
+    const author_stale = stale_marked and
+        (stale_position == null or
+            slot.Position.order(stale_position.?, expire_through) != .gt);
+    return expired or (cleanup_delete and (author_stale or ttl_stale));
+}
+
+/// Whether checkpoints also remove stale entries.
+pub fn cleansStale(settings: *const schema.SettingsState) bool {
+    return settings.enumIs(k_stale_cleanup, "delete");
 }
 
 // ---------------------------------------------------------------------------

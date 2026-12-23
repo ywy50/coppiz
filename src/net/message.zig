@@ -5,7 +5,8 @@
 //! A decoder never trusts its input: bounds are checked before slicing,
 //! unknown kinds and versions are refused by name, and everything
 //! variable-length is copied into the allocator — a decoded message owns
-//! what it names and borrows nothing from the frame body. The slot records
+//! what it names and borrows nothing from the frame body, unless the caller
+//! asks for that with `decodeBorrowed`. The slot records
 //! inside `slot`, `sync_page` and `read_page` reuse the segment record
 //! codec, so disk and wire share one format (self-describing records, PRD
 //! 0001): a record carries its own length and CRC and decodes to a slot
@@ -78,6 +79,11 @@ pub const Kind = enum(u8) {
 
 // -- helpers ---------------------------------------------------------------
 
+/// A decoded message's variable-length part: its own copy, or the frame body's bytes.
+fn keep(comptime own: bool, allocator: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    return if (own) allocator.dupe(u8, bytes) else bytes;
+}
+
 fn writeU16(buf: []u8, v: usize) void {
     std.mem.writeInt(u16, buf[0..2], @intCast(v), .little);
 }
@@ -138,6 +144,14 @@ pub fn encodeHello(h: Hello, buf: []u8) void {
 }
 
 pub fn decodeHello(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!Hello {
+    return parseHello(true, allocator, bytes);
+}
+
+fn parseHello(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!Hello {
     if (bytes.len < 82) return error.InvalidLength;
     const addr_len: usize = std.mem.readInt(u16, bytes[80..82], .little);
     if (82 + addr_len != bytes.len) return error.InvalidLength;
@@ -145,7 +159,7 @@ pub fn decodeHello(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!
         .member_id = bytes[0..16].*,
         .public_key = bytes[16..48].*,
         .genesis_hash = bytes[48..80].*,
-        .address = try allocator.dupe(u8, bytes[82..]),
+        .address = try keep(own, allocator, bytes[82..]),
     };
 }
 
@@ -201,6 +215,14 @@ pub fn encodeHelloAck(h: HelloAck, buf: []u8) void {
 }
 
 pub fn decodeHelloAck(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!HelloAck {
+    return parseHelloAck(true, allocator, bytes);
+}
+
+fn parseHelloAck(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!HelloAck {
     if (bytes.len < hello_ack_fixed_len + 2) return error.InvalidLength;
     if (bytes[0] > 1) return error.InvalidValue;
     const refusal_int = bytes[1];
@@ -212,7 +234,7 @@ pub fn decodeHelloAck(allocator: std.mem.Allocator, bytes: []const u8) DecodeErr
         .admitted = bytes[0] == 1,
         .refusal = @fromBackingInt(@intCast(refusal_int)),
         .member_id = bytes[2..18].*,
-        .address = try allocator.dupe(u8, bytes[20..off]),
+        .address = try keep(own, allocator, bytes[20..off]),
         .genesis_hash = bytes[off .. off + 32][0..32].*,
         .epoch = std.mem.readInt(u64, bytes[off + 32 .. off + 40][0..8], .little),
         .leader = bytes[off + 40 .. off + 56][0..16].*,
@@ -247,6 +269,14 @@ pub fn encodeAppend(a: Append, buf: []u8) void {
 }
 
 pub fn decodeAppend(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!Append {
+    return parseAppend(true, allocator, bytes);
+}
+
+fn parseAppend(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!Append {
     if (bytes.len < 2 + 4 + 8) return error.InvalidLength;
     const name_len: usize = std.mem.readInt(u16, bytes[0..2], .little);
     const payload_off = 2 + name_len;
@@ -261,10 +291,11 @@ pub fn decodeAppend(allocator: std.mem.Allocator, bytes: []const u8) DecodeError
     // failure path: fields are evaluated in written order, and a second
     // `dupe` that fails inside a literal orphans the first one with nothing
     // holding it (bug 2026-08-31-wire-decoder-first-dupe-leak).
-    const journal = try allocator.dupe(u8, bytes[2..payload_off]);
-    errdefer allocator.free(journal);
-    const payload = try allocator.dupe(
-        u8,
+    const journal = try keep(own, allocator, bytes[2..payload_off]);
+    errdefer if (own) allocator.free(journal);
+    const payload = try keep(
+        own,
+        allocator,
         bytes[payload_off + 4 .. payload_off + 4 + payload_len],
     );
     return .{
@@ -297,13 +328,21 @@ pub fn encodeAck(a: Ack, buf: []u8) void {
 }
 
 pub fn decodeAck(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!Ack {
+    return parseAck(true, allocator, bytes);
+}
+
+fn parseAck(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!Ack {
     if (bytes.len < 42) return error.InvalidLength;
     const refusal_len: usize = std.mem.readInt(u16, bytes[40..42], .little);
     if (42 + refusal_len != bytes.len) return error.InvalidLength;
     return .{
         .id = readId(bytes[0..24]),
         .position = readPosition(bytes[24..40]),
-        .refusal = try allocator.dupe(u8, bytes[42..]),
+        .refusal = try keep(own, allocator, bytes[42..]),
     };
 }
 
@@ -327,10 +366,18 @@ pub fn encodeForward(f: Forward, buf: []u8) void {
 }
 
 pub fn decodeForward(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!Forward {
+    return parseForward(true, allocator, bytes);
+}
+
+fn parseForward(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!Forward {
     if (bytes.len < 4) return error.InvalidLength;
     const len: usize = std.mem.readInt(u32, bytes[0..4], .little);
     if (4 + len != bytes.len) return error.InvalidLength;
-    return .{ .entry_bytes = try allocator.dupe(u8, bytes[4..]) };
+    return .{ .entry_bytes = try keep(own, allocator, bytes[4..]) };
 }
 
 // -- slot ------------------------------------------------------------------
@@ -367,12 +414,20 @@ pub fn encodeSlotRecord(reslotted: bool, record: []const u8, buf: []u8) void {
 }
 
 pub fn decodeSlot(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!SlotMsg {
+    return parseSlot(true, allocator, bytes);
+}
+
+fn parseSlot(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!SlotMsg {
     if (bytes.len < 5) return error.InvalidLength;
     if (bytes[0] > 1) return error.InvalidValue;
     const rec_len: usize = std.mem.readInt(u32, bytes[1..5], .little);
     if (5 + rec_len != bytes.len) return error.InvalidLength;
-    const record = try allocator.dupe(u8, bytes[5..]);
-    errdefer allocator.free(record);
+    const record = try keep(own, allocator, bytes[5..]);
+    errdefer if (own) allocator.free(record);
     const rec = segment.decodeRecord(record) catch return error.InvalidValue;
     // The record must fill the payload exactly. `decodeRecord` reads the
     // record's *own* length prefix and ignores whatever follows it, so a
@@ -444,13 +499,21 @@ pub fn encodeSyncPage(p: SyncPage, buf: []u8) void {
 }
 
 pub fn decodeSyncPage(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!SyncPage {
+    return parseSyncPage(true, allocator, bytes);
+}
+
+fn parseSyncPage(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!SyncPage {
     if (bytes.len < 36) return error.InvalidLength;
     const rec_len: usize = std.mem.readInt(u32, bytes[32..36], .little);
     if (36 + rec_len != bytes.len) return error.InvalidLength;
     return .{
         .journal_id = bytes[0..16].*,
         .next = readPosition(bytes[16..32]),
-        .records = try allocator.dupe(u8, bytes[36..]),
+        .records = try keep(own, allocator, bytes[36..]),
     };
 }
 
@@ -515,6 +578,14 @@ pub fn encodeReadReq(r: ReadReq, buf: []u8) void {
 }
 
 pub fn decodeReadReq(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!ReadReq {
+    return parseReadReq(true, allocator, bytes);
+}
+
+fn parseReadReq(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!ReadReq {
     if (bytes.len < 2 + 22) return error.InvalidLength;
     const name_len: usize = std.mem.readInt(u16, bytes[0..2], .little);
     const off = 2 + name_len;
@@ -523,7 +594,7 @@ pub fn decodeReadReq(allocator: std.mem.Allocator, bytes: []const u8) DecodeErro
     var max_buf: [4]u8 = undefined;
     @memcpy(&max_buf, bytes[off + 18 .. off + 22]);
     return .{
-        .journal = try allocator.dupe(u8, bytes[2..off]),
+        .journal = try keep(own, allocator, bytes[2..off]),
         .from = readPosition(bytes[off .. off + 16]),
         .include_stale = bytes[off + 16] == 1,
         .include_expired = bytes[off + 17] == 1,
@@ -557,6 +628,14 @@ pub fn encodeReadPage(p: ReadPage, buf: []u8) void {
 }
 
 pub fn decodeReadPage(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!ReadPage {
+    return parseReadPage(true, allocator, bytes);
+}
+
+fn parseReadPage(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!ReadPage {
     if (bytes.len < 20) return error.InvalidLength;
     const rec_len: usize = std.mem.readInt(u32, bytes[16..20], .little);
     const off = 20 + rec_len;
@@ -568,9 +647,9 @@ pub fn decodeReadPage(allocator: std.mem.Allocator, bytes: []const u8) DecodeErr
     // See `decodeAppend`: the first allocation needs a failure path, and
     // here it is the page itself - up to a whole frame - freed or orphaned
     // by a two-byte refusal string's allocation.
-    const records = try allocator.dupe(u8, bytes[20..off]);
-    errdefer allocator.free(records);
-    const refusal = try allocator.dupe(u8, bytes[off + 2 ..]);
+    const records = try keep(own, allocator, bytes[20..off]);
+    errdefer if (own) allocator.free(records);
+    const refusal = try keep(own, allocator, bytes[off + 2 ..]);
     return .{
         .next = readPosition(bytes[0..16]),
         .records = records,
@@ -603,6 +682,14 @@ pub fn encodeSettings(s: Settings, buf: []u8) void {
 }
 
 pub fn decodeSettings(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!Settings {
+    return parseSettings(true, allocator, bytes);
+}
+
+fn parseSettings(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!Settings {
     if (bytes.len < 2 + 4) return error.InvalidLength;
     const name_len: usize = std.mem.readInt(u16, bytes[0..2], .little);
     const off = 2 + name_len;
@@ -612,9 +699,9 @@ pub fn decodeSettings(allocator: std.mem.Allocator, bytes: []const u8) DecodeErr
     const changes_len: usize = std.mem.readInt(u32, &len_buf, .little);
     if (off + 4 + changes_len != bytes.len) return error.InvalidLength;
     // See `decodeAppend`.
-    const journal = try allocator.dupe(u8, bytes[2..off]);
-    errdefer allocator.free(journal);
-    const changes = try allocator.dupe(u8, bytes[off + 4 ..]);
+    const journal = try keep(own, allocator, bytes[2..off]);
+    errdefer if (own) allocator.free(journal);
+    const changes = try keep(own, allocator, bytes[off + 4 ..]);
     return .{ .journal = journal, .changes = changes };
 }
 
@@ -690,6 +777,14 @@ pub fn decodeMembersPage(
     allocator: std.mem.Allocator,
     bytes: []const u8,
 ) DecodeError!MembersPage {
+    return parseMembersPage(true, allocator, bytes);
+}
+
+fn parseMembersPage(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) DecodeError!MembersPage {
     if (bytes.len < 26) return error.InvalidLength;
     const count: usize = std.mem.readInt(u16, bytes[24..26], .little);
     // A member costs at least 34 bytes on the wire (16 id + 16 seniority +
@@ -704,7 +799,7 @@ pub fn decodeMembersPage(
     const members = try allocator.alloc(MemberInfo, count);
     var done: usize = 0;
     errdefer {
-        for (members[0..done]) |m| allocator.free(m.address);
+        if (own) for (members[0..done]) |m| allocator.free(m.address);
         allocator.free(members);
     }
     var off: usize = 26;
@@ -722,7 +817,7 @@ pub fn decodeMembersPage(
         members[done] = .{
             .id = bytes[off..][0..16].*,
             .seniority = readPosition(bytes[off + 16 .. off + 32]),
-            .address = try allocator.dupe(u8, bytes[off + 34 .. off + 34 + addr_len]),
+            .address = try keep(own, allocator, bytes[off + 34 .. off + 34 + addr_len]),
         };
         off += 34 + addr_len;
     }
@@ -746,11 +841,15 @@ pub const MarkStale = struct {
         chain.encodeStalePayload(.{ .target = self.target }, out[self.journal.len..][0..24]);
     }
 
-    fn decodeBody(allocator: std.mem.Allocator, bytes: []const u8) DecodeError!MarkStale {
+    fn decodeBody(
+        comptime own: bool,
+        allocator: std.mem.Allocator,
+        bytes: []const u8,
+    ) DecodeError!MarkStale {
         if (bytes.len < 24 or bytes.len - 24 > std.math.maxInt(u16)) return error.InvalidLength;
         const end = bytes.len - 24;
         const stale = try chain.decodeStalePayload(bytes[end..]);
-        return .{ .journal = try allocator.dupe(u8, bytes[0..end]), .target = stale.target };
+        return .{ .journal = try keep(own, allocator, bytes[0..end]), .target = stale.target };
     }
 };
 
@@ -893,6 +992,22 @@ pub fn encode(m: Message, buf: []u8) void {
 /// Decodes a frame body (`version | kind | payload`) into a message. The
 /// result owns its variable-length parts via `allocator`.
 pub fn decode(allocator: std.mem.Allocator, body: []const u8) DecodeError!Message {
+    return parse(true, allocator, body);
+}
+
+/// `decode` without the copies, for a caller that keeps `body` alive and unchanged for as long as
+/// it uses the message: the same checks, refusals and values, but the variable-length parts point
+/// into `body`. Only a `members_page`'s member list is allocated, so hand it an arena and never
+/// call `Message.deinit` on the result.
+pub fn decodeBorrowed(allocator: std.mem.Allocator, body: []const u8) DecodeError!Message {
+    return parse(false, allocator, body);
+}
+
+fn parse(
+    comptime own: bool,
+    allocator: std.mem.Allocator,
+    body: []const u8,
+) DecodeError!Message {
     if (body.len < 2) return error.InvalidLength;
     if (body[0] != version) return error.BadVersion;
     const kind_int = body[1];
@@ -904,24 +1019,24 @@ pub fn decode(allocator: std.mem.Allocator, body: []const u8) DecodeError!Messag
     const kind: Kind = @fromBackingInt(@intCast(kind_int));
     const payload = body[2..];
     return switch (kind) {
-        .hello => .{ .hello = try decodeHello(allocator, payload) },
-        .hello_ack => .{ .hello_ack = try decodeHelloAck(allocator, payload) },
-        .mark_stale => .{ .mark_stale = try MarkStale.decodeBody(allocator, payload) },
-        .checked_append => .{ .checked_append = try decodeAppend(allocator, payload) },
-        .append => .{ .append = try decodeAppend(allocator, payload) },
-        .ack => .{ .ack = try decodeAck(allocator, payload) },
-        .forward => .{ .forward = try decodeForward(allocator, payload) },
-        .slot => .{ .slot = try decodeSlot(allocator, payload) },
+        .hello => .{ .hello = try parseHello(own, allocator, payload) },
+        .hello_ack => .{ .hello_ack = try parseHelloAck(own, allocator, payload) },
+        .mark_stale => .{ .mark_stale = try MarkStale.decodeBody(own, allocator, payload) },
+        .checked_append => .{ .checked_append = try parseAppend(own, allocator, payload) },
+        .append => .{ .append = try parseAppend(own, allocator, payload) },
+        .ack => .{ .ack = try parseAck(own, allocator, payload) },
+        .forward => .{ .forward = try parseForward(own, allocator, payload) },
+        .slot => .{ .slot = try parseSlot(own, allocator, payload) },
         .sync_req => .{ .sync_req = try decodeSyncReq(payload) },
-        .sync_page => .{ .sync_page = try decodeSyncPage(allocator, payload) },
+        .sync_page => .{ .sync_page = try parseSyncPage(own, allocator, payload) },
         .heartbeat => .{ .heartbeat = try decodeHeartbeat(payload) },
-        .read_req => .{ .read_req = try decodeReadReq(allocator, payload) },
-        .read_page => .{ .read_page = try decodeReadPage(allocator, payload) },
-        .settings => .{ .settings = try decodeSettings(allocator, payload) },
+        .read_req => .{ .read_req = try parseReadReq(own, allocator, payload) },
+        .read_page => .{ .read_page = try parseReadPage(own, allocator, payload) },
+        .settings => .{ .settings = try parseSettings(own, allocator, payload) },
         .merge_offer => .{ .merge_offer = try decodeMergeOffer(payload) },
         .merge_ack => if (payload.len != 0) return error.InvalidLength else .merge_ack,
         .members_req => if (payload.len != 0) return error.InvalidLength else .members_req,
-        .members_page => .{ .members_page = try decodeMembersPage(allocator, payload) },
+        .members_page => .{ .members_page = try parseMembersPage(own, allocator, payload) },
     };
 }
 
@@ -1436,4 +1551,196 @@ test "operator retention requests preserve their kind and validate the target le
     defer checked.deinit(test_alloc);
     try std.testing.expectEqualStrings("a\nb", checked.checked_append.payload);
     try std.testing.expectEqual(@as(u64, 5), checked.checked_append.ttl_ms);
+}
+
+/// One message of every kind, with fixed contents, for the pinned-bytes tests.
+fn goldenMessages(members: *[2]MemberInfo) [18]Message {
+    members.* = .{
+        .{ .id = test_id, .seniority = .{ .epoch = 1, .seq = 1 }, .address = "" },
+        .{ .id = @splat(7), .seniority = test_pos, .address = "127.0.0.1:6402" },
+    };
+    const append_msg = Append{ .journal = "events", .payload = "a payload", .ttl_ms = 5000 };
+    const id = entry.Id{ .author = test_id, .author_seq = 0x0102030405060708 };
+    var en = entry.Entry{
+        .kind = .data,
+        .journal = test_id,
+        .author = test_id,
+        .author_seq = 1,
+        .author_ts_ms = 1_700_000_000_000,
+        .ttl_ms = 9,
+        .payload_hash = entry.payloadHash("hi"),
+        .payload_len = 2,
+        .payload_omitted = false,
+        .signature = @splat(0xA5),
+        .payload = "hi",
+    };
+    return .{
+        .{ .hello = .{
+            .member_id = test_id,
+            .public_key = test_key,
+            .genesis_hash = test_hash,
+            .address = "127.0.0.1:6401",
+        } },
+        .{ .hello_ack = .{
+            .admitted = true,
+            .refusal = .prompt_pending,
+            .member_id = test_id,
+            .address = "node-a",
+            .genesis_hash = test_hash,
+            .epoch = 4,
+            .leader = @splat(9),
+        } },
+        .{ .append = append_msg },
+        .{ .checked_append = append_msg },
+        .{ .mark_stale = .{ .journal = "events", .target = id } },
+        .{ .ack = .{ .id = id, .position = test_pos, .refusal = "no_leader" } },
+        .{ .forward = .{ .entry_bytes = "entry bytes" } },
+        .{ .slot = .{
+            .reslotted = true,
+            .record = &.{},
+            .sl = .{
+                .epoch = 1,
+                .seq = 2,
+                .slot_ts_ms = 1_700_000_000_001,
+                .entry_hash = entry.entryHash(&en),
+                .prev_slot_hash = @splat(3),
+                .leader = test_id,
+                .signature = @splat(0x5A),
+            },
+            .en = en,
+        } },
+        .{ .sync_req = .{ .journal_id = test_id, .from = test_pos, .max_bytes = 65536 } },
+        .{ .sync_page = .{ .journal_id = test_id, .next = test_pos, .records = "records" } },
+        .{ .heartbeat = .{
+            .member_id = test_id,
+            .epoch = 3,
+            .head = test_pos,
+            .last_ack = .{ .epoch = 1, .seq = 8 },
+        } },
+        .{ .read_req = .{
+            .journal = "events",
+            .from = test_pos,
+            .include_stale = true,
+            .include_expired = false,
+            .max_bytes = 4096,
+        } },
+        .{ .read_page = .{ .next = test_pos, .records = "records", .refusal = "refused" } },
+        .{ .settings = .{ .journal = "events", .changes = "\x01\x00\x02\x00\x01\x00\x2a" } },
+        .{ .merge_offer = .{ .branch_leader = test_id, .branch_head = test_pos } },
+        .merge_ack,
+        .members_req,
+        .{ .members_page = .{ .epoch = 3, .leader = test_id, .members = members } },
+    };
+}
+
+/// The bytes `goldenMessages` encoded to before the codec was last optimised. The slot is
+/// pinned by digest: it is long, and its layout has its own tests in segment.zig.
+const golden_hex = [18][]const u8{
+    "01013031323334353637383961626364656642424242424242424242424242424242424242424242" ++
+        "42424242424242424242131313131313131313131313131313131313131313131313131313131313" ++
+        "13130e003132372e302e302e313a36343031",
+    "010201033031323334353637383961626364656606006e6f64652d61131313131313131313131313" ++
+        "13131313131313131313131313131313131313130400000000000000090909090909090909090909" ++
+        "09090909",
+    "010306006576656e74730900000061207061796c6f61648813000000000000",
+    "011106006576656e74730900000061207061796c6f61648813000000000000",
+    "01126576656e7473303132333435363738396162636465660807060504030201",
+    "01043031323334353637383961626364656608070605040302010200000000000000030000000000" ++
+        "000009006e6f5f6c6561646572",
+    "01050b000000656e747279206279746573",
+    "ca6e9a311a1d8d7fec54c0937e494d12bd1cd9e1b2aa04387c44274359fa4649",
+    "0107303132333435363738396162636465660200000000000000030000000000000000000100",
+    "01083031323334353637383961626364656602000000000000000300000000000000070000007265" ++
+        "636f726473",
+    "01093031323334353637383961626364656603000000000000000200000000000000030000000000" ++
+        "000001000000000000000800000000000000",
+    "010a06006576656e747302000000000000000300000000000000010000100000",
+    "010b02000000000000000300000000000000070000007265636f726473070072656675736564",
+    "010c06006576656e7473070000000100020001002a",
+    "010d3031323334353637383961626364656602000000000000000300000000000000",
+    "010e",
+    "010f",
+    "01100300000000000000303132333435363738396162636465660200303132333435363738396162" ++
+        "63646566010000000000000001000000000000000000070707070707070707070707070707070200" ++
+        "00000000000003000000000000000e003132372e302e302e313a36343032",
+};
+
+test "every message kind encodes to its pinned bytes" {
+    var infos: [2]MemberInfo = undefined;
+    var seen: std.EnumSet(Kind) = .empty;
+    for (goldenMessages(&infos), golden_hex) |m, want| {
+        seen.insert(m.kind());
+        const buf = try test_alloc.alloc(u8, encodedLen(m));
+        defer test_alloc.free(buf);
+        @memset(buf, 0xEE); // a byte the encoder forgets shows up
+        encode(m, buf);
+        var digest: [32]u8 = undefined;
+        crypto.hash.sha2.Sha256.hash(buf, &digest, .{});
+        const got = if (m.kind() == .slot) &digest else buf;
+        const hex = try std.fmt.allocPrint(test_alloc, "{x}", .{got});
+        defer test_alloc.free(hex);
+        try std.testing.expectEqualStrings(want, hex);
+    }
+    try std.testing.expectEqual(seen.count(), std.enums.values(Kind).len);
+}
+
+/// Folds what `decode` makes of `body` into `hash`: the refusal's name, or the message encoded
+/// again. Hashing the outcome of a whole corpus pins every refusal and its precedence at once.
+fn hashOutcome(hash: *crypto.hash.sha2.Sha256, body: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(test_alloc);
+    defer arena.deinit();
+    var got = decode(test_alloc, body) catch |err| {
+        hash.update(@errorName(err));
+        return std.testing.expectError(err, decodeBorrowed(arena.allocator(), body));
+    };
+    defer got.deinit(test_alloc);
+    const again = try test_alloc.alloc(u8, encodedLen(got));
+    defer test_alloc.free(again);
+    encode(got, again);
+    hash.update(again);
+    // The borrowing decoder reads the same message out of the same bytes.
+    const borrowed = try decodeBorrowed(arena.allocator(), body);
+    try std.testing.expectEqualDeep(got, borrowed);
+}
+
+test "every truncation, extension and damaged byte decodes to its pinned outcome" {
+    var infos: [2]MemberInfo = undefined;
+    var hash = crypto.hash.sha2.Sha256.init(.{});
+    for (goldenMessages(&infos)) |m| {
+        const len = encodedLen(m);
+        const buf = try test_alloc.alloc(u8, len + 1);
+        defer test_alloc.free(buf);
+        encode(m, buf[0..len]);
+        buf[len] = 0;
+        for (0..len + 2) |n| {
+            // `mark_stale` takes its name's length from the body's, so a shorter body is a
+            // shorter name; everything else refuses a body that is not exactly as long.
+            if (n < len and m.kind() != .mark_stale)
+                try std.testing.expectError(error.InvalidLength, decode(test_alloc, buf[0..n]));
+            try hashOutcome(&hash, buf[0..n]);
+        }
+        for (0..len) |i| for ([_]u8{ 1, 2, 0x80, 0xFF }) |flip| {
+            buf[i] ^= flip;
+            try hashOutcome(&hash, buf[0..len]);
+            buf[i] ^= flip;
+        };
+    }
+    const hex = try std.fmt.allocPrint(test_alloc, "{x}", .{&hash.finalResult()});
+    defer test_alloc.free(hex);
+    const want = "2ee1c8f3d6692c937c33b6b4c1ec8e10688e3c0e1b79ddc56623753375b5a9a2";
+    try std.testing.expectEqualStrings(want, hex);
+}
+
+test "a borrowed decode allocates only a member list" {
+    var infos: [2]MemberInfo = undefined;
+    for (goldenMessages(&infos)) |m| {
+        const buf = try test_alloc.alloc(u8, encodedLen(m));
+        defer test_alloc.free(buf);
+        encode(m, buf);
+        var counting = std.testing.FailingAllocator.init(test_alloc, .{});
+        const got = try decodeBorrowed(counting.allocator(), buf);
+        const lists: usize = @intFromBool(m == .members_page);
+        try std.testing.expectEqual(lists, counting.allocations);
+        if (got == .members_page) counting.allocator().free(got.members_page.members);
+    }
 }

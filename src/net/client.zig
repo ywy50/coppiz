@@ -92,7 +92,7 @@ pub const Client = struct {
         genesis_hash: [32]u8,
         my_address: []const u8,
     ) !Client {
-        var tcp = transport.TcpTransport{ .allocator = allocator };
+        var tcp = transport.TcpTransport{ .allocator = allocator, .send_at_once = false };
         return connectTransport(
             allocator,
             io,
@@ -108,9 +108,13 @@ pub const Client = struct {
     /// Reads one frame and decodes it into the client's arena; the result
     /// is valid until the next `recvMessage`.
     fn recvMessage(self: *Client) !message.Message {
-        _ = self.arena.reset(.retain_capacity);
-        const body = try self.recvBounded();
+        const body = try self.recvBody();
         return message.decode(self.arena.allocator(), body);
+    }
+
+    fn recvBody(self: *Client) ![]u8 {
+        _ = self.arena.reset(.retain_capacity);
+        return self.recvBounded();
     }
 
     /// Reads one frame with a deadline, returning `error.Timeout` when the
@@ -129,8 +133,11 @@ pub const Client = struct {
     /// `Io.Threaded`'s `netReadPosix` routes through `errnoBug` (a
     /// `std.debug.panic` in a debug build), while `Io.Kqueue`'s `netRead`
     /// treats `EAGAIN` as "register a read filter and yield" and so ignores
-    /// the option entirely. So the read runs as a concurrent task and this
-    /// one waits on its completion event against an absolute deadline.
+    /// the option entirely. So the connection is asked to bound the read
+    /// itself (`Conn.recvUntil`: a timed wait before each socket read, no
+    /// second thread), and where it cannot, the read runs as a concurrent
+    /// task and this one waits on its completion event against an absolute
+    /// deadline.
     ///
     /// On expiry the read is ended with `Conn.shutdown`, which exists for
     /// exactly this - waking a blocked reader without freeing the
@@ -140,6 +147,15 @@ pub const Client = struct {
     fn recvBounded(self: *Client) ![]u8 {
         const arena_alloc = self.arena.allocator();
         if (self.recv_timeout_ms <= 0) return self.conn.recv(self.io, arena_alloc);
+        // Converted to an absolute deadline once, on entry: the budget is
+        // the total wait, not a fresh allowance per wakeup.
+        const budget: std.Io.Timeout = .{ .duration = .{
+            .raw = std.Io.Duration.fromMilliseconds(self.recv_timeout_ms),
+            .clock = .awake,
+        } };
+        const deadline = budget.toDeadline(self.io);
+        const timed = try self.conn.recvUntil(self.io, arena_alloc, deadline);
+        if (timed) |body| return body;
         var task: RecvTask = .{
             .conn = &self.conn,
             .io = self.io,
@@ -152,13 +168,7 @@ pub const Client = struct {
             // honest; claiming a bound that is not there would not be.
             return self.conn.recv(self.io, arena_alloc);
         };
-        // Converted to an absolute deadline once, on entry: the budget is
-        // the total wait, not a fresh allowance per wakeup.
-        const budget: std.Io.Timeout = .{ .duration = .{
-            .raw = std.Io.Duration.fromMilliseconds(self.recv_timeout_ms),
-            .clock = .awake,
-        } };
-        const outcome = waitRecv(self.io, &task.done, budget.toDeadline(self.io));
+        const outcome = waitRecv(self.io, &task.done, deadline);
         if (outcome != .ready) self.conn.shutdown(self.io);
         future.await(self.io);
         // The task's own result wins even on expiry: a frame that landed in
@@ -268,9 +278,12 @@ pub const Client = struct {
                 .from = position,
                 .include_stale = include_stale,
                 .include_expired = include_expired,
-                .max_bytes = 64 * 1024,
+                .max_bytes = page_bytes,
             } });
-            const reply = try self.recvMessage();
+            // The records are read where they arrived. They only go to the
+            // callback, and the arena keeps the body as long as a copy.
+            const body = try self.recvBody();
+            const reply = try message.decodeBorrowed(self.arena.allocator(), body);
             const page = switch (reply) {
                 .read_page => |p| p,
                 else => return error.ProtocolError,
@@ -318,6 +331,11 @@ pub const Client = struct {
         return self.receiveAck();
     }
 };
+
+/// What every page of a read asks for. The same for each page on purpose: a
+/// node that meets a damaged record refuses the whole page it is on, so the
+/// size decides which record a read of a damaged journal still delivers.
+const page_bytes: u32 = 64 * 1024;
 
 /// One frame read, run as a concurrent task so the caller can bound it.
 /// `run` publishes `result` before `done`, and `done.set` releases, so a
@@ -486,18 +504,10 @@ test "a client request a live peer never answers times out over TCP" {
     // Conn.recv with no bound. Over the hub Direction supplies one; over
     // TCP - the production path - nothing did, so a peer that accepts the
     // connection and then answers nothing parked the caller forever.
-    var address_buf: [32]u8 = undefined;
-    var address: []const u8 = undefined;
-    var listener: transport.Listener = undefined;
-    // A fixed base with a linear probe, like the transport's own TCP test.
-    var port: u16 = 29976;
-    while (true) : (port += 1) {
-        if (port > 29976 + 64) return error.NoFreeLoopbackPort;
-        address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port});
-        listener = transport.tcpListen(test_alloc, tio, address) catch continue;
-        break;
-    }
+    var listener = try transport.tcpListen(test_alloc, tio, "127.0.0.1:0");
     defer listener.close(tio);
+    var address_buf: [32]u8 = undefined;
+    const address = try transport.listenerAddress(listener, &address_buf);
 
     var group: std.Io.Group = .init;
     try group.concurrent(tio, silentAfterHello, .{&listener});
@@ -578,4 +588,67 @@ test "a journal name past the wire's u16 length cap is refused before encoding" 
     const long = &@as([65536]u8, @splat('j'));
     try std.testing.expectError(error.JournalNameTooLong, checkJournalName(long));
     try checkJournalName("main");
+}
+
+/// Serves three pages and keeps the bytes of every request that asked for one.
+const PageServer = struct {
+    listener: *transport.Listener,
+    requests: [3][]u8 = @splat(&.{}),
+
+    fn run(self: *PageServer) error{Canceled}!void {
+        var conn = self.listener.accept(tio) catch return;
+        defer conn.close(tio);
+        test_alloc.free(conn.recv(tio, test_alloc) catch return);
+        for (&self.requests, 1..) |*request, i| {
+            request.* = conn.recv(tio, test_alloc) catch return;
+            const last = i == self.requests.len;
+            sendTestMessage(&conn, .{ .read_page = .{
+                .next = if (last) .{ .epoch = 0, .seq = 0 } else .{ .epoch = 1, .seq = 100 * i },
+                .records = &.{},
+            } }) catch return;
+        }
+    }
+};
+
+test "every page of a read is asked for by the same size, from where the last one ended" {
+    // A node that meets a damaged record refuses the whole page it is on.
+    // Pages of another size, or a cursor that skips, would change which
+    // record a read of a damaged journal stops at, and whether it fails.
+    var hub = transport.Hub.init(test_alloc);
+    defer hub.deinit(tio);
+    var listener = try hub.listen(tio, test_alloc, "server");
+    defer listener.close(tio);
+    var dialer = try hub.dialer(test_alloc, "client");
+    defer dialer.deinit();
+    var server = PageServer{ .listener = &listener };
+    defer for (server.requests) |request| test_alloc.free(request);
+    var group: std.Io.Group = .init;
+    try group.concurrent(tio, PageServer.run, .{&server});
+
+    const id: [16]u8 = @splat(1);
+    const key: [32]u8 = @splat(2);
+    const no_genesis: [32]u8 = @splat(0);
+    var client = try Client
+        .connectTransport(test_alloc, tio, dialer, "server", id, key, no_genesis, "client");
+    defer client.deinit();
+    var seen: usize = 0;
+    try client.read("events", null, false, true, &seen, ignoreRecord);
+    try group.await(tio);
+
+    const from = [_]slot.Position{
+        .{ .epoch = 0, .seq = 0 },
+        .{ .epoch = 1, .seq = 100 },
+        .{ .epoch = 1, .seq = 200 },
+    };
+    for (from, server.requests) |position, request| {
+        var got = try message.decode(test_alloc, request);
+        defer got.deinit(test_alloc);
+        try std.testing.expectEqualDeep(message.ReadReq{
+            .journal = "events",
+            .from = position,
+            .include_stale = false,
+            .include_expired = true,
+            .max_bytes = 64 * 1024,
+        }, got.read_req);
+    }
 }
