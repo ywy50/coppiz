@@ -547,6 +547,16 @@ pub const Node = struct {
         const fold = &js.fold;
         const through = fold.head orelse return null;
 
+        // Asked before anything is built, because the usual answer for an
+        // idle journal is "nothing" and it would cost two signatures. The
+        // stamp is the one the slot gets, unless the clock moves on first.
+        if (self.control.epoch == null) return error.NoEpoch;
+        const now_ms: u64 = @intCast(@max(@as(i64, 0), self.now(self.io)));
+        const stamp = @max(now_ms, fold.last_slot_ts_ms);
+        var removed = try self.removalIds(fold, through, @intCast(stamp), true);
+        defer self.allocator.free(removed);
+        if (removed.len == 0) return null; // never emit an empty removal set (G7)
+
         var buf: [16]u8 = undefined;
         chain.encodeCheckpointPayload(.{ .expire_through = through }, &buf);
         var en = entry.Entry{
@@ -573,8 +583,11 @@ pub const Node = struct {
         // entries an earlier checkpoint already reclaimed, so an idle
         // journal emits nothing (bug
         // 2026-08-30-removed-entries-re-enter-the-removal-set).
-        const removed = try self.removalIds(fold, through, @intCast(sl.slot_ts_ms), true);
-        defer self.allocator.free(removed);
+        if (sl.slot_ts_ms != stamp) {
+            const at_slot = try self.removalIds(fold, through, @intCast(sl.slot_ts_ms), true);
+            self.allocator.free(removed);
+            removed = at_slot;
+        }
         if (removed.len == 0) {
             self.allocator.free(en.payload); // never emit an empty removal set (G7)
             return null;
@@ -2640,5 +2653,61 @@ test "group recovery skips the slotted prefix and drains the remaining queue in 
         try std.testing.expectEqual(3, node.head(jid).?.seq);
         try std.testing.expectEqual(0, node.queue.queued_bytes);
         try std.testing.expectEqual(4, node.nextAuthorSeq(&node.journals.get(jid).?.fold));
+    }
+}
+
+test "a checkpoint is stamped, and filled, by the clock its slot reads" {
+    // The empty-set question is asked before the slot exists, so the clock
+    // can move between the two. The set has to be the slot's: what a member
+    // folds is computed from the slot's stamp.
+    const Clock = struct {
+        var at: i64 = 0;
+        var step: i64 = 0;
+        fn read(_: std.Io) i64 {
+            defer at += step;
+            return at;
+        }
+    };
+    var env = TestEnv.init();
+    defer env.deinit();
+    Clock.at = 1000;
+    Clock.step = 0;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &Clock.read);
+    var node = try Node.open(test_alloc, tio, try env.dataDir(), .{ .now = &Clock.read });
+    defer node.deinit();
+    const j = node.journalIdByName("main").?;
+    const enforce = schema.keyIndex("ttl.enforce").?;
+    const ttl_action = schema.keyIndex("ttl.action").?;
+    try node.changeSettings(j, &.{
+        .{ .key = enforce, .value = .{ .enum_value = schema.enumValue(enforce, "per_entry").? } },
+        .{ .key = ttl_action, .value = .{
+            .enum_value = schema.enumValue(ttl_action, "delete").?,
+        } },
+    });
+    const first = try node.append(j, "first", 100);
+    const second = try node.append(j, "second", 105);
+    const fold = &node.journals.get(j).?.fold;
+
+    // Nothing is due yet: no entry is authored and the head stays.
+    const head = fold.head;
+    Clock.at = 1099;
+    try node.checkpoint(j);
+    try std.testing.expectEqual(head, fold.head);
+    try std.testing.expectEqual(@as(usize, 0), fold.checkpoints.items.len);
+
+    // Only `first` is due when the question is asked, both by the time the
+    // slot is stamped. The fold and the compaction both take the slot's.
+    Clock.at = 1100;
+    Clock.step = 5;
+    try node.checkpoint(j);
+    Clock.step = 0;
+    try std.testing.expectEqual(@as(usize, 1), fold.checkpoints.items.len);
+    try std.testing.expect(fold.last_slot_ts_ms >= 1105);
+    for ([_]entry.Id{ first, second }) |id| {
+        const info = fold.entries.get(id).?;
+        try std.testing.expect(info.removed);
+        var buf: [512]u8 = undefined;
+        const rec = (try node.store.read(j, info.position, &buf)).?;
+        try std.testing.expect(rec.entry.?.payload_omitted);
     }
 }
