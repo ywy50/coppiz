@@ -223,6 +223,18 @@ const PositionIndex = struct {
         self.offsets.appendSliceAssumeCapacity(later.offsets.items);
     }
 
+    /// The nth position put, counted from one.
+    fn nth(self: *const PositionIndex, n: usize) ?slot.Position {
+        if (n == 0 or n > self.offsets.items.len) return null;
+        const i = std.sort.upperBound(Run, self.runs.items, n - 1, struct {
+            fn order(target: usize, run: Run) std.math.Order {
+                return std.math.order(target, run.start);
+            }
+        }.order) - 1;
+        const run = self.runs.items[i];
+        return .{ .epoch = run.first.epoch, .seq = run.first.seq + (n - 1 - run.start) };
+    }
+
     /// The position put last.
     fn newest(self: *const PositionIndex) ?slot.Position {
         const run = self.runs.getLastOrNull() orelse return null;
@@ -584,6 +596,21 @@ pub const Store = struct {
     }
 
     /// How many records a journal's index knows; 0 for an unknown journal.
+    pub fn nthPosition(self: *const Store, journal_id: [16]u8, n: usize) ?slot.Position {
+        return if (self.journals.get(journal_id)) |jd| jd.index.nth(n) else null;
+    }
+
+    /// The slot of the record at a position, without its entry.
+    pub fn slotAt(self: *const Store, journal_id: [16]u8, position: slot.Position) !?slot.Slot {
+        const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        const where = jd.index.get(position) orelse return null;
+        var buf: [slot.encoded_len]u8 = undefined;
+        const at = where.offset + segment.record_prefix_len;
+        const file = jd.segments.items[where.segment].file;
+        if (try file.readPositionalAll(self.io, &buf, at) != buf.len) return error.Truncated;
+        return slot.decode(&buf);
+    }
+
     pub fn recordCount(self: *const Store, journal_id: [16]u8) usize {
         return if (self.journals.get(journal_id)) |jd| jd.index.count() else 0;
     }

@@ -321,6 +321,8 @@ const MemberState = struct {
     next_heartbeat_ms: u64 = 0,
     /// When to (re)dial; grows by `backoff_ms` on failures.
     dial_at_ms: u64 = 0,
+    /// When it was last dialed.
+    dialed_at_ms: u64 = 0,
     /// The current redial delay. Doubles on every failed dial or dropped
     /// connection up to `max_redial_backoff_ms`, and is reset to
     /// `initial_redial_backoff_ms` by `noteConnected` once a connection to
@@ -348,7 +350,57 @@ const ConnState = struct {
     /// The reader has been shut down and its peer-gone notice will destroy
     /// the conn; no further sends.
     closing: bool = false,
+    /// Pages asked for and not here yet. Every request is answered once and in
+    /// order, so with none due the next page is the one asked for.
+    pages_due: u32 = 0,
+    /// The next journal whose head is to be compared with theirs, null when
+    /// all are: the control chain first, then each data journal. Heartbeats
+    /// only tell the length of the control chain, and a broadcast missed
+    /// around a reconnect shows in nothing until the next one.
+    compare: ?usize = null,
 };
+
+/// What the leader of the part that stays is doing about another chain.
+const Talk = struct {
+    conn_id: u64,
+    /// `look`: do they hold all I hold? Then I only follow.
+    /// `seek`: walk back to a record we share. `fetch`: take what I lack.
+    step: enum { look, seek, fetch },
+    journal_id: [16]u8,
+    /// The number of my record that is being compared, and the next stride.
+    at: usize = 0,
+    back: usize = 1,
+    from: slot.Position = first_position,
+    /// The page asked for is on its way.
+    asked: bool = false,
+    /// Journals still to come.
+    rest: std.ArrayListUnmanaged([16]u8) = .empty,
+    /// Their control records that my chain lacks. Control chains are short.
+    branch: std.ArrayListUnmanaged(u8) = .empty,
+    /// The data journals they know.
+    theirs: std.AutoArrayHashMapUnmanaged([16]u8, void) = .empty,
+};
+
+/// My chain gives way to that of `to`. Nothing here is dropped before that
+/// member has said that it holds all of it.
+const Yielding = struct {
+    to: [16]u8,
+    offered_on: ?u64 = null,
+    offered_at_ms: u64 = 0,
+    offers: u8 = 0,
+    /// My chains when I offered them.
+    stamp: u64 = 0,
+    acked: bool = false,
+    /// After the ack: cutting each journal back to a record we share, the
+    /// control chain last. A crash in between only leads to a new offer.
+    journal_id: [16]u8 = undefined,
+    at: usize = 0,
+    back: usize = 1,
+    asked_on: ?u64 = null,
+    rest: std.ArrayListUnmanaged([16]u8) = .empty,
+};
+
+const first_position: slot.Position = .{ .epoch = 1, .seq = 1 };
 
 /// Who is told once an entry is durable, or that it is not.
 const Origin = union(enum) {
@@ -490,15 +542,6 @@ pub const ClusterNode = struct {
     syncing: std.atomic.Value(bool) = .init(false),
 
     next_conn_id: u64 = 1,
-    /// The first slot of my current branch (the epoch that opened it), and
-    /// the last slot before it (the common prefix both sides share). Every
-    /// new epoch sets them, including an ordinary failover that no partition
-    /// followed, so `becomeLoser` checks that `branch_start` opened at the
-    /// epoch the divergence is about before it truncates to `common_tail`
-    /// (bug 2026-08-29-branch-facts-never-reset). Both are cleared when a
-    /// merge ends and the branch no longer exists.
-    branch_start: ?slot.Position = null,
-    common_tail: ?slot.Position = null,
     /// The tick interval, recomputed from settings; read by whoever posts.
     tick_ms: std.atomic.Value(u32) = std.atomic.Value(u32).init(100),
     /// Set by `stop`; the loop exits on the next event once it is set.
@@ -519,21 +562,14 @@ pub const ClusterNode = struct {
     /// that have not slotted yet (the fold only advances when they do).
     my_seq: std.AutoHashMapUnmanaged([16]u8, u64) = .empty,
 
-    /// Merge state: when non-null, this member is the survivor of a healed
-    /// partition and is fetching the loser's branch to re-slot it. The
-    /// buffers hold the loser's raw records per journal; `merge_pending`
-    /// lists the data journals still to fetch.
-    merging_from: ?u64 = null,
-    /// Merge state, the loser's half: the conn a `merge_offer` was sent on
-    /// and whose `merge_ack` this member is waiting for. `merge_ack` carries
-    /// no body, so the conn is the only thing that binds an ack to the offer
-    /// it answers; without it any admitted member could truncate every data
-    /// journal here by sending one (bug
-    /// 2026-08-29-merge-ack-unauthenticated).
-    merging_to: ?u64 = null,
-    merge_buffers: std.AutoHashMapUnmanaged([16]u8, std.ArrayListUnmanaged(u8)) = .empty,
-    merge_pending: std.ArrayListUnmanaged([16]u8) = .empty,
-    /// Control `leave` entries deferred by doMergeControl: a re-slotted
+    /// Settling a split: see `onDivergence`.
+    talk: ?Talk = null,
+    /// Connections whose `merge_offer` waits until `talk` is over.
+    offers: std.ArrayListUnmanaged(u64) = .empty,
+    yielding: ?Yielding = null,
+    /// Whom to backfill from, after giving way or falling in behind.
+    follow: ?[16]u8 = null,
+    /// Control `leave` entries deferred by `slotBranch`: a re-slotted
     /// leave removes its target from the member table, and a data branch
     /// whose author it removes would then fail applyData's author lookup —
     /// so the leaves re-slot only after every data branch has folded (bug
@@ -620,10 +656,9 @@ pub const ClusterNode = struct {
         self.pending_locals.deinit(self.allocator);
         self.sync_cursors.deinit(self.allocator);
         self.my_seq.deinit(self.allocator);
-        var bit = self.merge_buffers.valueIterator();
-        while (bit.next()) |buf| buf.deinit(self.allocator);
-        self.merge_buffers.deinit(self.allocator);
-        self.merge_pending.deinit(self.allocator);
+        self.endTalk();
+        self.offers.deinit(self.allocator);
+        if (self.yielding) |*y| y.rest.deinit(self.allocator);
         for (self.merge_pending_leaves.items) |en| self.allocator.free(en.payload);
         self.merge_pending_leaves.deinit(self.allocator);
         var sit = self.seed_retry.keyIterator();
@@ -918,11 +953,9 @@ pub const ClusterNode = struct {
         }
     }
 
-    /// Re-derives my per-journal author_seq floor from the fold and the
-    /// queued-but-unslotted entries (which keep their original seqs on a
-    /// re-forward after restart), then re-forwards the queue.
+    /// My next number is past every entry of mine in the queue. It never goes
+    /// back: an entry that was cut from my chain keeps its number.
     fn resetMySeq(self: *ClusterNode) !void {
-        self.my_seq.clearRetainingCapacity();
         const Ctx = struct { self: *ClusterNode };
         var ctx = Ctx{ .self = self };
         try self.node.queue.scan(&ctx, struct {
@@ -1345,15 +1378,12 @@ pub const ClusterNode = struct {
         self.stirred = true;
         // A dead conn can strand an in-flight sync or a merge; release both.
         self.sync_in_flight = false;
-        if (self.merging_to == conn_id) self.merging_to = null;
-        if (self.merging_from == conn_id) {
-            self.merging_from = null;
-            var bit = self.merge_buffers.valueIterator();
-            while (bit.next()) |buf| buf.deinit(self.allocator);
-            self.merge_buffers.clearRetainingCapacity();
-            self.merge_pending.clearRetainingCapacity();
-            for (self.merge_pending_leaves.items) |en| self.allocator.free(en.payload);
-            self.merge_pending_leaves.clearRetainingCapacity();
+        if (self.talk) |*t| if (t.conn_id == conn_id) self.endTalk();
+        if (std.mem.indexOfScalar(u64, self.offers.items, conn_id)) |i|
+            _ = self.offers.orderedRemove(i);
+        if (self.yielding) |*y| {
+            if (y.offered_on == conn_id) y.offered_on = null;
+            if (y.asked_on == conn_id) y.asked_on = null;
         }
         const cs = self.conns.get(conn_id) orelse return;
         if (cs.member_id) |id| {
@@ -1475,6 +1505,7 @@ pub const ClusterNode = struct {
     /// Every reading of the clock in `onTick` has its line here.
     pub fn nextTick(self: *ClusterNode) ?u64 {
         if (self.stirred or self.isSyncing() or self.sync_in_flight) return null;
+        if (self.talk != null or self.offers.items.len != 0) return null;
         var due: u64 = Mailbox.never;
         const suspect_after = self.settingU64("cluster.suspect_after_ms", 5000);
         // The leader's tick reads its queue, and stops the node when the file
@@ -1491,6 +1522,8 @@ pub const ClusterNode = struct {
                 due = @min(due, ms.next_heartbeat_ms);
             } else if (ms.dial_at_ms != 0) {
                 due = @min(due, ms.dial_at_ms);
+            } else if (self.shouldDial(kv.key_ptr.*)) {
+                due = @min(due, ms.dialed_at_ms +| sync_response_timeout_ms);
             }
         }
         var sit = self.seed_retry.iterator();
@@ -1579,6 +1612,13 @@ pub const ClusterNode = struct {
                 ms.dial_at_ms = 0;
                 if (!self.shouldDial(id.*)) continue;
                 self.spawnDial(self.allocator.dupe(u8, ms.address) catch continue);
+                ms.dialed_at_ms = now;
+            } else if (ms.dial_at_ms == 0 and self.shouldDial(id.*) and
+                now -| ms.dialed_at_ms >= sync_response_timeout_ms)
+            {
+                // It took the connection, but not as a member: it may not have
+                // folded my join yet. Nothing else would ever dial it again.
+                self.scheduleRedial(ms);
             }
         }
 
@@ -1616,6 +1656,8 @@ pub const ClusterNode = struct {
         }
         try self.driveCheckpoints();
         try self.driveBackfill();
+        self.compareHeads();
+        self.nextTalk();
         // Seed dials retry until a peer at that address is connected.
         var sit = self.seed_retry.iterator();
         while (sit.next()) |seed_entry| {
@@ -1663,6 +1705,7 @@ pub const ClusterNode = struct {
     }
 
     fn driveBackfill(self: *ClusterNode) !void {
+        if (self.yielding != null) return self.driveYield();
         if (!self.isSyncing() or self.sync_in_flight) return;
         // Pick the next journal to sync, control first, then each data
         // journal the fold knows.
@@ -1687,6 +1730,11 @@ pub const ClusterNode = struct {
         // a tick that beats the handshake must not clear syncing and strand
         // it permanently (bug 2026-08-28-sweep3-joiner-syncing-race).
         if (self.node.control.head == null) return;
+        // Broadcasts were dropped meanwhile, also some from after the last page.
+        if (self.syncPeerConn()) |conn_id| if (self.conns.getPtr(conn_id)) |cs| {
+            cs.compare = 0;
+        };
+        self.follow = null;
         self.setSyncing(false);
         try self.reforwardQueue();
     }
@@ -1827,9 +1875,17 @@ pub const ClusterNode = struct {
         }
     }
 
-    /// The connection to sync from: any connected member (the admitter
-    /// first, but any member serves pages).
+    /// The connection to backfill from. After a split the members' chains may
+    /// still differ, so the one this member follows comes first, then its
+    /// leader. Any member serves pages otherwise.
     fn syncPeerConn(self: *ClusterNode) ?u64 {
+        if (self.follow) |id| {
+            if (self.members.get(id)) |ms| {
+                if (ms.state != .lost) return ms.conn_id;
+            }
+            self.follow = null;
+        }
+        if (self.leaderConnId()) |conn_id| return conn_id;
         var mit = self.members.valueIterator();
         while (mit.next()) |ms| {
             if (ms.conn_id != null) return ms.conn_id;
@@ -2058,7 +2114,10 @@ pub const ClusterNode = struct {
         self.tick_ms.store(tick, .release);
     }
 
+    /// Whether this member slots entries. Not while it follows another chain
+    /// than the one it last led.
     fn isLeader(self: *ClusterNode) bool {
+        if (self.isSyncing()) return false;
         const epoch_state = self.node.control.epoch orelse return false;
         return std.mem.eql(u8, &epoch_state.leader, &self.node.member_id);
     }
@@ -2144,6 +2203,7 @@ pub const ClusterNode = struct {
             }
         }
         if (is_self_client) return;
+        if (self.conns.getPtr(conn_id)) |cs| cs.compare = 0;
 
         if (self.members.getPtr(h.member_id)) |ms| {
             ms.conn_id = conn_id;
@@ -2322,6 +2382,7 @@ pub const ClusterNode = struct {
         if (self.conns.getPtr(conn_id)) |cs| {
             cs.member_id = a.member_id;
             cs.role = .member;
+            cs.compare = 0;
         }
         if (self.members.get(a.member_id)) |ms| {
             if (ms.conn_id != null and ms.conn_id.? != conn_id) {
@@ -2982,25 +3043,12 @@ pub const ClusterNode = struct {
         self.commit();
         const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
         const sl = try self.node.slotFor(fold, en);
-        // Branch facts use the pre-apply epoch number: the fold's epoch
-        // advances with the apply, so comparing after it would never fire
-        // (bug 2026-08-30-three-member-merge-strands-the-losing-follower).
-        const prev_head = self.node.control.head;
-        const prev_epoch_number = if (self.node.control.epoch) |ep| ep.number else 0;
         const body = try slotFrame(self.allocator, &sl, en, reslotted);
         defer self.allocator.free(body);
         self.node.slotting = true;
         defer self.node.slotting = false;
         try self.node.applyReplicated(en.journal, &sl, en, reslotted, body[slot_record_at..]);
         self.stirred = true;
-        if (en.kind == .epoch) {
-            if (self.node.control.epoch) |ep| {
-                if (ep.number > prev_epoch_number and prev_head != null) {
-                    self.branch_start = sl.position();
-                    self.common_tail = prev_head;
-                }
-            }
-        }
         self.broadcast(&.{body});
         return sl;
     }
@@ -3082,7 +3130,6 @@ pub const ClusterNode = struct {
             .signature = undefined,
         };
         sl.signature = (try slot.signWith(try self.node.key(), &sl)).toBytes();
-        const prev_head = self.node.control.head;
         // Encode once for the store write and the broadcast, as in
         // `slotAndBroadcast`.
         const body = try slotFrame(self.allocator, &sl, &en, false);
@@ -3091,8 +3138,6 @@ pub const ClusterNode = struct {
         self.node.slotting = true;
         defer self.node.slotting = false;
         try self.node.applyReplicated(fold.journal_id, &sl, &en, false, record);
-        self.branch_start = sl.position();
-        self.common_tail = prev_head;
         self.broadcast(&.{body});
         // Queued writes from the previous term: this member is now the
         // leader, so slot them rather than waiting for a forward target.
@@ -3126,6 +3171,9 @@ pub const ClusterNode = struct {
     }
 
     fn leaderConnId(self: *ClusterNode) ?u64 {
+        // My leader's chain gives way together with mine, so what is queued
+        // waits for the next leader.
+        if (self.yielding != null) return null;
         // No epoch yet (a joiner before its first sync page): there is no
         // leader to forward to, which is a "not reachable" answer, not a
         // broken invariant — the caller keeps the entry queued.
@@ -3201,36 +3249,28 @@ pub const ClusterNode = struct {
         // record no later record chains onto. Leave a cursor behind so the
         // very next `driveBackfill` fetches it (bug
         // 2026-08-29-syncing-drops-the-newest-broadcast).
+        if (self.yielding) |*y| {
+            // Whoever leads the chain that stays may have changed meanwhile.
+            if (!y.acked and self.outranks(m.sl.leader, y.to)) {
+                y.to = m.sl.leader;
+                y.offered_on = null;
+                y.offers = 0;
+            }
+            return;
+        }
         if (self.isSyncing()) {
             try self.noteBackfillGap(jid);
             return;
         }
-        if (self.merging_from != null) return;
 
         // The epoch's liveness half: a member that disagrees keeps its
         // previous view — a partition, resolved by the merge.
+        // Its slot says who leads there: an epoch entry of a merged branch
+        // still names the leader it once had.
         if (en.kind == .epoch and !try self.epochAccepted(&en, &m.sl)) {
-            const payload = epoch.decodeEpochPayload(en.payload) catch {
-                // A malformed epoch payload is a protocol violation: drop
-                // the connection rather than silently keeping a stale view.
-                self.closeConn(conn_id);
-                return;
-            };
-            try self.onDivergence(conn_id, payload.leader, m.sl.epoch);
-            return;
+            const goes_on = std.mem.eql(u8, &m.sl.prev_slot_hash, &self.headHashFor(jid));
+            return self.onDivergence(conn_id, m.sl.leader, goes_on);
         }
-        // Note my branch facts when an epoch folds (before the fold moves):
-        // the fold's epoch number advances with the apply, so the
-        // "did this open a new term" comparison below must use the
-        // pre-apply number, or it never fires (bug
-        // 2026-08-30-three-member-merge-strands-the-losing-follower).
-        var prev_head: ?slot.Position = null;
-        var prev_epoch_number: u64 = 0;
-        if (en.kind == .epoch) {
-            prev_head = self.node.control.head;
-            if (self.node.control.epoch) |ep| prev_epoch_number = ep.number;
-        }
-
         // What this member still has to slot arrived first.
         if (self.writes.items.len != 0 and self.isLeader()) self.commit();
         const applied = applied: {
@@ -3255,14 +3295,12 @@ pub const ClusterNode = struct {
                 // 2026-08-28-follower-data-gap-stale; a different leader
                 // stays the partition-merge path below).
                 const my_leader = if (self.node.control.epoch) |ep| ep.leader else null;
-                if (my_leader != null and
-                    std.mem.eql(u8, &m.sl.leader, &my_leader.?) and
-                    !self.entryKnown(jid, en.id()))
-                {
+                if (my_leader != null and std.mem.eql(u8, &m.sl.leader, &my_leader.?)) {
+                    if (self.entryKnown(jid, en.id())) return;
                     _ = try self.requestSync(conn_id, jid, self.headFor(jid).next());
                     return;
                 }
-                try self.onDivergence(conn_id, m.sl.leader, m.sl.epoch);
+                try self.onDivergence(conn_id, m.sl.leader, false);
             },
             // An OutOfMemory mid-fold leaves the fold partially advanced;
             // the apply-side convention treats it as fatal (registerEntry),
@@ -3296,18 +3334,6 @@ pub const ClusterNode = struct {
         {
             self.trims.append(self.allocator, en.scopedId()) catch
                 self.node.queue.remove(jid, en.id()) catch {};
-        }
-        // Branch facts only move for a *live* epoch (a new term); a
-        // re-slotted epoch from a merge broadcast must not move them (the
-        // re-slot carries the current epoch number, so it never advances the
-        // fold). `prev_head` non-null means the chain existed before the
-        // epoch - a chainless member's genesis has no branch.
-        if (en.kind == .epoch) {
-            const ep = self.node.control.epoch orelse return;
-            if (ep.number > prev_epoch_number and prev_head != null) {
-                self.branch_start = m.sl.position();
-                self.common_tail = prev_head;
-            }
         }
         // A client awaiting this entry's slot — the wire client or an
         // embedded host (PRD 0005).
@@ -3374,7 +3400,7 @@ pub const ClusterNode = struct {
         // Gap catch-up: the peer is ahead of me.
         if (slot.Position.order(hb.head, my_head) == .gt) {
             const conn = ms.conn_id orelse return;
-            _ = self.requestSync(conn, self.node.control.journal_id, my_head.next()) catch false;
+            _ = self.requestSync(conn, self.node.control.journal_id, my_head) catch false;
         }
     }
 
@@ -3411,31 +3437,37 @@ pub const ClusterNode = struct {
         );
     }
 
-    /// Requests one page of `journal_id` from `from` on the peer's conn.
-    /// Returns whether the request actually went out: only one sync is in
-    /// flight at a time, so this is a no-op while another is outstanding,
-    /// and the conn can die under the send. A caller that commits state on
-    /// the strength of the request must check (bug
-    /// 2026-08-29-begin-merge-commits-on-a-dropped-sync).
     fn requestSync(
         self: *ClusterNode,
         conn_id: u64,
         journal_id: [16]u8,
         from: slot.Position,
     ) !bool {
-        if (self.sync_in_flight) return false;
+        if (self.sync_in_flight or self.yielding != null) return false;
+        if (self.talk) |*t| if (t.conn_id == conn_id) return false;
         self.sync_in_flight = true;
         self.sync_started_at_ms = self.elapsedMs();
-        self.sendMessage(conn_id, .{ .sync_req = .{
-            .journal_id = journal_id,
-            .from = from,
-            .max_bytes = @min(provisional_page_bytes, net.framing.max_body_bytes),
-        } }) catch {
+        self.askPage(conn_id, journal_id, from, provisional_page_bytes) catch {
             // The conn died mid-request; the failure detector will redial.
             self.sync_in_flight = false;
             return false;
         };
         return true;
+    }
+
+    fn askPage(
+        self: *ClusterNode,
+        conn_id: u64,
+        journal_id: [16]u8,
+        from: slot.Position,
+        max_bytes: u32,
+    ) !void {
+        try self.sendMessage(conn_id, .{ .sync_req = .{
+            .journal_id = journal_id,
+            .from = from,
+            .max_bytes = @min(max_bytes, net.framing.max_body_bytes),
+        } });
+        if (self.conns.getPtr(conn_id)) |cs| cs.pages_due += 1;
     }
 
     fn onSyncReq(self: *ClusterNode, conn_id: u64, r: message.SyncReq) !void {
@@ -3468,7 +3500,8 @@ pub const ClusterNode = struct {
                 try c.page.add(sl, en);
             }
         }.cb) catch |err| switch (err) {
-            error.StopServing => {},
+            // A journal this member has yet to hear of holds nothing here.
+            error.StopServing, error.UnknownJournal => {},
             else => return err,
         };
         const body = page.body.items;
@@ -3488,19 +3521,24 @@ pub const ClusterNode = struct {
     /// than a page stayed behind until enough had been written after it.
     fn askForMore(self: *ClusterNode, conn_id: u64, journal_id: [16]u8) void {
         if (self.isSyncing()) return self.driveBackfill() catch self.fatal();
-        if (self.merging_from != null) return;
         const from = self.headFor(journal_id).next();
         _ = self.requestSync(conn_id, journal_id, from) catch {};
     }
 
     fn onSyncPage(self: *ClusterNode, conn_id: u64, p: message.SyncPage) !void {
         self.sync_in_flight = false;
-        // Merge mode: the survivor is fetching the loser's branch to re-slot
-        // it; the records are buffered, never applied as-is.
-        if (self.merging_from) |mconn| {
-            if (conn_id != mconn) return; // drop other peers' pages while merging
-            return self.mergePage(p, conn_id);
+        const due = if (self.conns.getPtr(conn_id)) |cs| due: {
+            cs.pages_due -|= 1;
+            break :due cs.pages_due;
+        } else 0;
+        if (self.yielding) |*y| {
+            if (y.asked_on == conn_id and due == 0) try self.alignPage(p);
+            return;
         }
+        if (self.talk) |*t| if (t.conn_id == conn_id) {
+            if (t.asked and due == 0) try self.talkPage(p);
+            return self.nextTalk();
+        };
         const before = self.headFor(p.journal_id);
         var off: usize = 0;
         // The control chain is still while a data journal's page is folded.
@@ -3531,7 +3569,7 @@ pub const ClusterNode = struct {
                     return;
                 };
                 if (!chained) {
-                    try self.onDivergence(conn_id, rec.slot.leader, rec.slot.epoch);
+                    try self.onDivergence(conn_id, rec.slot.leader, false);
                     return;
                 }
                 off += rec.next_offset;
@@ -3546,7 +3584,7 @@ pub const ClusterNode = struct {
             const my_head = self.headFor(p.journal_id);
             if (slot.Position.order(rec.slot.position(), my_head) != .gt) {
                 if (!self.entryKnown(p.journal_id, e.id())) {
-                    try self.onDivergence(conn_id, rec.slot.leader, rec.slot.epoch);
+                    try self.onDivergence(conn_id, rec.slot.leader, false);
                     return;
                 }
                 off += rec.next_offset;
@@ -3559,7 +3597,7 @@ pub const ClusterNode = struct {
             )) {
                 // The peer's chain does not chain to mine: a healed
                 // partition. Compute the survivor and act.
-                try self.onDivergence(conn_id, rec.slot.leader, rec.slot.epoch);
+                try self.onDivergence(conn_id, rec.slot.leader, false);
                 return;
             }
             // The epoch's liveness half (PRD 0003 *Epochs*): the claimed
@@ -3567,39 +3605,17 @@ pub const ClusterNode = struct {
             // view. A member that disagrees keeps its previous view — that
             // is a partition, and the merge resolves it.
             if (e.kind == .epoch and !try self.epochAccepted(&e, &rec.slot)) {
-                const payload = epoch.decodeEpochPayload(e.payload) catch {
-                    self.closeConn(conn_id);
-                    return;
-                };
-                try self.onDivergence(conn_id, payload.leader, rec.slot.epoch);
-                return;
+                return self.onDivergence(conn_id, rec.slot.leader, true);
             }
             // The record bytes the page carried are the exact on-disk form,
-            // so the store appends them verbatim (no re-encode). An epoch on
-            // the control chain is a new term this member may be folding for
-            // the first time: record the branch facts exactly as the live
-            // broadcast path does. A member that learns its branch only from
-            // backfill used to carry no branch_start, so becomeLoser refused
-            // to act and the member stayed stranded after a heal (bug
-            // 2026-08-30-three-member-merge-strands-the-losing-follower).
+            // so the store appends them verbatim (no re-encode).
             const raw = p.records[off .. off + rec.next_offset];
-            const prev_control_head = self.node.control.head;
-            const prev_epoch_number = if (self.node.control.epoch) |ep| ep.number else 0;
             self.node.checked = checked and e.kind == .data;
             defer self.node.checked = false;
             self.node.applyReplicated(p.journal_id, &rec.slot, &e, false, raw) catch {
                 self.closeConn(conn_id);
                 return;
             };
-            if (e.kind == .epoch and
-                std.mem.eql(u8, &p.journal_id, &self.node.control.journal_id))
-            {
-                const ep = self.node.control.epoch orelse return;
-                if (ep.number > prev_epoch_number and prev_control_head != null) {
-                    self.branch_start = rec.slot.position();
-                    self.common_tail = prev_control_head;
-                }
-            }
             // A client or host awaiting this entry's slot: the broadcast
             // was dropped by the sync guard, so this apply is what must
             // post the ack/completion (bug
@@ -3651,7 +3667,7 @@ pub const ClusterNode = struct {
                             try self.sync_cursors.put(
                                 self.allocator,
                                 kv.key_ptr.*,
-                                .{ .epoch = 1, .seq = 1 },
+                                self.headFor(kv.key_ptr.*).next(),
                             );
                         }
                     }
@@ -3723,191 +3739,551 @@ pub const ClusterNode = struct {
 
     // -- partition and merge -------------------------------------------------
 
-    /// A healed partition: my chain and the peer's diverge. Both sides
-    /// compute the same survivor (election.compareRank via epoch.survivor);
-    /// the loser offers its branch, truncates to the common prefix and
-    /// re-folds the survivor's chain; the survivor fetches and re-slots the
-    /// loser's branch (PRD 0003 *Partition and merge*, OQ 44).
+    // -- settling a split ----------------------------------------------------
+    //
+    // Parts of a cluster that were cut off from each other each go on writing,
+    // so when they meet again their chains differ. One chain stays, that of the
+    // leader the election ranks higher, and the members of the other part give
+    // way. Two rules keep every acknowledged entry:
+    //
+    // - Nobody drops anything before the leader of the chain that stays has
+    //   said that it holds all of it. `merge_ack` says that, and answers
+    //   nothing but an offer.
+    // - Whatever is asked for may be asked for again. An entry the leader has
+    //   is passed over, so a repeated merge writes nothing.
+    //
+    // The member that gives way is frozen from its offer on (`Yielding`): it
+    // slots nothing, answers nothing, and keeps its chains on disk, where a
+    // restart finds them different again. The leader (`Talk`) reads its chains
+    // from the last record they share, slots what it lacks, and acks. Then the
+    // other cuts back to a shared record, data first and the control chain
+    // last, and follows as any member that is behind.
+    //
+    // A leader that finds the others hold all it holds, and more, was only
+    // away: it follows them first, and is elected on top of their chain.
+
+    /// A peer's record does not fit my chain; `peer_leader` slotted it. Or it
+    /// `goes_on` from my chain, but into a term this member does not accept.
     fn onDivergence(
         self: *ClusterNode,
         conn_id: u64,
-        peer_branch_leader: [16]u8,
-        peer_branch_epoch: u64,
+        peer_leader: [16]u8,
+        goes_on: bool,
     ) !void {
-        if (self.node.control.epoch == null) return;
-        // A record from my own current leader is a redelivery, not a
-        // partition branch; only a *different* elected leader diverges.
-        if (std.mem.eql(u8, &peer_branch_leader, &self.node.control.epoch.?.leader)) return;
-        const winner = self.survivorVs(peer_branch_leader) orelse {
+        const mine = self.node.control.epoch orelse return;
+        if (self.yielding != null) return;
+        if (std.mem.eql(u8, &peer_leader, &mine.leader)) {
+            // My own leader's chain, and mine holds something it lacks: an
+            // entry that only I got before its author's leader was gone.
+            if (std.mem.eql(u8, &mine.leader, &self.node.member_id)) return;
+            return self.yieldTo(peer_leader);
+        }
+        const winner = self.chainThatStays(peer_leader) orelse {
             // The peer's branch leader is not a member: a forged chain.
             self.closeConn(conn_id);
             return;
         };
-        if (winner == .a) {
-            // I survive: fetch the peer's branch and re-slot it. (The loser
-            // may not know it lost — only one side may have elected — so
-            // the survivor initiates.)
-            try self.beginMerge(conn_id, peer_branch_epoch);
+        if (winner == .b) return self.yieldTo(peer_leader);
+        if (!self.isLeader()) {
+            // The leader settles it with every member of the other part
+            // itself. Unless this is what my leader holds: then I missed more
+            // than one term, and its chain is the one to follow.
+            const cs = self.conns.get(conn_id) orelse return;
+            const peer = cs.member_id orelse return;
+            if (!std.mem.eql(u8, &peer, &mine.leader)) return;
+            return if (goes_on) self.followFrom(peer) else self.yieldTo(peer);
+        }
+        if (self.talk != null) return;
+        self.talk = .{
+            .conn_id = conn_id,
+            .step = .look,
+            .journal_id = self.node.control.journal_id,
+        };
+        const t = &self.talk.?;
+        t.at = self.node.store.recordCount(t.journal_id);
+        var it = self.node.control.journals.keyIterator();
+        while (it.next()) |jid| try t.rest.append(self.allocator, jid.*);
+        self.askTalk();
+    }
+
+    /// Mine (`a`) or that of `peer_leader`. The rank decides, unless one of the
+    /// two leaders is gone: nobody could settle anything with that one.
+    fn chainThatStays(self: *ClusterNode, peer_leader: [16]u8) ?epoch.Winner {
+        const winner = self.survivorVs(peer_leader) orelse return null;
+        const mine = self.isThere(self.node.control.epoch.?.leader);
+        const theirs = self.isThere(peer_leader);
+        if (mine == theirs) return winner;
+        return if (mine) .a else .b;
+    }
+
+    fn isThere(self: *ClusterNode, id: [16]u8) bool {
+        if (std.mem.eql(u8, &id, &self.node.member_id)) return true;
+        const ms = self.members.get(id) orelse return false;
+        return ms.state != .lost;
+    }
+
+    /// Whether a chain led by `a` stays rather than one led by `b`.
+    fn outranks(self: *ClusterNode, a: [16]u8, b: [16]u8) bool {
+        const a_view = self.viewOf(a) orelse return false;
+        const b_view = self.viewOf(b) orelse return false;
+        return election.compareRank(self.electionInputs(), a_view, b_view) == .lt;
+    }
+
+    /// Asks a member that has just connected, or that this one has caught up
+    /// from, for what it has at my heads and behind them. One question at a
+    /// time; the answers go the way of every other page.
+    fn compareHeads(self: *ClusterNode) void {
+        if (self.isSyncing()) return;
+        const head = self.node.control.head orelse return;
+        var it = self.conns.iterator();
+        while (it.next()) |kv| {
+            const cs = kv.value_ptr;
+            const n = cs.compare orelse continue;
+            const peer = cs.member_id orelse continue;
+            if (cs.closing) continue;
+            // One that is behind me asks by itself, and may not know the
+            // journal yet.
+            const ms = self.members.getPtr(peer) orelse continue;
+            if (slot.Position.order(ms.head, head) == .lt) continue;
+            self.stirred = true;
+            var journal_id = self.node.control.journal_id;
+            var from = head;
+            if (n > 0) {
+                // Only the leader's data chain says what mine should be.
+                const leader = self.node.control.epoch.?.leader;
+                const settles = std.mem.eql(u8, &leader, &peer) or self.isLeader();
+                var ids = self.node.control.journals.keyIterator();
+                for (1..n) |_| _ = ids.next();
+                journal_id = if (ids.next()) |id| id.* else {
+                    cs.compare = null;
+                    continue;
+                };
+                if (!settles) {
+                    cs.compare = null;
+                    continue;
+                }
+                from = self.headFor(journal_id);
+                if (from.epoch == 0) from = first_position;
+            }
+            if (self.requestSync(kv.key_ptr.*, journal_id, from) catch false) cs.compare = n + 1;
             return;
         }
-        try self.becomeLoser(conn_id, peer_branch_epoch);
     }
 
-    /// The survivor's merge start: fetch the loser's branch from its first
-    /// slot (every branch opens at `(branch_epoch, 1)`).
-    fn beginMerge(self: *ClusterNode, conn_id: u64, branch_epoch: u64) !void {
-        if (self.merging_from != null) return;
-        const from: slot.Position = .{ .epoch = branch_epoch, .seq = 1 };
-        // The merge is only begun once the request for the branch is on the
-        // wire. `requestSync` is a silent no-op while another sync is in
-        // flight - the heartbeat gap catch-up can have one out when a
-        // diverging broadcast lands - and it also fails quietly on a dead
-        // conn. Committing `merging_from` regardless left the member with a
-        // merge that nothing would ever advance: `onSlot` drops every
-        // record while it is set, so replication stopped until the conn
-        // died, and the earlier sync's page arriving on that same conn was
-        // then read as branch records (bug
-        // 2026-08-29-begin-merge-commits-on-a-dropped-sync).
-        if (!try self.requestSync(conn_id, self.node.control.journal_id, from)) return;
-        self.merging_from = conn_id;
-    }
+    // -- the leader of the chain that stays --
 
-    /// The loser's side of the merge: offer my branch to the survivor,
-    /// truncate every journal to the common prefix, re-fold, and backfill
-    /// the survivor's chain (which carries the merge and the re-slots).
-    fn becomeLoser(self: *ClusterNode, conn_id: u64, peer_branch_epoch: u64) !void {
-        // No chain, nothing to lose: the same guard `survivorVs` carries, so
-        // neither entry point unwraps a null epoch.
-        // No chain, nothing to lose: the same guard `survivorVs` carries, so
-        // neither entry point unwraps a null epoch.
-        const my_epoch = self.node.control.epoch orelse return;
-        const my_leader = my_epoch.leader;
-        const branch_head = self.node.control.head orelse return;
-        // A branch of my own, opened no earlier than the peer's. Every new
-        // epoch sets the branch facts and nothing used to clear them, so a
-        // member whose only history is an ordinary failover still carries a
-        // `common_tail` from it and would truncate the whole cluster's
-        // committed suffix back to it (bug
-        // 2026-08-29-branch-facts-never-reset).
-        //
-        // A partition is symmetric when both sides elect (each opens the
-        // same next epoch number off the same prefix) and asymmetric when
-        // only the loser does (the survivor keeps leading its old epoch, so
-        // its records carry the *lower* epoch). Both give
-        // `branch_start.epoch >= peer_branch_epoch`. A branch of mine that
-        // opened *before* the peer's is not this divergence's counterpart:
-        // the peer elected an epoch I never reached, so I am behind, and the
-        // heartbeat gap catch-up is what recovers that.
-        const branch_start = self.branch_start orelse return;
-        if (self.common_tail == null) return; // no branch: just behind
-        if (branch_start.epoch < peer_branch_epoch) return; // behind, not branched
-        try self.sendMessage(conn_id, .{ .merge_offer = .{
-            .branch_leader = my_leader,
-            .branch_head = branch_head,
-        } });
-        // Only this peer's `merge_ack` may truncate my data branches.
-        self.merging_to = conn_id;
-        // Truncate the control branch and re-fold now; the data branches are
-        // truncated only after the survivor fetches them (merge_ack), or the
-        // fetch would find them gone.
-        // A failure here must surface: the merge_offer is already sent, so
-        // silently keeping the branch would leave the survivor merging a
-        // chain this side never truncated.
-        try self.node.store.truncate(self.node.control.journal_id, self.common_tail.?);
-        try self.node.refold();
-        try self.resetMySeq();
-        // My head just dropped below the survivor's; a peer whose advertised
-        // head is still at or ahead of my new head is at head again.
-        const my_head = self.node.control.head orelse slot.Position{ .epoch = 0, .seq = 0 };
-        var mit = self.members.valueIterator();
-        while (mit.next()) |ms| {
-            if (ms.head.epoch != 0 or ms.head.seq != 0) {
-                if (slot.Position.order(ms.head, my_head) != .lt) ms.state = .member;
-            }
+    fn onMergeOffer(self: *ClusterNode, conn_id: u64, offer: message.MergeOffer) !void {
+        const mine = self.node.control.epoch orelse {
+            self.closeConn(conn_id);
+            return;
+        };
+        if (self.yielding != null) return;
+        if (!std.mem.eql(u8, &offer.branch_leader, &mine.leader)) {
+            const winner = self.chainThatStays(offer.branch_leader) orelse {
+                self.closeConn(conn_id);
+                return;
+            };
+            if (winner == .b) return self.yieldTo(offer.branch_leader);
         }
-        self.setSyncing(true);
-        try self.sync_cursors.put(
-            self.allocator,
-            self.node.control.journal_id,
-            self.common_tail.?.next(),
-        );
+        // Offers go to the leader. Whoever is not, or not yet, gets another
+        // one: nothing is lost by waiting.
+        if (!self.isLeader()) return;
+        if (self.talk) |*t| if (t.conn_id == conn_id) {
+            if (t.step != .look) return; // reading it already
+            self.endTalk();
+        };
+        if (std.mem.indexOfScalar(u64, self.offers.items, conn_id) != null) return;
+        try self.offers.append(self.allocator, conn_id);
+        self.nextTalk();
     }
 
-    /// The survivor fetched and re-slotted my data: truncate my data
-    /// branches, re-fold, and re-sync them from the survivor.
-    fn onMergeAck(self: *ClusterNode, conn_id: u64) !void {
-        // An ack answers an offer: it is only actionable on the conn this
-        // member offered its branch on, and only once. The frame has no
-        // body to authenticate, so the pending offer is the whole check
-        // (bug 2026-08-29-merge-ack-unauthenticated).
-        const offered_to = self.merging_to orelse return;
-        if (offered_to != conn_id) return;
-        const tail = self.common_tail orelse return;
+    /// Takes up the next offer, or asks again for what could not be asked for.
+    fn nextTalk(self: *ClusterNode) void {
+        while (self.talk == null and self.offers.items.len != 0) {
+            const conn_id = self.offers.orderedRemove(0);
+            if (!self.conns.contains(conn_id)) continue;
+            self.talk = .{
+                .conn_id = conn_id,
+                .step = .seek,
+                .journal_id = self.node.control.journal_id,
+            };
+            self.talk.?.at = self.node.store.recordCount(self.talk.?.journal_id);
+        }
+        self.askTalk();
+    }
+
+    fn endTalk(self: *ClusterNode) void {
+        const t = if (self.talk) |*t| t else return;
+        t.rest.deinit(self.allocator);
+        t.branch.deinit(self.allocator);
+        t.theirs.deinit(self.allocator);
+        self.talk = null;
+        for (self.merge_pending_leaves.items) |en| self.allocator.free(en.payload);
+        self.merge_pending_leaves.clearRetainingCapacity();
+    }
+
+    fn askTalk(self: *ClusterNode) void {
+        const t = if (self.talk) |*t| t else return;
+        if (t.asked) return;
+        const cs = self.conns.getPtr(t.conn_id) orelse return self.endTalk();
+        if (cs.closing) return self.endTalk();
+        if (cs.pages_due != 0) return; // an older answer comes first
+        const from = if (t.step == .fetch)
+            t.from
+        else
+            self.node.store.nthPosition(t.journal_id, t.at) orelse first_position;
+        const max_bytes: u32 = if (t.step == .fetch) provisional_page_bytes else 1;
+        self.askPage(t.conn_id, t.journal_id, from, max_bytes) catch return self.endTalk();
+        t.asked = true;
+    }
+
+    /// Whether a page starts with my own record number `at`.
+    fn sameRecord(self: *ClusterNode, p: *const message.SyncPage, at: usize) !bool {
+        const position = self.node.store.nthPosition(p.journal_id, at) orelse return false;
+        if (p.records.len == 0) return false;
+        const theirs = segment.decodeRecord(p.records) catch return error.CorruptMergeBranch;
+        if (slot.Position.order(theirs.slot.position(), position) != .eq) return false;
+        const mine = try self.node.store.slotAt(p.journal_id, position) orelse return false;
+        return std.mem.eql(u8, &slot.slotHash(&mine), &slot.slotHash(&theirs.slot));
+    }
+
+    fn talkPage(self: *ClusterNode, p: message.SyncPage) !void {
+        const t = &self.talk.?;
+        t.asked = false;
+        self.stirred = true;
+        if (!std.mem.eql(u8, &p.journal_id, &t.journal_id)) return error.CorruptMergeBranch;
+        switch (t.step) {
+            .look => {
+                // They lack something of mine, so my chain stays, and they have
+                // to notice: any record of mine that is not theirs says so.
+                if (!try self.sameRecord(&p, t.at)) return self.showHead();
+                while (t.rest.pop()) |jid| {
+                    t.at = self.node.store.recordCount(jid);
+                    if (t.at == 0) continue;
+                    t.journal_id = jid;
+                    return;
+                }
+                return self.fallIn(t.conn_id);
+            },
+            .seek => {
+                if (try self.sameRecord(&p, t.at)) {
+                    const shared = self.node.store.nthPosition(t.journal_id, t.at).?;
+                    t.from = shared.next();
+                    t.step = .fetch;
+                    if (std.mem.eql(u8, &t.journal_id, &self.node.control.journal_id))
+                        try self.noteTheirs(shared);
+                    return;
+                }
+                t.at -|= t.back;
+                t.back *= 2;
+                if (t.at == 0) {
+                    t.from = first_position;
+                    t.step = .fetch;
+                }
+            },
+            .fetch => {
+                if (p.records.len == 0) return self.talkNext();
+                if (slot.Position.order(p.next, t.from) != .gt) return error.CorruptMergeBranch;
+                t.from = p.next;
+                try self.takeRecords(p.records);
+            },
+        }
+    }
+
+    /// The data journals that were there before the chains parted.
+    fn noteTheirs(self: *ClusterNode, shared: slot.Position) !void {
         var it = self.node.control.journals.iterator();
         while (it.next()) |kv| {
-            const jid = kv.key_ptr.*;
-            const pos = (try self.lastEpochPosition(jid, tail.epoch)) orelse
-                slot.Position{ .epoch = 0, .seq = 0 };
-            try self.node.store.truncate(jid, pos);
+            if (slot.Position.order(kv.value_ptr.created_at, shared) == .gt) continue;
+            try self.talk.?.theirs.put(self.allocator, kv.key_ptr.*, {});
+        }
+    }
+
+    /// Slots what my chain lacks, in their order. Control entries wait until
+    /// all of them are here, because the `merge` entry comes before them.
+    fn takeRecords(self: *ClusterNode, records: []const u8) !void {
+        const t = &self.talk.?;
+        const is_control = std.mem.eql(u8, &t.journal_id, &self.node.control.journal_id);
+        var off: usize = 0;
+        while (off < records.len) {
+            const rec = segment.decodeRecord(records[off..]) catch
+                return error.CorruptMergeBranch;
+            const raw = records[off..][0..rec.next_offset];
+            off += rec.next_offset;
+            // A checkpoint of theirs erased the entry, so there is none to keep.
+            const en = rec.entry orelse continue;
+            if (is_control and en.kind == .create_journal) {
+                const made = try chain.decodeCreateJournalPayload(self.allocator, en.payload);
+                defer made.deinit(self.allocator);
+                try t.theirs.put(self.allocator, made.journal_id, {});
+            }
+            if (self.entryKnown(t.journal_id, en.id())) continue;
+            if (is_control) {
+                try t.branch.appendSlice(self.allocator, raw);
+            } else {
+                _ = try self.slotAndBroadcast(&en, true);
+                self.completePendingFor(&en);
+            }
+        }
+    }
+
+    /// One journal is read. The next one, or the ack.
+    fn talkNext(self: *ClusterNode) !void {
+        const t = &self.talk.?;
+        if (std.mem.eql(u8, &t.journal_id, &self.node.control.journal_id)) {
+            try self.slotBranch();
+            for (t.theirs.keys()) |jid| {
+                if (self.node.journals.contains(jid)) try t.rest.append(self.allocator, jid);
+            }
+        }
+        if (t.rest.pop()) |jid| {
+            t.journal_id = jid;
+            t.at = self.node.store.recordCount(jid);
+            t.back = 1;
+            t.from = first_position;
+            t.step = if (t.at == 0) .fetch else .seek;
+            return;
+        }
+        // Last, so that no leave removes the author of an entry above (bug
+        // 2026-08-29-merge-data-reslot-refusals).
+        try self.reSlotDeferredLeaves();
+        // Each of them has been synced here, so the other may let go.
+        self.sendMessage(t.conn_id, .merge_ack) catch {};
+        self.endTalk();
+    }
+
+    /// Slots their control entries behind a `merge` entry, except the leaves,
+    /// which come after the data.
+    fn slotBranch(self: *ClusterNode) !void {
+        const records = self.talk.?.branch.items;
+        if (records.len == 0) return;
+        var head: slot.Position = undefined;
+        var off: usize = 0;
+        while (off < records.len) {
+            const rec = segment.decodeRecord(records[off..]) catch unreachable;
+            head = rec.slot.position();
+            off += rec.next_offset;
+        }
+        var buf: [16]u8 = undefined;
+        epoch.encodeMergePayload(.{ .branch_epoch = head.epoch, .branch_seq = head.seq }, &buf);
+        _ = try self.authorControl(.merge, &buf);
+        off = 0;
+        while (off < records.len) {
+            const rec = segment.decodeRecord(records[off..]) catch unreachable;
+            off += rec.next_offset;
+            const en = rec.entry.?;
+            if (en.kind != .leave) {
+                _ = try self.slotAndBroadcast(&en, true);
+                continue;
+            }
+            var copy = en;
+            copy.payload = try self.allocator.dupe(u8, en.payload);
+            errdefer self.allocator.free(copy.payload);
+            try self.merge_pending_leaves.append(self.allocator, copy);
+        }
+    }
+
+    /// They hold all I hold: follow them, then lead again from there.
+    fn fallIn(self: *ClusterNode, conn_id: u64) !void {
+        const cs = self.conns.get(conn_id) orelse return self.endTalk();
+        self.commit();
+        self.endTalk();
+        try self.followFrom(cs.member_id);
+    }
+
+    fn followFrom(self: *ClusterNode, member_id: ?[16]u8) !void {
+        self.follow = member_id;
+        self.setSyncing(true);
+        self.sync_cursors.clearRetainingCapacity();
+        const control_id = self.node.control.journal_id;
+        try self.sync_cursors.put(self.allocator, control_id, self.headFor(control_id).next());
+        try self.driveBackfill();
+    }
+
+    /// Sends the last record of my control chain. To a member of the other
+    /// part it is a record that does not fit, and says who leads here. Not an
+    /// epoch entry of a branch I merged: v0.12.0 takes its author for the
+    /// leader.
+    fn showHead(self: *ClusterNode) !void {
+        const conn_id = self.talk.?.conn_id;
+        self.endTalk();
+        const cs = self.conns.get(conn_id) orelse return;
+        const Ctx = struct { self: *ClusterNode, body: ?[]u8 = null };
+        var ctx = Ctx{ .self = self };
+        defer if (ctx.body) |body| self.allocator.free(body);
+        try self.node.store.scan(self.node.control.journal_id, &ctx, struct {
+            fn cb(c: *Ctx, sl: *const slot.Slot, found: ?*const entry.Entry) anyerror!void {
+                const en = found orelse return;
+                if (en.kind == .epoch and !std.mem.eql(u8, &en.author, &sl.leader)) return;
+                const body = try slotFrame(c.self.allocator, sl, en, false);
+                if (c.body) |old| c.self.allocator.free(old);
+                c.body = body;
+            }
+        }.cb);
+        if (ctx.body) |body| cs.conn.send(self.io, body) catch {};
+    }
+
+    // -- a member whose chain gives way --
+
+    fn yieldTo(self: *ClusterNode, leader: [16]u8) !void {
+        if (self.yielding != null or std.mem.eql(u8, &leader, &self.node.member_id)) return;
+        self.commit();
+        self.endTalk();
+        self.offers.clearRetainingCapacity();
+        self.sync_cursors.clearRetainingCapacity();
+        self.follow = null;
+        self.yielding = .{ .to = leader };
+        self.setSyncing(true);
+        self.stirred = true;
+        try self.driveYield();
+    }
+
+    /// Offers my chains until they are taken, then cuts them back.
+    fn driveYield(self: *ClusterNode) !void {
+        const y = &self.yielding.?;
+        const ms = self.members.getPtr(y.to) orelse return self.takeBack();
+        if (ms.state == .lost) return self.takeBack();
+        const conn_id = ms.conn_id orelse return;
+        if (y.acked) return self.askAlign(conn_id);
+        const now = self.elapsedMs();
+        if (y.offered_on == conn_id and now -| y.offered_at_ms < sync_response_timeout_ms) return;
+        // No answer to several: it may not lead any more. Start over with what
+        // the others send now.
+        if (y.offers == 3) return self.takeBack();
+        const mine = self.node.control.epoch orelse return self.takeBack();
+        y.offers += 1;
+        y.offered_at_ms = now;
+        y.stamp = self.headsStamp();
+        try self.sendMessage(conn_id, .{ .merge_offer = .{
+            .branch_leader = mine.leader,
+            .branch_head = self.node.control.head orelse return self.takeBack(),
+        } });
+        y.offered_on = conn_id;
+    }
+
+    fn headsStamp(self: *ClusterNode) u64 {
+        var hash = std.hash.Wyhash.init(0);
+        hash.update(&self.node.control.head_slot_hash);
+        var it = self.node.journals.valueIterator();
+        while (it.next()) |js| hash.update(&js.*.fold.head_slot_hash);
+        return hash.final();
+    }
+
+    /// Goes on with my own chain: the member it gave way to is gone, or does
+    /// not answer. Nothing has been dropped that it did not say it holds.
+    fn takeBack(self: *ClusterNode) !void {
+        const y = &self.yielding.?;
+        const cut = y.acked;
+        y.rest.deinit(self.allocator);
+        self.yielding = null;
+        if (cut) try self.refoldAfterCut();
+        self.setSyncing(false);
+        self.stirred = true;
+    }
+
+    fn onMergeAck(self: *ClusterNode, conn_id: u64) !void {
+        // It answers an offer, on the connection the offer went out on, once.
+        // The frame has no body to authenticate, so that is the whole check
+        // (bug 2026-08-29-merge-ack-unauthenticated).
+        const y = if (self.yielding) |*y| y else return;
+        if (y.acked or y.offered_on != conn_id) return;
+        if (y.stamp != self.headsStamp()) {
+            y.offered_on = null; // more than was offered: offer again
+            return self.driveYield();
+        }
+        try y.rest.ensureUnusedCapacity(self.allocator, 1 + self.node.control.journals.count());
+        y.rest.appendAssumeCapacity(self.node.control.journal_id);
+        var it = self.node.control.journals.keyIterator();
+        while (it.next()) |jid| y.rest.appendAssumeCapacity(jid.*);
+        y.acked = true;
+        try self.alignNext();
+    }
+
+    /// The next journal to cut back. The control chain is at the bottom.
+    fn alignNext(self: *ClusterNode) !void {
+        const y = &self.yielding.?;
+        while (y.rest.pop()) |jid| {
+            y.at = self.node.store.recordCount(jid);
+            if (y.at == 0) continue;
+            y.journal_id = jid;
+            y.back = 1;
+            y.asked_on = null;
+            return self.driveYield();
+        }
+        const to = y.to;
+        y.rest.deinit(self.allocator);
+        self.yielding = null;
+        try self.refoldAfterCut();
+        try self.followFrom(to);
+    }
+
+    fn askAlign(self: *ClusterNode, conn_id: u64) !void {
+        const y = &self.yielding.?;
+        if (y.asked_on == conn_id) return;
+        const cs = self.conns.getPtr(conn_id) orelse return;
+        if (cs.closing or cs.pages_due != 0) return;
+        const from = self.node.store.nthPosition(y.journal_id, y.at) orelse first_position;
+        try self.askPage(conn_id, y.journal_id, from, 1);
+        y.asked_on = conn_id;
+    }
+
+    fn alignPage(self: *ClusterNode, p: message.SyncPage) !void {
+        const y = &self.yielding.?;
+        y.asked_on = null;
+        if (!std.mem.eql(u8, &p.journal_id, &y.journal_id)) return error.CorruptMergeBranch;
+        if (try self.sameRecord(&p, y.at)) {
+            const shared = self.node.store.nthPosition(y.journal_id, y.at).?;
+            if (y.at != self.node.store.recordCount(y.journal_id))
+                try self.cutBack(y.journal_id, shared);
+            return self.alignNext();
+        }
+        y.at -|= y.back;
+        y.back *= 2;
+        if (y.at != 0) return self.driveYield();
+        // Every member's control chain starts with the same genesis.
+        if (std.mem.eql(u8, &y.journal_id, &self.node.control.journal_id))
+            return error.CorruptMergeBranch;
+        try self.cutBack(y.journal_id, .{ .epoch = 0, .seq = 0 });
+        return self.alignNext();
+    }
+
+    /// Drops what lies behind `shared`. The number of my last entry there must
+    /// not be given out again, also not after a crash, and only my chain and my
+    /// queue say which it was. So that entry goes back into the queue first; it
+    /// leaves it as any other, once I see its slot.
+    fn cutBack(self: *ClusterNode, journal_id: [16]u8, shared: slot.Position) !void {
+        const Ctx = struct { self: *ClusterNode, after: slot.Position, last: ?entry.Entry = null };
+        var ctx = Ctx{ .self = self, .after = shared };
+        defer if (ctx.last) |en| self.allocator.free(en.payload);
+        try self.node.store.scanFrom(journal_id, shared.next(), &ctx, struct {
+            fn cb(c: *Ctx, sl: *const slot.Slot, found: ?*const entry.Entry) anyerror!void {
+                const en = found orelse return;
+                if (slot.Position.order(sl.position(), c.after) != .gt) return;
+                if (en.kind != .data or en.payload_omitted) return;
+                if (!std.mem.eql(u8, &en.author, &c.self.node.member_id)) return;
+                const payload = try c.self.allocator.dupe(u8, en.payload);
+                if (c.last) |old| c.self.allocator.free(old.payload);
+                c.last = en.*;
+                c.last.?.payload = payload;
+            }
+        }.cb);
+        if (ctx.last) |*en| {
+            try self.node.queue.remove(journal_id, en.id());
+            try self.node.queue.append(en);
+        }
+        try self.node.store.truncate(journal_id, shared);
+    }
+
+    fn refoldAfterCut(self: *ClusterNode) !void {
+        // Numbers only ever go up while this member runs.
+        const control_id = self.node.control.journal_id;
+        try self.my_seq.put(self.allocator, control_id, self.nextAuthorSeq(control_id));
+        var it = self.node.journals.keyIterator();
+        while (it.next()) |jid| {
+            try self.my_seq.put(self.allocator, jid.*, self.nextAuthorSeq(jid.*));
         }
         try self.node.refold();
         try self.resetMySeq();
-        self.setSyncing(true);
-        var dit = self.node.control.journals.iterator();
-        while (dit.next()) |kv| {
-            const jid = kv.key_ptr.*;
-            const from = if (try self.lastEpochPosition(jid, tail.epoch)) |pos|
-                pos.next()
-            else
-                slot.Position{ .epoch = 1, .seq = 1 };
-            try self.sync_cursors.put(self.allocator, jid, from);
-        }
-        // Control and data are both back at the common prefix: the branch
-        // this member had is gone, so the facts describing it must go too,
-        // or the next divergence would truncate to them again (bug
-        // 2026-08-29-branch-facts-never-reset).
-        //
-        // The pending offer clears here rather than at the top, so a failure
-        // part-way through leaves it outstanding and answerable instead of
-        // consumed. One ack per offer still holds: this runs on the loop
-        // thread, so nothing can answer the same offer twice (bug
-        // 2026-08-29-merge-ack-unauthenticated, bug
-        // 2026-08-31-merge-ack-fails-into-silence).
-        self.merging_to = null;
-        self.branch_start = null;
-        self.common_tail = null;
-    }
-
-    /// The survivor's side: the loser offered its branch. Verify the
-    /// survivor computation, then fetch the branch and re-slot it.
-    fn onMergeOffer(self: *ClusterNode, conn_id: u64, offer: message.MergeOffer) !void {
-        // A branch led by my own current leader is not a partition branch,
-        // it is my own chain - the guard `onDivergence` carries and this
-        // entry point did not. `epoch.survivor` compares the peer's branch
-        // against mine through `election.compareRank`, which answers `.eq`
-        // for one leader against itself, and `.eq` maps to "I survive": the
-        // member began a merge against its own branch, and `onSlot` drops
-        // every broadcast while `merging_from` is set. One frame from any
-        // admitted peer therefore froze a healthy member's fold for the life
-        // of the connection, while it kept heartbeating and serving reads
-        // (bug 2026-08-31-merge-offer-names-my-own-leader).
-        const my_epoch = self.node.control.epoch orelse {
-            self.closeConn(conn_id);
-            return;
-        };
-        if (std.mem.eql(u8, &offer.branch_leader, &my_epoch.leader)) return;
-        const winner = self.survivorVs(offer.branch_leader) orelse {
-            self.closeConn(conn_id);
-            return;
-        };
-        if (winner == .b) {
-            // A race: the offerer computed the same survivor I did — but I
-            // am the loser. (Both sides run the same pure rule, so this only
-            // happens if my branch facts lagged; truncate and re-sync.)
-            try self.becomeLoser(conn_id, offer.branch_head.epoch);
-            return;
-        }
-        try self.beginMerge(conn_id, offer.branch_head.epoch);
     }
 
     /// Which branch survives, mine (`.a`) or the peer's (`.b`); null when
@@ -3956,222 +4332,6 @@ pub const ClusterNode = struct {
             }
         }
         return null;
-    }
-
-    /// The last position of `epoch_no` in a journal's chain, if any.
-    fn lastEpochPosition(self: *ClusterNode, journal_id: [16]u8, epoch_no: u64) !?slot.Position {
-        const Ctx = struct {
-            epoch_no: u64,
-            last: ?slot.Position = null,
-        };
-        var ctx = Ctx{ .epoch_no = epoch_no };
-        try self.node.store.scan(journal_id, &ctx, struct {
-            fn cb(
-                c: *Ctx,
-                sl: *const slot.Slot,
-                _: ?*const entry.Entry,
-            ) anyerror!void {
-                if (sl.epoch == c.epoch_no) c.last = sl.position();
-            }
-        }.cb);
-        return ctx.last;
-    }
-
-    /// One page of the loser's branch (merge mode): buffer it; on the empty
-    /// page the branch is complete — re-slot the control branch, then fetch
-    /// and re-slot each data branch.
-    fn mergePage(self: *ClusterNode, p: message.SyncPage, conn_id: u64) !void {
-        const gop = try self.merge_buffers.getOrPut(self.allocator, p.journal_id);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.appendSlice(self.allocator, p.records);
-        if (p.records.len > 0) {
-            _ = try self.requestSync(conn_id, p.journal_id, p.next);
-            return;
-        }
-        const is_control = std.mem.eql(u8, &p.journal_id, &self.node.control.journal_id);
-        if (is_control) {
-            try self.doMergeControl(conn_id);
-        } else {
-            try self.doMergeData(conn_id, p.journal_id);
-            try self.mergeNextData(conn_id);
-        }
-    }
-
-    /// Appends the `merge` entry naming the loser's branch head, then
-    /// re-slots the loser's control entries in branch order (reslotted, so
-    /// settings/checkpoint/stale re-slot as no-ops — OQ 33).
-    fn doMergeControl(self: *ClusterNode, conn_id: u64) !void {
-        const control_id = self.node.control.journal_id;
-        const buf_ptr = self.merge_buffers.getPtr(control_id) orelse {
-            try self.mergeNextData(conn_id);
-            return;
-        };
-        var decoded = std.ArrayListUnmanaged(struct {
-            position: slot.Position,
-            en: entry.Entry,
-        }).empty;
-        defer {
-            for (decoded.items) |*d| self.allocator.free(d.en.payload);
-            decoded.deinit(self.allocator);
-        }
-        const buf = buf_ptr.*;
-        var off: usize = 0;
-        while (off < buf.items.len) {
-            // A record the peer sent that does not decode is a protocol
-            // violation; erroring out (the loop closes the conn, and
-            // peer-gone releases the merge) beats silently merging a
-            // truncated branch.
-            const rec = segment.decodeRecord(buf.items[off..]) catch
-                return error.CorruptMergeBranch;
-            const e = rec.entry orelse return error.CorruptMergeBranch;
-            // The payload is copied: the buffer is freed when the merge
-            // completes, but the re-slotted entries must survive it.
-            try decoded.append(self.allocator, .{
-                .position = rec.slot.position(),
-                .en = .{
-                    .kind = e.kind,
-                    .journal = e.journal,
-                    .author = e.author,
-                    .author_seq = e.author_seq,
-                    .author_ts_ms = e.author_ts_ms,
-                    .ttl_ms = e.ttl_ms,
-                    .payload_hash = e.payload_hash,
-                    .signature = e.signature,
-                    .payload_len = e.payload_len,
-                    .payload_omitted = e.payload_omitted,
-                    .payload = try self.allocator.dupe(u8, e.payload),
-                },
-            });
-            off += rec.next_offset;
-        }
-        if (decoded.items.len == 0) {
-            // An empty losing branch heals without a merge (G4).
-            try self.mergeNextData(conn_id);
-            return;
-        }
-        const head = decoded.items[decoded.items.len - 1].position;
-        var merge_buf: [16]u8 = undefined;
-        epoch.encodeMergePayload(
-            .{ .branch_epoch = head.epoch, .branch_seq = head.seq },
-            &merge_buf,
-        );
-        const authored = try self.authorControl(.merge, &merge_buf);
-        // Re-slot in branch order, chained after the merge entry — except
-        // the `leave`s: a re-slotted leave removes its target from the
-        // member table, and a data branch whose author it removes would
-        // then fail applyData's author lookup, aborting the heal with the
-        // merge entry already on the chain (bug
-        // 2026-08-29-merge-data-reslot-refusals). The leaves re-slot after
-        // every data branch has folded.
-        for (self.merge_pending_leaves.items) |en| self.allocator.free(en.payload);
-        self.merge_pending_leaves.clearRetainingCapacity();
-        var prev_hash = slot.slotHash(&authored.sl);
-        var seq = authored.sl.seq + 1;
-        for (decoded.items) |*d| {
-            if (d.en.kind == .leave) {
-                var copy = d.en;
-                copy.payload = try self.allocator.dupe(u8, d.en.payload);
-                errdefer self.allocator.free(copy.payload);
-                try self.merge_pending_leaves.append(self.allocator, copy);
-                continue;
-            }
-            const en = d.en;
-            const sl = try self.reslot(&en, prev_hash, seq, self.node.control.last_slot_ts_ms);
-            try self.node.applyReplicated(control_id, &sl, &en, true, null);
-            self.broadcastToMembers(.{ .slot = .{
-                .reslotted = true,
-                .record = &.{},
-                .sl = sl,
-                .en = en,
-            } });
-            prev_hash = slot.slotHash(&sl);
-            seq += 1;
-        }
-        // Fetch each data branch next.
-        var it = self.node.control.journals.iterator();
-        while (it.next()) |kv| {
-            try self.merge_pending.append(self.allocator, kv.key_ptr.*);
-        }
-        try self.mergeNextData(conn_id);
-    }
-
-    /// Re-slots one data branch into my data chain (new slots, same
-    /// entries), then broadcasts.
-    fn doMergeData(self: *ClusterNode, conn_id: u64, jid: [16]u8) !void {
-        _ = conn_id;
-        const buf_ptr = self.merge_buffers.getPtr(jid) orelse return;
-        const js = self.node.journals.get(jid) orelse return;
-        const fold = &js.fold;
-        var prev_hash = fold.head_slot_hash;
-        var seq: u64 = if (fold.head) |h|
-            if (h.epoch == self.node.control.epoch.?.number) h.seq + 1 else 1
-        else
-            1;
-        const buf = buf_ptr.*;
-        var off: usize = 0;
-        while (off < buf.items.len) {
-            const rec = segment.decodeRecord(buf.items[off..]) catch
-                return error.CorruptMergeBranch;
-            const e = rec.entry orelse return error.CorruptMergeBranch;
-            const sl = try self.reslot(&e, prev_hash, seq, fold.last_slot_ts_ms);
-            // reslotted = true: `data` folds normally, while journal-scoped
-            // settings/checkpoint/stale re-slot as no-ops (OQ 33) instead
-            // of refusing on the author check (bug
-            // 2026-08-29-merge-data-reslot-refusals).
-            try self.node.applyReplicated(jid, &sl, &e, true, null);
-            // The broadcast has to describe what this member just did. It
-            // said `false`, so every other member folded the same records
-            // through the live rule and refused the journal-scoped ones
-            // `NotLeader` - their author is the *losing* branch's leader
-            // (bug 2026-08-30-merge-data-broadcast-reslotted-false). Since
-            // 2026-08-31 `applyDataChecked` infers that re-slot from
-            // authorship as well, the way the control chain always has, so
-            // the flag is no longer the only signal - which is what lets a
-            // record written here be replayed off disk at all (bug
-            // 2026-08-31-data-reslot-cannot-be-replayed). It stays on the
-            // wire because it is the cheaper and more explicit of the two.
-            self.broadcastToMembers(.{ .slot = .{
-                .reslotted = true,
-                .record = &.{},
-                .sl = sl,
-                .en = e,
-            } });
-            prev_hash = slot.slotHash(&sl);
-            seq += 1;
-            off += rec.next_offset;
-        }
-    }
-
-    /// Fetches the next pending data branch, or completes the merge.
-    fn mergeNextData(self: *ClusterNode, conn_id: u64) !void {
-        if (self.merge_pending.items.len == 0) {
-            // Every data branch folded; re-slot the deferred control leaves
-            // last, so no leave removes a member whose losing-branch data
-            // is still ahead of it (bug 2026-08-29-merge-data-reslot-refusals).
-            try self.reSlotDeferredLeaves();
-            self.merging_from = null;
-            // The loser's branch is now part of my chain: the divergence is
-            // over and my own branch facts no longer describe one (bug
-            // 2026-08-29-branch-facts-never-reset).
-            self.branch_start = null;
-            self.common_tail = null;
-            // The loser may truncate and re-sync its data now.
-            self.sendMessage(conn_id, .merge_ack) catch {};
-            var bit = self.merge_buffers.valueIterator();
-            while (bit.next()) |buf| buf.deinit(self.allocator);
-            self.merge_buffers.clearRetainingCapacity();
-            return;
-        }
-        const jid = self.merge_pending.orderedRemove(0);
-        // Every branch starts at the first slot of the post-common epoch.
-        // A survivor that never elected has no common_tail of its own; its
-        // current epoch *is* the common one (only the loser elected).
-        const common_epoch = if (self.common_tail) |tail|
-            tail.epoch
-        else
-            self.node.control.epoch.?.number;
-        const from: slot.Position = .{ .epoch = common_epoch + 1, .seq = 1 };
-        _ = try self.requestSync(conn_id, jid, from);
     }
 
     /// Re-slots the control `leave` entries deferred by doMergeControl,
@@ -6597,228 +6757,292 @@ test "a seed peer named twice does not leak the second retry key" {
     try std.testing.expectEqual(@as(u32, 2), cn.seed_retry.count());
 }
 
-test "an unsolicited merge_ack truncates nothing: the ack is bound to the offer" {
-    // `onMergeAck` discarded its `conn_id` (`_ = conn_id;`) and acted on
-    // `common_tail` alone, so a zero-length `merge_ack` frame from *any*
-    // admitted member truncated every data journal on this node back to the
-    // last slot of the common epoch. Only the survivor this member offered
-    // its branch to may answer that offer.
-    var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .limited(16) });
-    defer owned.deinit();
-    const oio = owned.io();
+/// One member with a chain of its own, and connections that keep what is sent
+/// on them. The clock is the test's.
+const Lone = struct {
+    owned: std.Io.Threaded,
+    tmp: std.testing.TmpDir,
+    node: *journal.Node,
+    hub: net.transport.Hub,
+    dialer: net.transport.Transport,
+    cn: *ClusterNode,
+    data_id: [16]u8,
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    tmp.dir.createDir(oio, "data", .default_dir) catch {};
-    {
-        const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-        try journal.init(test_alloc, oio, dd, &.{}, "main", &journal.wallClock);
+    var sent: std.ArrayListUnmanaged([]u8) = .empty;
+    var now_ms: u64 = 0;
+    var ctx: u8 = 0;
+
+    fn init(self: *Lone) !void {
+        sent = .empty;
+        now_ms = 1000;
+        self.owned = .init(test_alloc, .{ .async_limit = .limited(16) });
+        errdefer self.owned.deinit();
+        const io = self.owned.io();
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try self.tmp.dir.createDir(io, "data", .default_dir);
+        const made = try self.tmp.dir.openDir(io, "data", .{ .iterate = true });
+        try journal.init(test_alloc, io, made, &.{}, "main", &journal.wallClock);
+        const dir = try self.tmp.dir.openDir(io, "data", .{ .iterate = true });
+        self.node = try journal.Node.open(test_alloc, io, dir, .{ .fsync = .never });
+        errdefer self.node.deinit();
+        self.hub = .init(test_alloc);
+        errdefer self.hub.deinit(io);
+        self.dialer = try self.hub.dialer(test_alloc, "solo");
+        self.cn = try ClusterNode.init(test_alloc, io, self.node, .{
+            .transport = self.dialer,
+            .address = "solo",
+            .elapsed_clock = .{ .ctx = &ctx, .read_fn = &struct {
+                fn read(_: *anyopaque, _: std.Io) u64 {
+                    return now_ms;
+                }
+            }.read },
+        });
+        var it = self.node.control.journals.keyIterator();
+        self.data_id = it.next().?.*;
     }
-    const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-    var node = try journal.Node.open(test_alloc, oio, dd, .{ .fsync = .never });
-    defer node.deinit();
 
-    var hub = net.transport.Hub.init(test_alloc);
-    defer hub.deinit(oio);
-    const dialer = try hub.dialer(test_alloc, "solo");
-    var cn = try ClusterNode.init(test_alloc, oio, node, .{
-        .transport = dialer,
-        .address = "solo",
-    });
-    defer {
-        dialer.deinit_fn(dialer.ctx);
-        cn.deinit();
+    fn deinit(self: *Lone) void {
+        self.dialer.deinit_fn(self.dialer.ctx);
+        self.cn.deinit();
+        self.hub.deinit(self.owned.io());
+        self.node.deinit();
+        self.tmp.cleanup();
+        self.owned.deinit();
+        for (sent.items) |body| test_alloc.free(body);
+        sent.deinit(test_alloc);
     }
 
-    var jit = node.control.journals.keyIterator();
-    const data_id = (jit.next() orelse return error.NoDataJournal).*;
-
-    // One data slot in epoch 1, a failover to epoch 2 (the step that sets
-    // `branch_start`/`common_tail`), then a data slot in epoch 2 — the
-    // shape a losing branch has while it waits for the merge_ack.
-    {
-        const en = try cn.signedEntry(.data, data_id, "one", 0);
-        try cn.noteBuilt(data_id, en.author_seq);
-        _ = try cn.slotAndBroadcast(&en, false);
+    /// A connection, to a member with this id if there is one.
+    fn connect(self: *Lone, conn_id: u64, member: ?u8) !void {
+        const Wire = struct {
+            fn send(_: *anyopaque, _: std.Io, body: []const u8) net.transport.SendError!void {
+                const copy = test_alloc.dupe(u8, body) catch return error.SendFailed;
+                sent.append(test_alloc, copy) catch return error.SendFailed;
+            }
+            fn recv(
+                _: *anyopaque,
+                _: std.Io,
+                _: std.mem.Allocator,
+            ) net.transport.RecvError![]u8 {
+                return error.EndOfStream;
+            }
+            fn nop(_: *anyopaque, _: std.Io) void {}
+        };
+        const id: ?[16]u8 = if (member) |m| @splat(m) else null;
+        try self.cn.conns.put(test_alloc, conn_id, .{
+            .conn = .{
+                .ctx = &ctx,
+                .recv_frame = Wire.recv,
+                .send_frame = Wire.send,
+                .shutdown_fn = Wire.nop,
+                .close_fn = Wire.nop,
+            },
+            .member_id = id,
+        });
+        if (id) |known| try self.cn.members.put(test_alloc, known, .{
+            .address = try test_alloc.dupe(u8, "there"),
+            .public_key = @splat(0),
+            .conn_id = conn_id,
+            .last_heard_ms = now_ms,
+            .state = .member,
+        });
     }
+
+    fn write(self: *Lone, payload: []const u8) !entry.Entry {
+        const en = try self.cn.signedEntry(.data, self.data_id, payload, 0);
+        try self.cn.noteBuilt(self.data_id, en.author_seq);
+        _ = try self.cn.slotAndBroadcast(&en, false);
+        return en;
+    }
+
+    /// How many messages of a kind went out.
+    fn count(kind: message.Kind) usize {
+        var n: usize = 0;
+        for (sent.items) |body| n += @intFromBool(body[1] == @backingInt(kind));
+        return n;
+    }
+};
+
+test "a merge_ack counts only as the answer to an offer, and cuts nothing by itself" {
+    // The frame has no body. It was once taken from any member and at any
+    // time, and truncated every data journal (bug
+    // 2026-08-29-merge-ack-unauthenticated).
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    _ = try lone.write("one");
     try cn.appendEpoch(.leader_lost);
-    {
-        const en = try cn.signedEntry(.data, data_id, "two", 0);
-        try cn.noteBuilt(data_id, en.author_seq);
-        _ = try cn.slotAndBroadcast(&en, false);
-    }
-    try std.testing.expectEqual(@as(u64, 1), cn.common_tail.?.epoch);
-    const head_before = cn.headFor(data_id);
-    try std.testing.expectEqual(@as(u64, 2), head_before.epoch);
+    _ = try lone.write("two");
+    const head = cn.headFor(lone.data_id);
+    try lone.connect(7, 7);
+    try lone.connect(8, 8);
 
-    // No merge_offer was ever sent, and conn 4242 is nobody.
-    try cn.onMergeAck(4242);
-    try std.testing.expectEqual(head_before, cn.headFor(data_id));
-    try std.testing.expect(!cn.isSyncing());
-
-    // An offer is outstanding on conn 7, and 4242 is still nobody.
-    cn.merging_to = 7;
-    try cn.onMergeAck(4242);
-    try std.testing.expectEqual(head_before, cn.headFor(data_id));
-    try std.testing.expect(!cn.isSyncing());
-
-    // The survivor this member offered its branch to does truncate it: the
-    // epoch-2 branch goes, the epoch-1 common prefix stays.
     try cn.onMergeAck(7);
-    try std.testing.expectEqual(@as(u64, 1), cn.headFor(data_id).epoch);
-    try std.testing.expect(cn.isSyncing());
-    // One ack per offer: a replay of it is inert.
-    try std.testing.expectEqual(@as(?u64, null), cn.merging_to);
+    try std.testing.expect(cn.yielding == null and !cn.isSyncing());
+
+    try cn.yieldTo(@splat(7));
+    try std.testing.expectEqual(@as(usize, 1), Lone.count(.merge_offer));
+    try cn.onMergeAck(8);
+    try std.testing.expect(!cn.yielding.?.acked);
+    // More than was offered: the offer has to be made again.
+    cn.yielding.?.stamp +%= 1;
+    try cn.onMergeAck(7);
+    try std.testing.expect(!cn.yielding.?.acked);
+    try std.testing.expectEqual(@as(usize, 2), Lone.count(.merge_offer));
+
+    try cn.onMergeAck(7);
+    try std.testing.expect(cn.yielding.?.acked);
+    // It looks for a record both have before it lets go of anything.
+    try std.testing.expectEqual(@as(usize, 1), Lone.count(.sync_req));
+    try std.testing.expectEqual(head, cn.headFor(lone.data_id));
+    try std.testing.expectEqual(@as(usize, 2), cn.node.store.recordCount(lone.data_id));
 }
 
-test "an ordinary failover is not a branch: becomeLoser truncates nothing" {
-    // Every new epoch sets `branch_start`/`common_tail`, and nothing ever
-    // reset them, so a member whose only history was an ordinary failover
-    // still had a `common_tail` pointing at the slot before it. A later
-    // divergence in which that member is the loser then truncated its chain
-    // back to that tail, discarding slots the whole cluster had committed.
-    var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .limited(16) });
-    defer owned.deinit();
-    const oio = owned.io();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    tmp.dir.createDir(oio, "data", .default_dir) catch {};
-    {
-        const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-        try journal.init(test_alloc, oio, dd, &.{}, "main", &journal.wallClock);
-    }
-    const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-    var node = try journal.Node.open(test_alloc, oio, dd, .{ .fsync = .never });
-    defer node.deinit();
-
-    var hub = net.transport.Hub.init(test_alloc);
-    defer hub.deinit(oio);
-    const dialer = try hub.dialer(test_alloc, "solo");
-    var cn = try ClusterNode.init(test_alloc, oio, node, .{
-        .transport = dialer,
-        .address = "solo",
-    });
-    defer {
-        dialer.deinit_fn(dialer.ctx);
-        cn.deinit();
-    }
-
-    // A conn that swallows what is written to it: `becomeLoser` sends its
-    // `merge_offer` before it truncates, and the send must not be what
-    // decides the outcome under test.
-    const Sink = struct {
-        fn send(_: *anyopaque, _: std.Io, _: []const u8) net.transport.SendError!void {}
-        fn recv(
-            _: *anyopaque,
-            _: std.Io,
-            _: std.mem.Allocator,
-        ) net.transport.RecvError![]u8 {
-            return error.EndOfStream;
-        }
-        fn nop(_: *anyopaque, _: std.Io) void {}
-    };
-    var sink_ctx: u8 = 0;
-    try cn.conns.put(test_alloc, 9, .{ .conn = .{
-        .ctx = &sink_ctx,
-        .recv_frame = Sink.recv,
-        .send_frame = Sink.send,
-        .shutdown_fn = Sink.nop,
-        .close_fn = Sink.nop,
-    } });
-
-    // The only history: one ordinary failover to epoch 2. No partition ever
-    // happened, so this member holds no branch of its own.
+test "a member that gives way keeps everything, slots nothing, and goes on when nobody answers" {
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    _ = try lone.write("one");
     try cn.appendEpoch(.leader_lost);
-    const head_before = cn.node.control.head.?;
-    try std.testing.expectEqual(@as(u64, 2), head_before.epoch);
-    try std.testing.expectEqual(@as(u64, 2), cn.branch_start.?.epoch);
-    try std.testing.expectEqual(@as(u64, 1), cn.common_tail.?.epoch);
+    _ = try lone.write("two");
+    const control = cn.node.control.head.?;
+    const data = cn.headFor(lone.data_id);
+    try lone.connect(9, 9);
 
-    // A peer's branch opened at epoch 3, past anything this member ever
-    // reached: I am behind, not branched.
-    try cn.becomeLoser(9, 3);
-    try std.testing.expectEqual(head_before, cn.node.control.head.?);
-    try std.testing.expect(!cn.isSyncing());
-    try std.testing.expectEqual(@as(?u64, null), cn.merging_to);
+    try cn.yieldTo(@splat(9));
+    try std.testing.expect(cn.isSyncing() and !cn.isLeader());
+    for (0..8) |_| {
+        Lone.now_ms += sync_response_timeout_ms;
+        cn.members.getPtr(@splat(9)).?.last_heard_ms = Lone.now_ms;
+        if (cn.yielding != null) try cn.driveBackfill();
+        try std.testing.expectEqual(control, cn.node.control.head.?);
+        try std.testing.expectEqual(data, cn.headFor(lone.data_id));
+    }
+    try std.testing.expectEqual(@as(usize, 3), Lone.count(.merge_offer));
+    try std.testing.expect(cn.yielding == null and !cn.isSyncing() and cn.isLeader());
 
-    // A real partition still truncates. The peer's branch epoch is 1 here,
-    // the asymmetric shape: only this side elected, so the survivor is still
-    // leading the epoch both sides shared.
-    try cn.becomeLoser(9, 1);
-    try std.testing.expectEqual(@as(u64, 1), cn.node.control.head.?.epoch);
-    try std.testing.expect(cn.isSyncing());
-    try std.testing.expectEqual(@as(?u64, 9), cn.merging_to);
+    // Gone altogether: the same at once.
+    try cn.yieldTo(@splat(9));
+    cn.members.getPtr(@splat(9)).?.state = .lost;
+    try cn.driveBackfill();
+    try std.testing.expect(cn.yielding == null and cn.isLeader());
 }
 
-test "beginMerge commits nothing when the branch request never goes out" {
-    // `beginMerge` set `merging_from` and then called `requestSync`, which
-    // is a silent no-op while another sync is in flight. The member was left
-    // believing it was merging with nothing outstanding to advance it, and
-    // `onSlot` drops every record while `merging_from` is set.
-    var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .limited(16) });
-    defer owned.deinit();
-    const oio = owned.io();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    tmp.dir.createDir(oio, "data", .default_dir) catch {};
-    {
-        const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-        try journal.init(test_alloc, oio, dd, &.{}, "main", &journal.wallClock);
-    }
-    const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-    var node = try journal.Node.open(test_alloc, oio, dd, .{ .fsync = .never });
-    defer node.deinit();
-
-    var hub = net.transport.Hub.init(test_alloc);
-    defer hub.deinit(oio);
-    const dialer = try hub.dialer(test_alloc, "solo");
-    var cn = try ClusterNode.init(test_alloc, oio, node, .{
-        .transport = dialer,
-        .address = "solo",
-    });
-    defer {
-        dialer.deinit_fn(dialer.ctx);
-        cn.deinit();
-    }
-
-    const Sink = struct {
-        fn send(_: *anyopaque, _: std.Io, _: []const u8) net.transport.SendError!void {}
-        fn recv(
-            _: *anyopaque,
-            _: std.Io,
-            _: std.mem.Allocator,
-        ) net.transport.RecvError![]u8 {
-            return error.EndOfStream;
-        }
-        fn nop(_: *anyopaque, _: std.Io) void {}
+test "an offer waits for older answers and for the one before it, and freezes nothing" {
+    // Of two members that offered at once the second was forgotten, and one
+    // offer naming the receiver's own leader stopped its replication for good
+    // (bug 2026-08-31-merge-offer-names-my-own-leader).
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    const offer = message.MergeOffer{
+        .branch_leader = cn.node.member_id,
+        .branch_head = .{ .epoch = 1, .seq = 1 },
     };
-    var sink_ctx: u8 = 0;
-    try cn.conns.put(test_alloc, 9, .{ .conn = .{
-        .ctx = &sink_ctx,
-        .recv_frame = Sink.recv,
-        .send_frame = Sink.send,
-        .shutdown_fn = Sink.nop,
-        .close_fn = Sink.nop,
-    } });
+    try lone.connect(7, 7);
+    try lone.connect(8, 8);
+    try lone.connect(11, null);
+    cn.conns.getPtr(7).?.pages_due = 1;
+    try cn.onMergeOffer(7, offer);
+    try cn.onMergeOffer(8, offer);
+    try cn.onMergeOffer(8, offer);
+    try std.testing.expectEqual(@as(usize, 0), Lone.count(.sync_req));
+    try std.testing.expectEqual(@as(usize, 1), cn.offers.items.len);
 
-    // A sync is already outstanding (the heartbeat gap catch-up shape), so
-    // the branch request is dropped on the floor.
-    cn.sync_in_flight = true;
-    try cn.beginMerge(9, 2);
-    try std.testing.expectEqual(@as(?u64, null), cn.merging_from);
+    const nothing = message.SyncPage{
+        .journal_id = lone.data_id,
+        .next = first_position,
+        .records = &.{},
+    };
+    try cn.onSyncPage(7, nothing);
+    try std.testing.expectEqual(@as(usize, 1), Lone.count(.sync_req));
 
-    // No conn 77 exists, so the send fails and clears the in-flight flag.
-    cn.sync_in_flight = false;
-    try cn.beginMerge(77, 2);
-    try std.testing.expectEqual(@as(?u64, null), cn.merging_from);
-    try std.testing.expect(!cn.sync_in_flight);
+    // It still leads and slots, and the members hear of it.
+    const before = Lone.count(.slot);
+    _ = try lone.write("meanwhile");
+    try std.testing.expectEqual(before + 2, Lone.count(.slot));
+    try std.testing.expect(cn.isLeader());
 
-    // The request goes out: now the merge is begun.
-    try cn.beginMerge(9, 2);
-    try std.testing.expectEqual(@as(?u64, 9), cn.merging_from);
-    try std.testing.expect(cn.sync_in_flight);
+    // The first one is gone: the second has its turn.
+    cn.onPeerGone(7);
+    cn.nextTalk();
+    try std.testing.expectEqual(@as(u64, 8), cn.talk.?.conn_id);
+    try std.testing.expectEqual(@as(usize, 2), Lone.count(.sync_req));
+
+    // A leader nobody knows is no leader.
+    try cn.onMergeOffer(11, .{ .branch_leader = @splat(99), .branch_head = offer.branch_head });
+    try std.testing.expect(cn.conns.getPtr(11).?.closing);
+}
+
+test "an entry of another branch is slotted once, and broadcast as re-slotted" {
+    // Both members of a branch bring the same entries. And unless the flag is
+    // set, others refuse what the branch's own leader wrote (bug
+    // 2026-08-30-merge-data-broadcast-reslotted-false).
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    try lone.connect(9, 9);
+    const en = try cn.signedEntry(.data, lone.data_id, "from the other branch", 0);
+    try cn.noteBuilt(lone.data_id, en.author_seq);
+    const sl = try cn.reslot(&en, @splat(0), 1, 0);
+    const records = try test_alloc.alloc(u8, segment.recordSize(&sl, &en));
+    defer test_alloc.free(records);
+    segment.encodeRecord(&sl, &en, records);
+
+    cn.talk = .{ .conn_id = 9, .step = .fetch, .journal_id = lone.data_id };
+    for (0..2) |_| try cn.takeRecords(records);
+    try std.testing.expectEqual(@as(usize, 1), Lone.count(.slot));
+    var msg = try message.decode(test_alloc, Lone.sent.items[0]);
+    defer msg.deinit(test_alloc);
+    try std.testing.expect(msg.slot.reslotted);
+}
+
+test "a merge_ack that fails part-way leaves the offer outstanding" {
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    _ = try lone.write("one");
+    try lone.connect(7, 7);
+    try cn.yieldTo(@splat(7));
+    var failing = std.testing.FailingAllocator.init(test_alloc, .{ .fail_index = 0 });
+    const real = cn.allocator;
+    cn.allocator = failing.allocator();
+    const result = cn.onMergeAck(7);
+    cn.allocator = real;
+    try std.testing.expectError(error.OutOfMemory, result);
+    try std.testing.expect(!cn.yielding.?.acked);
+    try cn.onMergeAck(7);
+    try std.testing.expect(cn.yielding.?.acked);
+}
+
+test "the number of an entry that was cut is never given out again" {
+    // The fold and the queue say which numbers are taken. After a cut neither
+    // did, a new write got the number of an acknowledged one, and the leader
+    // took it for that one: the write was acknowledged and nowhere.
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    _ = try lone.write("one");
+    const shared = cn.headFor(lone.data_id);
+    _ = try lone.write("two");
+    const last = try lone.write("three");
+    // As a member that follows: as the leader it would slot what is queued.
+    cn.setSyncing(true);
+    try cn.cutBack(lone.data_id, shared);
+    try cn.refoldAfterCut();
+    try std.testing.expectEqual(shared, cn.headFor(lone.data_id));
+    try std.testing.expectEqual(last.author_seq + 1, cn.nextAuthorSeq(lone.data_id));
+    // A restart knows only what is on the disk.
+    cn.my_seq.clearRetainingCapacity();
+    try cn.resetMySeq();
+    try std.testing.expectEqual(last.author_seq + 1, cn.nextAuthorSeq(lone.data_id));
 }
 
 test "a timed-out sync response releases the in-flight flag" {
@@ -7520,217 +7744,9 @@ test "a chainless member drops a peer's merge_offer instead of aborting" {
 
     // Dropped, not acted on: no merge state, still no chain, loop alive.
     try std.testing.expect(cn.survivorVs(@as([16]u8, @splat(9))) == null);
-    try std.testing.expectEqual(@as(?u64, null), cn.merging_from);
-    try std.testing.expectEqual(@as(?u64, null), cn.merging_to);
+    try std.testing.expect(cn.talk == null and cn.yielding == null);
     try std.testing.expect(cn.node.control.epoch == null);
     try std.testing.expect(cn.conns.getPtr(9).?.closing);
-}
-
-test "a merge_offer naming my own leader is dropped, not begun as a merge" {
-    // Bug 2026-08-31-merge-offer-names-my-own-leader. `onDivergence` guards
-    // "a record from my own current leader is a redelivery, not a partition
-    // branch"; `onMergeOffer` had no such check. `epoch.survivor` ranks the
-    // peer's branch leader against mine through `election.compareRank`,
-    // which answers `.eq` for one leader against itself, and `.eq` maps to
-    // `.a` - "I survive". So the member began a merge against its own
-    // branch: `beginMerge` sent one `sync_req` and set `merging_from`, and
-    // `onSlot` returns early for every broadcast while that is set. There is
-    // no watchdog on it, unlike `sync_in_flight`; it clears only when the
-    // conn dies or a merge completes. `frameAllowed` admits `.merge_offer`
-    // from any member connection, so one 32-byte frame froze a healthy
-    // member's fold for the life of the connection while it went on
-    // heartbeating and serving reads.
-    var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .limited(16) });
-    defer owned.deinit();
-    const oio = owned.io();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    tmp.dir.createDir(oio, "data", .default_dir) catch {};
-    {
-        const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-        try journal.init(test_alloc, oio, dd, &.{}, "main", &journal.wallClock);
-    }
-    const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-    var node = try journal.Node.open(test_alloc, oio, dd, .{ .fsync = .never });
-    defer node.deinit();
-
-    var hub = net.transport.Hub.init(test_alloc);
-    defer hub.deinit(oio);
-    const dialer = try hub.dialer(test_alloc, "solo");
-    var cn = try ClusterNode.init(test_alloc, oio, node, .{
-        .transport = dialer,
-        .address = "solo",
-    });
-    defer {
-        dialer.deinit_fn(dialer.ctx);
-        cn.deinit();
-    }
-
-    const Sink = struct {
-        fn send(_: *anyopaque, _: std.Io, _: []const u8) net.transport.SendError!void {}
-        fn recv(
-            _: *anyopaque,
-            _: std.Io,
-            _: std.mem.Allocator,
-        ) net.transport.RecvError![]u8 {
-            return error.EndOfStream;
-        }
-        fn nop(_: *anyopaque, _: std.Io) void {}
-    };
-    var sink_ctx: u8 = 0;
-    const sink = net.transport.Conn{
-        .ctx = &sink_ctx,
-        .recv_frame = Sink.recv,
-        .send_frame = Sink.send,
-        .shutdown_fn = Sink.nop,
-        .close_fn = Sink.nop,
-    };
-    try cn.conns.put(test_alloc, 9, .{ .conn = sink });
-    try cn.conns.put(test_alloc, 11, .{ .conn = sink });
-
-    // The founder leads epoch 1 and has a data slot of its own.
-    var jit = node.control.journals.keyIterator();
-    const data_id = (jit.next() orelse return error.NoDataJournal).*;
-    {
-        const en = try cn.signedEntry(.data, data_id, "one", 0);
-        try cn.noteBuilt(data_id, en.author_seq);
-        _ = try cn.slotAndBroadcast(&en, false);
-    }
-    const my_leader = cn.node.control.epoch.?.leader;
-    try std.testing.expectEqualSlices(u8, &cn.node.member_id, &my_leader);
-
-    // The offer names this member's own current leader.
-    try cn.onMergeOffer(9, .{
-        .branch_leader = my_leader,
-        .branch_head = .{ .epoch = 1, .seq = 1 },
-    });
-
-    // Dropped: no merge began, no sync went out, and the connection is left
-    // alone - the offer is a peer's confusion, not a protocol violation.
-    try std.testing.expectEqual(@as(?u64, null), cn.merging_from);
-    try std.testing.expectEqual(@as(?u64, null), cn.merging_to);
-    try std.testing.expect(!cn.sync_in_flight);
-    try std.testing.expect(!cn.conns.getPtr(9).?.closing);
-    try std.testing.expect(!cn.isSyncing());
-
-    // The guard is not a blanket drop: an offer naming a leader this member
-    // has never folded is still a forged chain, and still costs the
-    // connection.
-    try cn.onMergeOffer(11, .{
-        .branch_leader = @as([16]u8, @splat(0xC3)),
-        .branch_head = .{ .epoch = 2, .seq = 1 },
-    });
-    try std.testing.expect(cn.conns.getPtr(11).?.closing);
-    try std.testing.expectEqual(@as(?u64, null), cn.merging_from);
-}
-
-test "a merge data re-slot is broadcast as a re-slot, not as a live record" {
-    // `doMergeData` applied the losing branch with `reslotted = true` and
-    // then broadcast the very same records with `reslotted = false`. The
-    // flag is the wire's only signal - `applyDataChecked` has no
-    // author-based inference for data journals, unlike `applyControl` - so
-    // every other member folded the re-slots through the live rule.
-    //
-    // For a journal-scoped `settings`, `checkpoint` or `stale` that means
-    // `applyJournalSettings`/`applyCheckpoint` -> `checkAuthorIsLeader`
-    // against an author who is the *losing* branch's leader -> `NotLeader`,
-    // which `onSlot` drops as an ordinary chain refusal. The survivor's fold
-    // advances and no other member's does: the exact divergence
-    // 2026-08-29-merge-data-reslot-refusals fixed on the survivor's own
-    // apply and left standing on the wire (bug
-    // 2026-08-30-merge-data-broadcast-reslotted-false).
-    var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .limited(16) });
-    defer owned.deinit();
-    const oio = owned.io();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    tmp.dir.createDir(oio, "data", .default_dir) catch {};
-    {
-        const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-        try journal.init(test_alloc, oio, dd, &.{}, "main", &journal.wallClock);
-    }
-    const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-    var node = try journal.Node.open(test_alloc, oio, dd, .{ .fsync = .never });
-    defer node.deinit();
-
-    var hub = net.transport.Hub.init(test_alloc);
-    defer hub.deinit(oio);
-    const dialer = try hub.dialer(test_alloc, "solo");
-    var cn = try ClusterNode.init(test_alloc, oio, node, .{
-        .transport = dialer,
-        .address = "solo",
-    });
-    defer {
-        dialer.deinit_fn(dialer.ctx);
-        cn.deinit();
-    }
-
-    var jit = node.control.journals.keyIterator();
-    const data_id = (jit.next() orelse return error.NoDataJournal).*;
-
-    // A conn that keeps what the loop broadcasts, so the flag on the wire
-    // can be read back rather than inferred.
-    const Recorder = struct {
-        var sent: std.ArrayListUnmanaged([]u8) = .empty;
-
-        fn send(ctx: *anyopaque, _: std.Io, body: []const u8) net.transport.SendError!void {
-            _ = ctx;
-            const copy = test_alloc.dupe(u8, body) catch return error.SendFailed;
-            sent.append(test_alloc, copy) catch {
-                test_alloc.free(copy);
-                return error.SendFailed;
-            };
-        }
-        fn recv(
-            _: *anyopaque,
-            _: std.Io,
-            _: std.mem.Allocator,
-        ) net.transport.RecvError![]u8 {
-            return error.EndOfStream;
-        }
-        fn nop(_: *anyopaque, _: std.Io) void {}
-    };
-    Recorder.sent = .empty;
-    defer {
-        for (Recorder.sent.items) |b| test_alloc.free(b);
-        Recorder.sent.deinit(test_alloc);
-    }
-    var rec_ctx: u8 = 0;
-    try cn.conns.put(test_alloc, 9, .{
-        .conn = .{
-            .ctx = &rec_ctx,
-            .recv_frame = Recorder.recv,
-            .send_frame = Recorder.send,
-            .shutdown_fn = Recorder.nop,
-            .close_fn = Recorder.nop,
-        },
-        .member_id = @as([16]u8, @splat(5)),
-    });
-
-    // One record waiting to be re-slotted, in the shape the branch fetch
-    // leaves it: an on-disk record in `merge_buffers`.
-    const en = try cn.signedEntry(.data, data_id, "from the losing branch", 0);
-    try cn.noteBuilt(data_id, en.author_seq);
-    const branch_sl = try cn.reslot(&en, @as([32]u8, @splat(0)), 1, 0);
-    {
-        // Ownership passes to `merge_buffers`, which `cn.deinit` frees; the
-        // errdefer covers only the window before the put succeeds.
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer buf.deinit(test_alloc);
-        try buf.resize(test_alloc, segment.recordSize(&branch_sl, &en));
-        segment.encodeRecord(&branch_sl, &en, buf.items);
-        try cn.merge_buffers.put(test_alloc, data_id, buf);
-    }
-
-    try cn.doMergeData(9, data_id);
-
-    // Exactly one slot went out, and it says what the local apply did.
-    try std.testing.expectEqual(@as(usize, 1), Recorder.sent.items.len);
-    var msg = try message.decode(test_alloc, Recorder.sent.items[0]);
-    defer msg.deinit(test_alloc);
-    try std.testing.expect(msg.slot.reslotted);
 }
 
 test "shutdown wakes every host thread parked on the loop" {
@@ -8174,72 +8190,6 @@ test "a re-slotted journal-scoped entry replays from the store it was written to
     // Reading the very same record back must reach the very same fold.
     try node.refold();
     try std.testing.expectEqual(sl.position(), node.head(main_id).?);
-}
-
-test "a merge_ack that fails part-way leaves the offer outstanding" {
-    // `.merge_ack => self.onMergeAck(conn_id) catch {}` was the one handler
-    // in the dispatch that discarded its error, and the handler is not
-    // advisory: it truncates every data journal, re-folds, and re-arms the
-    // sync cursors. It also consumed the pending offer on its first line, so
-    // a failure part-way through left the member half-merged *and* unable to
-    // accept the ack again - stranded on a dead branch, silently.
-    var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .limited(16) });
-    defer owned.deinit();
-    const oio = owned.io();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    tmp.dir.createDir(oio, "data", .default_dir) catch {};
-    {
-        const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-        try journal.init(test_alloc, oio, dd, &.{}, "main", &journal.wallClock);
-    }
-    const dd = try tmp.dir.openDir(oio, "data", .{ .iterate = true });
-    var node = try journal.Node.open(test_alloc, oio, dd, .{ .fsync = .never });
-    defer node.deinit();
-
-    var hub = net.transport.Hub.init(test_alloc);
-    defer hub.deinit(oio);
-    const dialer = try hub.dialer(test_alloc, "solo");
-    var cn = try ClusterNode.init(test_alloc, oio, node, .{
-        .transport = dialer,
-        .address = "solo",
-    });
-    defer {
-        dialer.deinit_fn(dialer.ctx);
-        cn.deinit();
-    }
-
-    var jit = node.control.journals.keyIterator();
-    const data_id = (jit.next() orelse return error.NoDataJournal).*;
-
-    // The shape a losing branch has while it waits for the ack: a slot in
-    // epoch 1, a failover, a slot in epoch 2.
-    {
-        const en = try cn.signedEntry(.data, data_id, "one", 0);
-        try cn.noteBuilt(data_id, en.author_seq);
-        _ = try cn.slotAndBroadcast(&en, false);
-    }
-    try cn.appendEpoch(.leader_lost);
-    {
-        const en = try cn.signedEntry(.data, data_id, "two", 0);
-        try cn.noteBuilt(data_id, en.author_seq);
-        _ = try cn.slotAndBroadcast(&en, false);
-    }
-
-    // An offer is outstanding on conn 7, and answering it runs out of
-    // memory.
-    cn.merging_to = 7;
-    const saved = cn.allocator;
-    cn.allocator = std.testing.failing_allocator;
-    const result = cn.onMergeAck(7);
-    cn.allocator = saved;
-
-    try std.testing.expectError(error.OutOfMemory, result);
-    // The offer is still there to be answered. Consuming it on the way in
-    // meant the retry - the survivor re-offering after the connection drops
-    // - was refused by the `orelse return` on the first line.
-    try std.testing.expectEqual(@as(?u64, 7), cn.merging_to);
 }
 
 test "one un-slotable queued entry refuses that entry, not the whole node" {
