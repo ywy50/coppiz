@@ -869,6 +869,9 @@ pub const Node = struct {
             const js = self.journals.get(journal_id) orelse return error.UnknownJournal;
             if (reslotted) {
                 try js.fold.applyDataReslotted(&self.control, sl, en);
+            } else if (record != null) {
+                // Bytes from the wire: the leader took this record before.
+                try js.fold.applyAccepted(&self.control, sl, en);
             } else {
                 try js.fold.applyData(&self.control, sl, en);
             }
@@ -2156,6 +2159,77 @@ test "a frozen journal refuses appends and keeps serving reads (RFC 0019)" {
             .{ .key = allow_append, .value = .{ .boolean = true } },
         });
         _ = try node.append(j, "thawed", 0);
+    }
+}
+
+test "a checkpoint only ever removes data, and the journal opens after it" {
+    // A mark, a settings entry or a checkpoint can be marked stale like any
+    // entry. A checkpoint then dropped its payload, or all of it, and the
+    // journal could never be opened again: the fold needs what these say.
+    // With `ttl.retain = none` marking plain data was enough, because the
+    // mark itself then names an entry that is no longer there.
+    const key = struct {
+        fn of(comptime name: []const u8) u16 {
+            return schema.keyIndex(name).?;
+        }
+        fn choice(comptime name: []const u8, value: []const u8) validate.Change {
+            const k = of(name);
+            return .{ .key = k, .value = .{ .enum_value = schema.enumValue(k, value).? } };
+        }
+    };
+    for ([_][]const u8{ "header", "none" }) |retain| {
+        var env = TestEnv.init();
+        defer env.deinit();
+        test_now = 1_700_000_000_000;
+        try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+        var kept: entry.Id = undefined;
+        const author = blk: {
+            var node = try openNode(&env);
+            defer node.deinit();
+            const j = node.journalIdByName("main").?;
+            try node.changeSettings(j, &.{
+                key.choice("stale.enforce", "author"),
+                key.choice("stale.cleanup", "delete"),
+                key.choice("ttl.retain", retain),
+            });
+            const gone = try node.append(j, "marked", 0);
+            kept = try node.append(j, "kept", 0);
+            const fold = &node.journals.get(j).?.fold;
+            try node.changeSettings(j, &.{
+                .{ .key = key.of("journal.max_entry_bytes"), .value = .{ .u64 = 100 } },
+            });
+            const setting = entry.Id{
+                .author = node.member_id,
+                .author_seq = node.nextAuthorSeq(fold) - 1,
+            };
+            try node.markStale(j, gone);
+            const mark = entry.Id{ .author = setting.author, .author_seq = setting.author_seq + 1 };
+            try node.markStale(j, mark);
+            try node.markStale(j, setting);
+            test_now += 1000;
+            try node.checkpoint(j);
+            try std.testing.expect(fold.entries.get(gone).?.removed);
+            try std.testing.expect(!fold.entries.get(mark).?.removed);
+            try std.testing.expect(!fold.entries.get(setting).?.removed);
+            break :blk node.member_id;
+        };
+        for (0..2) |_| {
+            var node = try openNode(&env);
+            defer node.deinit();
+            const j = node.journalIdByName("main").?;
+            const fold = &node.journals.get(j).?.fold;
+            try std.testing.expect(fold.entries.contains(kept));
+            try std.testing.expectEqual(
+                @as(u64, 100),
+                fold.settings.getU64(key.of("journal.max_entry_bytes")),
+            );
+            // A new mark for something nobody ever wrote is still refused.
+            try std.testing.expectError(
+                error.UnknownTarget,
+                node.markStale(j, .{ .author = author, .author_seq = 999 }),
+            );
+            _ = try node.append(j, "more", 0);
+        }
     }
 }
 

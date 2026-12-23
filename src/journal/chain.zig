@@ -227,6 +227,8 @@ pub const EntryInfo = struct {
     stale_marked: bool,
     stale_position: ?slot.Position,
     removed: bool,
+    /// Only data can be removed: the fold needs what the other kinds say.
+    kind: entry.Kind = .data,
 };
 
 /// The folded state of one journal's chain. The same type serves the
@@ -283,6 +285,10 @@ pub const FoldState = struct {
     /// repeats what the journal says. `Replay.plain_only` stops a replay
     /// that meets such a record, to start again with the table.
     lean: bool = false,
+
+    /// Some record had no entry any more, so an id nobody knows may be one
+    /// that a checkpoint erased (`ttl.retain = none`).
+    erased: bool = false,
 
     /// Threads that batches of this fold share. Whoever sets it keeps it
     /// alive and clears it first; without it each batch starts its own.
@@ -514,8 +520,24 @@ pub const FoldState = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
     ) ApplyError!void {
-        try self.applyDataChecked(cluster, sl, en, false, &Facts.of(sl, en));
+        try self.applyDataChecked(cluster, sl, en, .live, &Facts.of(sl, en));
     }
+
+    /// `applyData` for a record the leader has already accepted: one from a
+    /// peer, or from this member's own store. Such a record may be a stale
+    /// mark for an entry that a checkpoint has since erased.
+    pub fn applyAccepted(
+        self: *FoldState,
+        cluster: *const FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+    ) ApplyError!void {
+        try self.applyDataChecked(cluster, sl, en, .accepted, &Facts.of(sl, en));
+    }
+
+    /// Where a record comes from: just authored, accepted before, or slotted
+    /// again after a merge.
+    const Origin = enum { live, accepted, reslotted };
 
     /// The merge re-slot rule for data journals (PRD 0003 *Partition and
     /// merge*; OQ 33): `data` folds normally — the entries-table dedup makes
@@ -534,7 +556,7 @@ pub const FoldState = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
     ) ApplyError!void {
-        try self.applyDataChecked(cluster, sl, en, true, &Facts.of(sl, en));
+        try self.applyDataChecked(cluster, sl, en, .reslotted, &Facts.of(sl, en));
     }
 
     const Mode = enum { reopen, prefix, group };
@@ -685,6 +707,7 @@ pub const FoldState = struct {
         const en = if (rec.entry) |*e| e else {
             try self.checkChainContinuity(sl);
             self.setHead(sl, facts.slot_hash);
+            self.erased = true;
             return;
         };
         if (mode == .prefix and !std.mem.eql(u8, &sl.entry_hash, &facts.entry_hash))
@@ -698,7 +721,8 @@ pub const FoldState = struct {
             if (mode == .reopen) return;
             return error.BadPosition;
         }
-        try self.applyDataChecked(cluster, sl, en, false, facts);
+        const origin: Origin = if (mode == .group) .live else .accepted;
+        try self.applyDataChecked(cluster, sl, en, origin, facts);
     }
 
     /// Whether some entry was ever stamped or marked, so that a read has to
@@ -712,9 +736,10 @@ pub const FoldState = struct {
         cluster: *const FoldState,
         sl: *const slot.Slot,
         en: *const entry.Entry,
-        reslotted: bool,
+        origin: Origin,
         facts: *const Facts,
     ) ApplyError!void {
+        const reslotted = origin == .reslotted;
         try self.checkChainContinuity(sl);
         // A journal's first record is written in the term that created it.
         // A future term's record (the losing branch of a partition) is
@@ -806,7 +831,7 @@ pub const FoldState = struct {
                         // the reslotted branch above.
                     }
                 },
-                .stale => try self.applyStale(sl, en),
+                .stale => try self.applyStale(sl, en, origin),
                 .genesis, .create_journal => return error.WrongJournalType,
                 .join, .leave, .epoch, .merge => return error.WrongJournalType,
             }
@@ -837,6 +862,7 @@ pub const FoldState = struct {
     pub fn advanceHead(self: *FoldState, sl: *const slot.Slot) Refusal!void {
         try self.checkChainContinuity(sl);
         self.setHead(sl, slot.slotHash(sl));
+        self.erased = true;
     }
 
     fn setHead(self: *FoldState, sl: *const slot.Slot, slot_hash: [32]u8) void {
@@ -948,6 +974,7 @@ pub const FoldState = struct {
                 .stale_marked = if (previous) |p| p.stale_marked else false,
                 .stale_position = if (previous) |p| p.stale_position else null,
                 .removed = if (previous) |p| p.removed else false,
+                .kind = en.kind,
             };
             if (self.removable) |*removable| {
                 // Slotted again with the stamp it had, it is still listed.
@@ -1129,19 +1156,30 @@ pub const FoldState = struct {
         try self.registerEntry(sl, en);
     }
 
-    fn applyStale(self: *FoldState, sl: *const slot.Slot, en: *const entry.Entry) ApplyError!void {
+    fn applyStale(
+        self: *FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        origin: Origin,
+    ) ApplyError!void {
         const enforce = self.settings.getEnum(schema.keyIndex("stale.enforce").?);
         if (!std.mem.eql(u8, enforce, "author")) return error.StalenessDisabled;
         var payload = decodeStalePayload(en.payload) catch return error.BadControlPayload;
         if (!std.mem.eql(u8, &payload.target.author, &en.author)) return error.NotAuthor;
-        const info = self.entries.getPtr(payload.target) orelse return error.UnknownTarget;
+        const info = self.entries.getPtr(payload.target) orelse {
+            // `ttl.retain = none` erased the target, id and all. The mark did
+            // its work before that. Only the leader that takes a new mark
+            // says that nobody ever wrote the entry.
+            if (origin == .accepted and self.erased) return self.registerEntry(sl, en);
+            return error.UnknownTarget;
+        };
         // Idempotent: a mark for an already-stale or removed entry is a
         // no-op (a retried mark is harmless).
         if (!info.removed and !info.stale_marked) {
             info.stale_marked = true;
             info.stale_position = sl.position();
             self.may_remove_stale = true;
-            if (self.removable) |*removable| try removable.stale.push(
+            if (info.kind == .data) if (self.removable) |*removable| try removable.stale.push(
                 self.allocator,
                 .{ .at = 0, .id = payload.target },
             );
@@ -1237,7 +1275,7 @@ pub const FoldState = struct {
         checkpoint_ts_ms: u64,
         cleanup_delete: bool,
     ) bool {
-        return expiry.removes(
+        return info.kind == .data and expiry.removes(
             info.position,
             info.expires_at_ms,
             info.ttl_action,
@@ -1344,11 +1382,15 @@ pub const FoldState = struct {
         self: *const FoldState,
         allocator: std.mem.Allocator,
     ) ![]expiry.SlottedEntry {
-        const candidates = try allocator.alloc(expiry.SlottedEntry, self.entries.count());
+        var count: usize = 0;
+        var infos = self.entries.valueIterator();
+        while (infos.next()) |info| count += @intFromBool(info.kind == .data);
+        const candidates = try allocator.alloc(expiry.SlottedEntry, count);
         var index: usize = 0;
         var it = self.entries.iterator();
-        while (it.next()) |kv| : (index += 1) {
+        while (it.next()) |kv| {
             const info = kv.value_ptr.*;
+            if (info.kind != .data) continue;
             candidates[index] = .{
                 .id = kv.key_ptr.*,
                 .position = info.position,
@@ -1359,6 +1401,7 @@ pub const FoldState = struct {
                 .stale_position = info.stale_position,
                 .removed = info.removed,
             };
+            index += 1;
         }
         std.debug.assert(index == candidates.len);
         return candidates;
@@ -1594,7 +1637,7 @@ const Removable = struct {
         id: entry.Id,
         info: *const EntryInfo,
     ) error{OutOfMemory}!void {
-        if (info.removed) return;
+        if (info.removed or info.kind != .data) return;
         if (info.expires_at_ms) |at| {
             const queue = if (info.ttl_action == .delete) &self.expiring else &self.stale;
             try queue.push(allocator, .{ .at = at, .id = id });
@@ -4287,7 +4330,7 @@ test "checkpoints remove what a pass over every entry would" {
                 if (!fold.entries.contains(target)) continue;
                 encodeStalePayload(.{ .target = target }, &payload);
                 en.payload = &payload;
-                try fold.applyStale(&sl, &en);
+                try fold.applyStale(&sl, &en, .live);
             },
             else => |kind| {
                 en.kind = .data;
@@ -4398,7 +4441,7 @@ test "removableBytes sums what a pass over every entry would" {
                     en.payload_len = 24;
                     encodeStalePayload(.{ .target = target }, &payload);
                     en.payload = &payload;
-                    try fold.applyStale(&sl, &en);
+                    try fold.applyStale(&sl, &en, .live);
                 },
                 else => |kind| {
                     en.kind = .data;
