@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# File names sort by the locale, and the index has to be the same everywhere.
+export LC_ALL=C
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 docs="$root/docs"
