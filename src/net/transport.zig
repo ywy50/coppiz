@@ -1519,19 +1519,10 @@ test "a TCP conn keeps the bytes its socket read past the current frame" {
     // surplus was consumed from the socket and then dropped on return - and
     // TCP coalesces frames freely, so the surplus is routinely the next
     // frame. Two frames written with one flush reproduce it.
-    var address_buf: [32]u8 = undefined;
-    var address: []const u8 = undefined;
-    var listener: Listener = undefined;
-    // A fixed base with a linear probe: whatever else holds a port (an
-    // aborted earlier run, a parallel checkout), the next one is free.
-    var port: u16 = 29876;
-    while (true) : (port += 1) {
-        if (port > 29876 + 64) return error.NoFreeLoopbackPort;
-        address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port});
-        listener = tcpListen(test_alloc, tio, address) catch continue;
-        break;
-    }
+    const listener = try tcpListen(test_alloc, tio, "127.0.0.1:0");
     defer listener.close(tio);
+    var address_buf: [32]u8 = undefined;
+    const address = try listenerAddress(listener, &address_buf);
 
     var group: std.Io.Group = .init;
     try group.concurrent(tio, twoFramesInOneSend, .{address});
@@ -1576,6 +1567,16 @@ test "closing a hub listener frees its address for a new one" {
     try group.await(tio);
 }
 
+/// Where a TCP listener asked for port 0 ended up. A test must not choose a
+/// port: `reuse_address` sets SO_REUSEPORT too, so listening on one that
+/// another run of the suite holds succeeds, and the kernel then hands this
+/// test's connection to that run - which left an `accept` waiting for good.
+pub fn listenerAddress(listener: Listener, buf: *[32]u8) ![]const u8 {
+    const tcp: *TcpListener = @ptrCast(@alignCast(listener.ctx));
+    const port = tcp.server.socket.address.getPort();
+    return std.fmt.bufPrint(buf, "127.0.0.1:{d}", .{port});
+}
+
 /// A dialed TCP connection and its accepted peer, on a port the system chose.
 const TcpPair = struct {
     listener: Listener,
@@ -1585,10 +1586,8 @@ const TcpPair = struct {
     fn open() !TcpPair {
         const listener = try tcpListen(test_alloc, tio, "127.0.0.1:0");
         errdefer listener.close(tio);
-        const tcp: *TcpListener = @ptrCast(@alignCast(listener.ctx));
         var buf: [32]u8 = undefined;
-        const port = tcp.server.socket.address.getPort();
-        const address = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{port});
+        const address = try listenerAddress(listener, &buf);
         const dial = TcpTransport{ .allocator = test_alloc };
         const near = try dial.transport().connect(tio, test_alloc, address);
         errdefer near.close(tio);

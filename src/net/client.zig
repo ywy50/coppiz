@@ -611,18 +611,10 @@ test "a client request a live peer never answers times out over TCP" {
     // Conn.recv with no bound. Over the hub Direction supplies one; over
     // TCP - the production path - nothing did, so a peer that accepts the
     // connection and then answers nothing parked the caller forever.
-    var address_buf: [32]u8 = undefined;
-    var address: []const u8 = undefined;
-    var listener: transport.Listener = undefined;
-    // A fixed base with a linear probe, like the transport's own TCP test.
-    var port: u16 = 29976;
-    while (true) : (port += 1) {
-        if (port > 29976 + 64) return error.NoFreeLoopbackPort;
-        address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port});
-        listener = transport.tcpListen(test_alloc, tio, address) catch continue;
-        break;
-    }
+    var listener = try transport.tcpListen(test_alloc, tio, "127.0.0.1:0");
     defer listener.close(tio);
+    var address_buf: [32]u8 = undefined;
+    const address = try transport.listenerAddress(listener, &address_buf);
 
     var group: std.Io.Group = .init;
     try group.concurrent(tio, silentAfterHello, .{&listener});
