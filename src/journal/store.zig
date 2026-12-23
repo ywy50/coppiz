@@ -855,15 +855,19 @@ pub const Store = struct {
                     .segment = new_segments.items.len - 1,
                     .offset = rw.offset(),
                 });
-                const keep_full = if (rec.entry) |en| !removed_set.contains(en.id()) else false;
-                if (keep_full) {
+                // Encoding what was decoded gives the same bytes, so a record
+                // with nothing left to drop is copied like one that stays.
+                const least = if (rec.entry != null and retain == .header)
+                    segment.headerOnlyRecordSize()
+                else
+                    segment.slotOnlyRecordSize();
+                if (rec.next_offset == least or !removed_set.contains(rec.entry.?.id())) {
                     rw.keep(&rec);
-                } else if (rec.entry != null and retain == .header) {
+                } else if (retain == .header) {
                     // Keep the slot and the entry header; drop the payload.
                     const buf = rw.room(segment.headerOnlyRecordSize());
                     segment.encodeHeaderOnlyRecord(&rec.slot, &rec.entry.?, buf);
                 } else {
-                    // retain = none, or a record that never had an entry.
                     segment.encodeSlotOnlyRecord(&rec.slot, rw.room(segment.slotOnlyRecordSize()));
                 }
             }
