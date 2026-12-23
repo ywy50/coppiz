@@ -247,8 +247,8 @@ fn multiply(table: *const Table, s: u256) Point {
 // ---------------------------------------------------------------------------
 
 /// Scalars one call takes. They share one inversion, about a third of the
-/// cost of a lone multiplication.
-pub const batch = 64;
+/// cost of a lone multiplication. More would save little and grow the stack.
+pub const batch = 16;
 
 /// out[i] = the encoding of [scalars[i]]B. Every scalar is below 2^253.
 pub fn encodeMultiples(table: *align(64) const Table, scalars: []const u256, out: [][32]u8) void {

@@ -202,9 +202,9 @@ test "base point multiples are std's, on every copy of the kernel" {
     var want: [basemul.batch][32]u8 = undefined;
     var got: [basemul.batch][32]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(2);
-    for (0..12) |round| {
-        for (&scalars, &want, 0..) |*s, *w, i| {
-            s.* = switch (round) {
+    for (0..48) |round| {
+        for (&scalars, &want, round / 12 * basemul.batch..) |*s, *w, i| {
+            s.* = switch (round % 12) {
                 0 => i + 1,
                 1 => order - 1 - i,
                 // Every digit the same: 1..7, and -1..-16 below a leading 4.
@@ -219,7 +219,7 @@ test "base point multiples are std's, on every copy of the kernel" {
         }
         inline for (copies, testCopies()) |copy, runs| if (runs) {
             // Any number shares the inversion, down to one or none.
-            for ([_]usize{ 0, 1, 2, 7, basemul.batch }) |n| {
+            for ([_]usize{ 0, 1, 2, 7, 11, basemul.batch }) |n| {
                 @memset(&got, @splat(0));
                 copy.basemul.encodeMultiples(&table, scalars[0..n], got[0..n]);
                 try testing.expectEqualSlices([32]u8, want[0..n], got[0..n]);
@@ -279,7 +279,7 @@ test "signatures are std's, byte for byte, on every copy of the kernel" {
         random.bytes(&seed);
         const pair = try Ed25519.KeyPair.generateDeterministic(seed);
         const key = try Key.init(pair);
-        const n = 1 + round % 19;
+        const n = 1 + round % kernel.batch;
         for (messages[0..n], want[0..n], 0..) |*message, *w, i| {
             const len = if (round < 301) round else random.uintLessThan(usize, 1000);
             message.* = bytes[i..][0..len];

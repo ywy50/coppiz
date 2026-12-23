@@ -84,8 +84,8 @@ pub const Node = struct {
     store: *store.Store,
     queue: *queue.Queue,
     keypair: crypto.sign.Ed25519.KeyPair,
-    /// `keypair`, expanded for signing: use it through `key`.
-    signer: signing.Signer,
+    /// `keypair`, expanded for signing by the first use of `key`.
+    signer: ?signing.Signer = null,
     member_id: [16]u8,
     now: *const fn (std.Io) i64,
     /// The control journal's genesis entry hash — the group identity (PRD
@@ -141,7 +141,6 @@ pub const Node = struct {
             .store = st,
             .queue = q,
             .keypair = keypair,
-            .signer = try .init(keypair),
             .member_id = chain.deriveMemberId(keypair.public_key.toBytes()),
             .now = options.now,
             .group_hash = @as([32]u8, @splat(0)),
@@ -375,7 +374,8 @@ pub const Node = struct {
 
     /// The key to sign with, which is always `keypair`'s.
     pub fn key(self: *Node) signing.Error!*const signing.Key {
-        return self.signer.of(&self.keypair);
+        if (self.signer == null) self.signer = try .init(self.keypair);
+        return self.signer.?.of(&self.keypair);
     }
 
     fn signData(
@@ -2586,6 +2586,23 @@ test "settingsAt reads the settings in force at a slot, not the ones in force no
         @as(?schema.SettingsState, null),
         try node.journalSettingsAt(@as([16]u8, @splat(7)), after_ttl),
     );
+}
+
+test "a node signs with the key pair it holds now, not the one it opened with" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    const node = try openNode(&env);
+    defer node.deinit();
+    const jid = node.journalIdByName("main").?;
+    const opened = node.keypair;
+    for ([_]crypto.sign.Ed25519.KeyPair{ opened, .generate(tio), opened }) |pair| {
+        node.keypair = pair;
+        const en = try node.signData(jid, "payload", 0, 1);
+        try std.testing.expectEqual((try entry.sign(pair, &en)).toBytes(), en.signature);
+        try entry.verify(pair.public_key, &en);
+    }
 }
 
 test "group recovery skips the slotted prefix and drains the remaining queue in order" {
