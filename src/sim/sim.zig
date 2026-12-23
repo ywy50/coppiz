@@ -2086,6 +2086,7 @@ test "LoopWorld: bursts that share syncs replicate and ack as single writes do" 
             for (0..count) |k| {
                 try world.deliverAppend(0, round, k, &text);
                 for ([_]usize{ 1, 2 }) |from| _ = try world.deliverNext(from, 0);
+                if (round % 4 == 2 and k == 0) _ = try world.deliverNext(2, 0);
             }
             world.nodes.items[0].cn.simGroup(false);
             outcome.closed[round] = world.nodes.items[0].cn.simConnClosing(

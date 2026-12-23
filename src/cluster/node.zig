@@ -8762,15 +8762,13 @@ test "a group whose sync fails acks nothing and broadcasts nothing" {
     }
 }
 
-/// Flips a bit of the entry's signature in an encoded record, under a CRC
-/// that is right again.
-fn forgeRecord(record: []u8) void {
-    const signature = std.mem.find(
-        u8,
-        record,
-        &(segment.decodeRecord(record) catch unreachable).entry.?.signature,
-    ).?;
-    record[signature + 40] ^= 1;
+/// Flips a bit of the slot's or the entry's signature in an encoded record,
+/// under a CRC that is right again. The entry's is part of the hash that the
+/// slot holds; for the slot's, only its check stands between it and the fold.
+fn forgeRecord(record: []u8, in_slot: bool) void {
+    const rec = segment.decodeRecord(record) catch unreachable;
+    const signature = if (in_slot) &rec.slot.signature else &rec.entry.?.signature;
+    record[std.mem.find(u8, record, signature).? + 40] ^= 1;
     const crc = std.hash.Crc32.hash(record[segment.record_prefix_len..]);
     std.mem.writeInt(u32, record[4..8], crc, .little);
 }
@@ -8868,7 +8866,7 @@ test "records checked in a batch fold like records checked alone, and a forged o
             if (live) {
                 for (broadcasts, 0..) |frame, i| {
                     const body = try test_alloc.dupe(u8, frame);
-                    if (i == forged) forgeRecord(body[ClusterNode.slot_record_at..]);
+                    if (i == forged) forgeRecord(body[ClusterNode.slot_record_at..], i % 2 == 0);
                     const f = Frame{ .conn_id = Leader.member, .body = body };
                     try std.testing.expect(b.cn.mailbox.post(io, .{ .frame = f }));
                 }
@@ -8881,7 +8879,7 @@ test "records checked in a batch fold like records checked alone, and a forged o
                 var off: usize = 0;
                 for (0..count) |i| {
                     const len = (try segment.decodeRecord(records[off..])).next_offset;
-                    if (i == forged) forgeRecord(records[off..][0..len]);
+                    if (i == forged) forgeRecord(records[off..][0..len], i % 2 == 0);
                     off += len;
                 }
                 try b.cn.onSyncPage(Leader.member, .{
@@ -9243,7 +9241,7 @@ test "a follower's group reaches the queue whole, and in order" {
     }
     n.cn.commit();
     try std.testing.expect(!SyncIo.early and !SyncIo.stacked);
-    try std.testing.expect(SyncIo.syncs <= 6); // two for each of three groups
+    try std.testing.expectEqual(6, SyncIo.syncs); // the file and its name, three times
     try std.testing.expectEqual(100, n.cn.pending_clients.count());
     // Every one of them is in the file, in order.
     var next: u64 = 1;
