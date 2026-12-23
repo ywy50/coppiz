@@ -94,14 +94,14 @@ pub const Node = struct {
     /// 0006): the value every segment header names and the value a follower
     /// uses when a replicated `create_journal` needs its store directory.
     group_hash: [32]u8,
+    /// Data journals fold without their table of entries.
+    lean: bool = false,
     /// The control journal's fold: members, epoch, cluster settings,
     /// journal registry.
     control: chain.FoldState,
     /// Data journal folds, keyed by journal id.
     journals: std.AutoHashMap([16]u8, *JournalState),
     followers: std.ArrayListUnmanaged(Follower),
-    /// Data journals fold without their table of entries.
-    lean: bool = false,
 
     // -- open/close ---------------------------------------------------------
 

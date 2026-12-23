@@ -1620,7 +1620,8 @@ pub const Workers = struct {
     }
 
     /// Wakes a sleeping thread per grain that nobody has taken yet. Called
-    /// after a run of grains, not after each, to save the calls.
+    /// when the caller has handed over all it could and would have to wait,
+    /// so that a thread finds a run of grains for one call and not just one.
     fn rouse(self: *Workers) void {
         const idle = self.published.raw -% self.claimed.load(.monotonic);
         const n = @min(idle, self.sleeping.load(.seq_cst));
@@ -1654,6 +1655,8 @@ pub const Workers = struct {
 
     /// Returns once `grain` is checked, helping with others until then.
     fn wait(self: *Workers, grain: *Grain) void {
+        if (grain.state.load(.acquire) == Grain.checked) return;
+        self.rouse();
         while (grain.state.load(.acquire) != Grain.checked) {
             if (self.checkOne(self.published.raw)) continue;
             _ = grain.state.cmpxchgStrong(Grain.pending, Grain.awaited, .monotonic, .monotonic);
@@ -1714,7 +1717,6 @@ pub const Replay = struct {
             try self.publish(rest[0..n], &.{});
             used += n;
         }
-        self.workers.rouse();
         return used;
     }
 
@@ -1768,7 +1770,6 @@ pub const Replay = struct {
         // Threads start here rather than before the first grain, so that
         // they find work instead of going to sleep.
         w.start();
-        w.rouse();
         const grain = w.at(w.folded);
         w.wait(grain);
         var rest = grain.bytes;
