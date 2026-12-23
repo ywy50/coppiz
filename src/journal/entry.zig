@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const crypto = std.crypto;
+const Sha256 = @import("../crypto/hash.zig").Sha256;
 
 /// 4-byte format marker. Product-derived (ADR 0004); the entry format is
 /// versioned independently of the product name, so a future rename need not
@@ -150,7 +151,7 @@ pub const Entry = struct {
 /// SHA-256 of a payload; the field the signed header pins.
 pub fn payloadHash(payload: []const u8) [32]u8 {
     var out: [32]u8 = undefined;
-    crypto.hash.sha2.Sha256.hash(payload, &out, .{});
+    Sha256.hash(payload, &out, .{});
     return out;
 }
 
@@ -201,7 +202,7 @@ pub fn entryHash(entry: *const Entry) [32]u8 {
     var header: [header_len]u8 = undefined;
     encodeHeader(entry, &header);
     var out: [32]u8 = undefined;
-    crypto.hash.sha2.Sha256.hash(&header, &out, .{});
+    Sha256.hash(&header, &out, .{});
     return out;
 }
 

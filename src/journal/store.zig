@@ -64,7 +64,7 @@ pub const OpenError = error{
     InputOutput,
 } || std.Io.Dir.OpenError || std.Io.File.OpenError || std.Io.File.LockError;
 
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha256 = @import("../crypto/hash.zig").Sha256;
 
 /// One open segment file.
 const Segment = struct {

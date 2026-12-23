@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const crypto = std.crypto;
+const Sha256 = @import("../crypto/hash.zig").Sha256;
 
 /// Slot format version; a reader refuses any other value.
 pub const version: u16 = 1;
@@ -120,7 +121,7 @@ pub fn slotHash(slot: *const Slot) [32]u8 {
     var buf: [encoded_len]u8 = undefined;
     encode(slot, &buf);
     var out: [32]u8 = undefined;
-    crypto.hash.sha2.Sha256.hash(&buf, &out, .{});
+    Sha256.hash(&buf, &out, .{});
     return out;
 }
 
