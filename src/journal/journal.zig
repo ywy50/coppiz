@@ -898,7 +898,11 @@ pub const Node = struct {
         };
         self.control.journal_id = cid;
 
-        try self.foldJournal(&self.control, cid);
+        try self.foldControl();
+        // One set of threads serves every journal, and is gone before the
+        // node is handed to anyone.
+        var workers: chain.Workers = .{ .allocator = self.allocator };
+        defer workers.deinit();
         for (ids) |journal_id| {
             if (std.mem.eql(u8, &journal_id, &cid)) continue;
             const js = try self.allocator.create(JournalState);
@@ -911,46 +915,26 @@ pub const Node = struct {
             // own errdefer cannot reach because this one is not in the map
             // yet (bug 2026-08-31-journal-state-fold-leaks-before-the-put).
             errdefer js.fold.deinit();
-            if (self.control.members.items.len == 1) {
-                try self.store.replayData(&js.fold, &self.control);
-            } else {
-                try self.foldJournal(&js.fold, journal_id);
-            }
+            js.fold.workers = &workers;
+            try self.store.replayData(&js.fold, &self.control);
+            js.fold.workers = null;
             try self.journals.put(journal_id, js);
         }
     }
 
-    /// Replays one journal's chain into its fold; data journals validate
-    /// against the control fold (members, epoch leader).
-    fn foldJournal(self: *Node, fold: *chain.FoldState, journal_id: [16]u8) anyerror!void {
-        const Ctx = struct { node: *Node, fold: *chain.FoldState };
-        var ctx = Ctx{ .node = self, .fold = fold };
-        try self.store.scan(journal_id, &ctx, struct {
-            fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-                const e = en orelse {
-                    // A retain=none removed record: the entry is gone, but
-                    // the slot is still part of the chain. Advance the fold
-                    // over it, or the next full record's prev_slot_hash
-                    // fails against the stale head and the node cannot open
-                    // (bug 2026-08-28-retain-none-reopen-badprevhash).
-                    try c.fold.advanceHead(sl);
-                    return;
-                };
-                if (c.fold.is_control) {
-                    try c.fold.applyControl(sl, e);
-                } else {
-                    // A losing branch truncates its control fold first; its
-                    // own data records from the divergent epoch still sit in
-                    // the store until the survivor fetches them (merge_ack).
-                    // Their epoch exceeds the truncated control fold's, which
-                    // applyData refuses (BadPosition) — skip them; the
-                    // survivor re-slots them into the merged chain. A control
-                    // epoch with no epoch entry yet cannot validate data at
-                    // all, so it is skipped too.
-                    if (c.node.control.epoch == null or
-                        sl.epoch > c.node.control.epoch.?.number) return;
-                    try c.fold.applyData(&c.node.control, sl, e);
-                }
+    /// Replays the control chain into its fold, one record after the other:
+    /// each can change the members and the epoch that the next is checked
+    /// against. Data journals fold against the result, in `replayData`.
+    fn foldControl(self: *Node) anyerror!void {
+        try self.store.scan(self.control.journal_id, &self.control, struct {
+            fn cb(fold: *chain.FoldState, sl: *const slot.Slot, en: ?*const entry.Entry) !void {
+                // A retain=none removed record: the entry is gone, but
+                // the slot is still part of the chain. Advance the fold
+                // over it, or the next full record's prev_slot_hash
+                // fails against the stale head and the node cannot open
+                // (bug 2026-08-28-retain-none-reopen-badprevhash).
+                const e = en orelse return fold.advanceHead(sl);
+                try fold.applyControl(sl, e);
             }
         }.cb);
     }
@@ -2460,6 +2444,70 @@ test "an open refused part-way through a journal's fold owns nothing" {
         };
         node.deinit();
         break;
+    }
+}
+
+test "a replay in chunks folds and refuses like a scan of whole segments" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    const node = try openNode(&env);
+    defer node.deinit();
+    const jid = node.journalIdByName("main").?;
+    node.store.seal_threshold = 9000;
+    var payload: [2048]u8 = undefined;
+    @memset(&payload, 'x');
+    for (0..40) |i| _ = try node.append(jid, payload[0 .. i * 397 % payload.len], 0);
+    const segments = node.store.journals.get(jid).?.segments.items;
+    try std.testing.expect(segments.len > 2);
+
+    const Serial = struct {
+        fold: chain.FoldState,
+        control: *const chain.FoldState,
+
+        fn visit(c: *@This(), sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+            try c.fold.applyData(c.control, sl, en.?);
+        }
+    };
+    // The untouched journal first, then one damaged byte per round: in a
+    // length prefix, a CRC, a slot, an entry and a payload, at the start of
+    // a segment and further in.
+    for ([_]?struct { usize, u64 }{
+        null,        .{ 0, 0 },    .{ 0, 3 }, .{ 0, 5 },    .{ 1, 60 },
+        .{ 1, 200 }, .{ 1, 4000 }, .{ 2, 2 }, .{ 2, 5000 },
+    }) |damage| {
+        var byte: [1]u8 = undefined;
+        if (damage) |d| {
+            const file = segments[d[0]].file;
+            const at = @import("segment.zig").header_len + d[1];
+            try std.testing.expectEqual(1, try file.readPositionalAll(tio, &byte, at));
+            try file.writePositionalAll(tio, &.{byte[0] ^ 0x11}, at);
+        }
+        defer if (damage) |d| segments[d[0]].file.writePositionalAll(
+            tio,
+            &byte,
+            @import("segment.zig").header_len + d[1],
+        ) catch unreachable;
+
+        var serial = Serial{
+            .fold = try chain.FoldState.init(test_alloc, false, jid),
+            .control = &node.control,
+        };
+        defer serial.fold.deinit();
+        const want = node.store.scan(jid, &serial, Serial.visit);
+        if (damage == null) try want else try std.testing.expect(std.meta.isError(want));
+        for ([_]u32{ 8, 500, 3000, 1 << 20 }) |chunk| {
+            var fold = try chain.FoldState.init(test_alloc, false, jid);
+            defer fold.deinit();
+            const got = node.store.replayChunks(&fold, &node.control, chunk);
+            try std.testing.expectEqual(@as(anyerror!void, want), @as(anyerror!void, got));
+            try std.testing.expectEqual(serial.fold.head, fold.head);
+            try std.testing.expectEqual(
+                try serial.fold.hash(test_alloc),
+                try fold.hash(test_alloc),
+            );
+        }
     }
 }
 

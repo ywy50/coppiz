@@ -22,6 +22,7 @@ const std = @import("std");
 const entry = @import("entry.zig");
 const slot = @import("slot.zig");
 const segment = @import("segment.zig");
+const chain = @import("chain.zig");
 
 /// `storage.fsync` (local config): how durably an append is acknowledged.
 /// `every` fsyncs each record (the leader default; a single member is its
@@ -449,18 +450,63 @@ pub const Store = struct {
         return segment.decodeRecord(buf[0..total]) catch return error.Corrupt;
     }
 
-    /// Keep each region alive until the caller joins its verification workers.
+    /// Folds a data journal from two buffers, so that the records of one are
+    /// checked while the other is read. Memory stays at two chunks however
+    /// long the journal is, unless a single record needs more.
     pub fn replayData(
         self: *const Store,
-        fold: *@import("chain.zig").FoldState,
-        control: *const @import("chain.zig").FoldState,
+        fold: *chain.FoldState,
+        control: *const chain.FoldState,
+    ) !void {
+        return self.replayChunks(fold, control, 1 << 20);
+    }
+
+    /// `replayData` with a choice of chunk, which holds at least the length
+    /// prefix of a record.
+    pub fn replayChunks(
+        self: *const Store,
+        fold: *chain.FoldState,
+        control: *const chain.FoldState,
+        chunk: u32,
     ) !void {
         const jd = self.journals.get(fold.journal_id) orelse return error.UnknownJournal;
+        const count = jd.index.count();
+        try fold.entries.ensureUnusedCapacity(count);
+        var own: chain.Workers = .{ .allocator = self.allocator };
+        defer own.deinit();
+        var bufs: [2][]u8 = .{ &.{}, &.{} };
+        defer for (bufs) |buf| self.allocator.free(buf);
+        var replay = try chain.Replay.init(fold, control, .reopen, &own, count);
+        defer replay.deinit();
+        var marks: [2]u32 = @splat(replay.fed());
+        var turn: usize = 0;
         for (jd.segments.items) |seg| {
-            const records = try self.readRecordRegion(&seg, 0, seg.records_len);
-            defer self.allocator.free(records);
-            try fold.replayData(control, records, .reopen);
+            var off: u64 = 0;
+            var want: u64 = chunk;
+            while (off < seg.records_len) {
+                const len: usize = @intCast(@min(want, seg.records_len - off));
+                // Records that still wait for their turn borrow the buffer.
+                try replay.foldThrough(marks[turn]);
+                if (bufs[turn].len < len) {
+                    self.allocator.free(bufs[turn]);
+                    bufs[turn] = &.{};
+                    bufs[turn] = try self.allocator.alloc(u8, len);
+                }
+                const buf = bufs[turn][0..len];
+                const n = try seg.file.readPositionalAll(self.io, buf, segment.header_len + off);
+                if (n != len) return error.Truncated;
+                const used = try replay.feed(buf, off + len == seg.records_len);
+                if (used == 0) {
+                    want = chain.Replay.recordLen(buf).?;
+                    continue;
+                }
+                marks[turn] = replay.fed();
+                turn ^= 1;
+                off += used;
+                want = chunk;
+            }
         }
+        try replay.finish();
     }
 
     /// Iterates every record of a journal in chain order, for the open fold.
