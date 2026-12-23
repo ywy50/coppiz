@@ -11,7 +11,7 @@ RFC leads to one.
 Open a new RFC from the template, numbered after the last in the inventory:
 
 ```bash
-cp docs/rfcs/TEMPLATE.md "docs/rfcs/0004-<slug>.md"
+cp docs/rfcs/TEMPLATE.md "docs/rfcs/0041-<slug>.md"
 ```
 
 Then add it to the inventory below. An RFC needs at least two candidates, the
@@ -28,9 +28,9 @@ explores whether and how to build one (OQ 41).
 |---|---|---|
 | [0001](0001-library-first-or-service-first.md) | Decided | Library-first or service-first: which surface leads the design |
 | [0002](0002-how-join-order-is-made-unspoofable.md) | Decided | How join order is made unspoofable |
-| [0003](0003-append-durability-fsync-policy.md) | Decided | What does `storage.fsync` govern? (ADR 0008) |
+| [0003](0003-append-durability-fsync-policy.md) | Decided | What does `storage.fsync` govern? (ADR 0008, in part ADR 0015) |
 | [0004](0004-queue-drain-shape.md) | Discussion | What shape should the queue drain take? (tombstone / watermark / batched) |
-| [0005](0005-decode-ownership.md) | Discussion | Should a decoded message own its parts, or borrow from the frame? |
+| [0005](0005-decode-ownership.md) | Decided | Should a decoded message own its parts, or borrow from the frame? (ADR 0017) |
 | [0006](0006-multi-process-one-data-directory.md) | Discussion | Several processes on one data directory: native multi-process opens or the wire fallback? (OQ 47) |
 | [0007](0007-service-api-auth.md) | Discussion | What authenticates service-API callers off loopback? (OQ 38) |
 | [0008](0008-wire-encryption.md) | Discussion | Wire encryption: plaintext v1, and what protects a non-private deployment (OQ 23) |

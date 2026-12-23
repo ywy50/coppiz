@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted - 2026-08-29.
+Accepted - 2026-08-29. Point 2 is superseded in part, for a `remove` that
+rewrites the file, by
+[ADR 0015](0015-sync-the-rewritten-queue-before-it-takes-the-name.md).
 
 ## Context
 

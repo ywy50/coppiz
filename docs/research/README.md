@@ -10,7 +10,7 @@ out of it in an [ADR](../adrs/).
 Open a new note from the template, numbered after the last in the inventory:
 
 ```bash
-cp docs/research/TEMPLATE.md "docs/research/0004-<slug>.md"
+cp docs/research/TEMPLATE.md "docs/research/0012-<slug>.md"
 ```
 
 Every claim traces to an evidence-log row with the date it was read. Internet
@@ -31,3 +31,4 @@ project's research says so and keeps that project's read date.
 | [0008](0008-merge-settle-default.md) | Open - measurement pending (OQ 60) | What is the right `merge.settle_ms` default? |
 | [0009](0009-memory-bound.md) | Open - measurement pending (OQ 61) | What bounds per-process memory, and what does a member do at the bound? |
 | [0010](0010-sweep-report-audit.md) | Resolved | How reliable is a report's `Status` line, and is the "Still open" / `Fix: none` contradiction a usable signal? |
+| [0011](0011-cost-of-a-command.md) | Counts measured, wall-clock times pending | What does each command cost in instructions, system calls, syncs and memory, against v0.12.0? |

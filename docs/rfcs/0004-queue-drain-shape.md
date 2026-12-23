@@ -58,6 +58,14 @@ removal while one entry at a time is in flight, now cuts the file with one
 `setLength`. Any other removal still rewrites the whole file, so the burst
 cost described above, and this decision, stay open.
 
+Update 2026-12-24: such a rewrite now also syncs the new file before it takes
+the queue's name ([ADR 0015](../adrs/0015-sync-the-rewritten-queue-before-it-takes-the-name.md)).
+The sentence above that `remove` no longer syncs holds only for the removal that
+cuts the file. An in-order burst of k confirmations therefore costs up to k - 1
+syncs on top of the k rewrites, which is a further argument against option D.
+Options A and B keep the records in place and need no such sync. Option C needs
+one per compaction.
+
 ## Options considered
 
 ### Option A - drained-up-to watermark

@@ -2,7 +2,10 @@
 
 ## Status
 
-Discussion - opened 2026-08-29.
+Decided - 2026-12-24, [ADR 0017](../adrs/0017-read-frames-in-place.md): option B
+for the node's loop and the client's page reader, while `decode` keeps the owning
+contract for everyone else. The text below is the discussion as it stood on
+2026-08-29, line numbers included.
 
 An RFC is a *request for comment*: it presents the options and a recommendation
 so a decision can be made, and it is not itself the decision record. When it is
@@ -182,11 +185,10 @@ change; no wire, disk, or public API surface is touched.
 
 ## Next steps / action items
 
-- [ ] Run the record-copy benchmark (hub append + backfill) and record it
-      in an investigation report linked here.
-- [ ] If the win is material: implement C (in-place record decode), update
-      the ownership tests, and re-run the gate.
-- [ ] Write the ADR once the decision is made.
+- [ ] Run the record-copy benchmark (hub append + backfill). Not done: only the
+      codec alone was measured before the change went in.
+- [x] Implement in-place decoding and test it against the copying one.
+- [x] Write the ADR.
 
 ## References
 

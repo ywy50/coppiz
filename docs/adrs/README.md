@@ -11,7 +11,7 @@ RFC can be withdrawn without ever producing an ADR.
 Open a new ADR from the template, numbered after the last in the inventory:
 
 ```bash
-cp docs/adrs/TEMPLATE.md "docs/adrs/0008-<slug>.md"
+cp docs/adrs/TEMPLATE.md "docs/adrs/0018-<slug>.md"
 ```
 
 The title is the **choice**, not the question. Add it to the inventory
@@ -29,6 +29,13 @@ forward to its replacement.
 | [0005](0005-join-order-is-slot-position.md) | Accepted | Join order is slot position: a `join` is a chain entry written by the admitter, and seniority is its slot, so it cannot be forged |
 | [0006](0006-the-library-is-apache-2-0-licensed.md) | Accepted | The library is Apache-2.0 licensed |
 | [0007](0007-the-library-is-the-primary-surface.md) | Accepted | The library is the primary surface; the node binary is its wrapper |
-| [0008](0008-storage-fsync-governs-the-queue.md) | Accepted | `storage.fsync` governs the queue; the redundant drain barriers (`remove`/`clear`) are dropped |
+| [0008](0008-storage-fsync-governs-the-queue.md) | Accepted; superseded in part by ADR 0015 | `storage.fsync` governs the queue; the redundant drain barriers (`remove`/`clear`) are dropped |
 | [0009](0009-zig-0-17-1.md) | Accepted | Require Zig 0.17.1 and keep the core standard-library only |
 | [0010](0010-verify-packaged-executables-on-each-release-platform.md) | Accepted | Verify packaged executables on each release platform |
+| [0011](0011-check-and-sign-ed25519-with-our-own-code-judged-by-std.md) | Accepted | Check and sign Ed25519 with our own code, and let the standard library judge whatever it does not accept |
+| [0012](0012-choose-cpu-instructions-at-run-time.md) | Accepted | Choose CPU instructions at run time, and keep one executable per platform |
+| [0013](0013-check-records-ahead-on-threads-and-fold-on-one.md) | Accepted | Check journal records ahead on threads, and fold and refuse on one |
+| [0014](0014-keep-the-generation-whose-records-reach-furthest.md) | Accepted | After an interrupted rewrite, keep the segment files whose records reach furthest |
+| [0015](0015-sync-the-rewritten-queue-before-it-takes-the-name.md) | Accepted | Sync the rewritten queue file before it takes the old one's name |
+| [0016](0016-follow-compares-every-byte-and-verifies-what-is-new.md) | Accepted | `follow` compares every byte at every poll and verifies only what is new |
+| [0017](0017-read-frames-in-place.md) | Accepted | The node and the read client use a frame's bytes in place; `decode` keeps handing out copies |
