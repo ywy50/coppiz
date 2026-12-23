@@ -292,9 +292,11 @@ pub const Queue = struct {
         // it over the queue file. An in-place rewrite left a crash mid-write
         // with a partial kept prefix followed by intact old records, which
         // the next open refused as mid-file corruption (bug
-        // 2026-08-30-queue-remove-not-atomic). No sync, per Option A: a
-        // crash before the rename leaves the old file, and the trimmed
-        // record's replay is an idempotent no-op.
+        // 2026-08-30-queue-remove-not-atomic). A crash before the rename
+        // leaves the old file, and the trimmed record's replay is an
+        // idempotent no-op, so the removal needs no sync (Option A). The
+        // records that stay do: `append` synced them in the old file, and a
+        // power loss after the rename must not find the new one empty.
         writeHeader(bytes[0..header_len]);
         const tmp = try self.dir.createFile(self.io, "unslotted.queue.tmp", .{
             .read = true,
@@ -303,6 +305,7 @@ pub const Queue = struct {
         });
         errdefer self.dir.deleteFile(self.io, "unslotted.queue.tmp") catch {};
         try tmp.writePositionalAll(self.io, bytes[0 .. header_len + kept], 0);
+        if (self.fsync != .never) try tmp.sync(self.io);
         try std.Io.Dir.rename(
             self.dir,
             "unslotted.queue.tmp",
@@ -656,6 +659,33 @@ test "a queue record length near max u32 is Truncated, not a wrap-around slice" 
     var q = try Queue.open(test_alloc, tio, env.tmp.dir, 1 << 20, .every);
     defer q.deinit();
     try std.testing.expectEqual(@as(u64, 0), q.queued_bytes);
+}
+
+test "removing from the middle syncs the new file before it takes the old one's place" {
+    // The entries that stay were synced when they were queued. A rename to a
+    // file that was not could lose all of them in a power loss.
+    var env = TestEnv.init();
+    defer env.deinit();
+    for ([_]store.Fsync{ .every, .batched, .never }) |fsync| {
+        const io = store.TestIo.init(1 << 30);
+        var q = try Queue.open(test_alloc, io, env.tmp.dir, 1 << 20, fsync);
+        defer q.deinit();
+        try q.clear();
+        var ids: [3]entry.Id = undefined;
+        var en = testEntry("queued");
+        for (&ids, 1..) |*id, seq| {
+            en.author_seq = seq;
+            id.* = en.id();
+            try q.append(&en);
+        }
+        _ = store.TestIo.take();
+        try q.remove(en.journal, ids[0]);
+        var synced = false;
+        for (store.TestIo.take()) |op| {
+            if (op.kind == .sync and op.handle == q.file.handle) synced = true;
+        }
+        try std.testing.expectEqual(fsync != .never, synced);
+    }
 }
 
 test "remove leaves the kept records' bytes, and only cuts the file when the last one goes" {
