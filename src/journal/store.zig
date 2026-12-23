@@ -558,7 +558,11 @@ pub const Store = struct {
         });
         errdefer first_file.close(self.io);
         try first_file.writePositionalAll(self.io, &header_buf, 0);
-        if (self.fsync != .never) try first_file.sync(self.io);
+        if (self.fsync != .never) {
+            try first_file.sync(self.io);
+            try syncDir(sub, self.io);
+            try syncDir(self.data_dir, self.io);
+        }
 
         const jd = try self.allocator.create(JournalDir);
         errdefer self.allocator.destroy(jd);
@@ -734,7 +738,10 @@ pub const Store = struct {
         var header_buf: [segment.header_len]u8 = undefined;
         segment.encodeHeader(header, &header_buf);
         try file.writePositionalAll(self.io, &header_buf, 0);
-        if (self.fsync != .never) try file.sync(self.io);
+        if (self.fsync != .never) {
+            try file.sync(self.io);
+            try syncDir(jd.dir, self.io);
+        }
 
         var digest: ?Sha256 = null;
         if (head.digest != null) {
@@ -1056,6 +1063,16 @@ pub const Store = struct {
             if (!adopted) {
                 for (new_segments.items) |seg| seg.file.close(self.io);
                 new_segments.deinit(self.allocator);
+                // The store goes on with the old files. Left there, these
+                // would be read as a second copy of their records.
+                var ordinal = first_new + old_count;
+                while (ordinal > first_new) {
+                    ordinal -= 1;
+                    var buf: [32]u8 = undefined;
+                    const name = std.fmt.bufPrint(&buf, "seg-{d:0>8}", .{ordinal}) catch
+                        unreachable;
+                    jd.dir.deleteFile(self.io, name) catch {};
+                }
             }
         }
         var rw = Rewriter{ .w = self.newWindow() };
@@ -1102,23 +1119,9 @@ pub const Store = struct {
         jd.head_records_len = jd.segments.items[jd.segments.items.len - 1].records_len;
         jd.next_ordinal = first_new + old_count;
         adopted = true;
-        var it = jd.dir.iterate();
-        while (try it.next(self.io)) |dirent| {
-            if (dirent.kind != .file) continue;
-            if (std.mem.startsWith(u8, dirent.name, "seg-")) {
-                // Every old file has an ordinal below the first new one
-                // (ordinals are monotone); anything below it is stale.
-                const ordinal = std.fmt.parseUnsigned(
-                    u64,
-                    dirent.name["seg-".len..],
-                    10,
-                ) catch continue;
-                if (ordinal < first_new) {
-                    try jd.dir.deleteFile(self.io, dirent.name);
-                }
-            }
-        }
+        const deleted = self.deleteReplaced(jd.dir, first_new);
         try self.rebuildIndex(jd);
+        return deleted;
     }
 
     /// Writes one segment of a compaction's new generation.
@@ -1231,7 +1234,11 @@ pub const Store = struct {
         // must not close it after adoption (Store.deinit closes it again —
         // bug 2026-08-28-sweep3-truncate-errdefer-double-close).
         var adopted = false;
-        errdefer if (!adopted) file.close(self.io);
+        errdefer if (!adopted) {
+            file.close(self.io);
+            // The store goes on with the old files: see `compact`.
+            jd.dir.deleteFile(self.io, fresh_name) catch {};
+        };
         try rw.begin(file, header);
         outer: for (jd.segments.items) |*seg| {
             rw.w.source(seg, rw.out);
@@ -1257,19 +1264,11 @@ pub const Store = struct {
         jd.next_ordinal = fresh_ordinal + 1;
         adopted = true;
 
-        // Delete the stale files — everything but the fresh one. A failure
-        // here leaves stale files on disk; the open-time run recovery folds
-        // the surviving generation after a crash in any window.
-        var it = jd.dir.iterate();
-        while (try it.next(self.io)) |dirent| {
-            if (dirent.kind != .file) continue;
-            if (std.mem.startsWith(u8, dirent.name, "seg-") and
-                !std.mem.eql(u8, dirent.name, fresh_name))
-            {
-                try jd.dir.deleteFile(self.io, dirent.name);
-            }
-        }
+        // Everything but the fresh file is stale. A crash from here on leaves
+        // files that the open-time recovery sorts out.
+        const deleted = self.deleteReplaced(jd.dir, fresh_ordinal);
         try self.rebuildIndex(jd);
+        return deleted;
     }
 
     /// Rebuilds the position index from the rewritten segments. This reads
@@ -1608,58 +1607,35 @@ pub const Store = struct {
         // that is *complete* and delete the stale files before it; the
         // common single-generation case never pays for the recovery.
         //
-        // Completeness is the crash window's discriminator: compact writes
-        // one new segment per old one and fsyncs each before the next, so a
-        // new generation is complete only when its file count matches the
-        // previous generation's and its head segment is not torn. A crash
-        // after the first new segment (which always starts the chain) used
-        // to make the recovery keep that single segment and delete the
-        // complete old generation — every acknowledged slot in the later
-        // segments silently gone (bug
-        // 2026-08-30-generation-recovery-partial-new).
+        // What the files hold decides, not how many there are. The newer
+        // generation is kept when it reaches as far as the older one, or when
+        // the older one is missing files, which only happens once the newer
+        // one was complete and synced. Counting files instead lost journals
+        // in both directions: the only complete copy when a crash hit between
+        // two deletions, and the end of the old one when a rewrite was cut
+        // off right behind a record.
         //
-        // Finding that out means reading every segment, twice. The first slot
-        // of a segment that continues a chain rules it out, so a journal with
-        // no second start anywhere gets by with that.
+        // Finding that out means reading every segment. The first slot of a
+        // segment that continues a chain rules it out, so a journal with no
+        // second start anywhere gets by with that.
         const several = for (names.items[1..]) |n| {
             if (self.mayStartChain(sub, n.name) catch true) break true;
         } else false;
         var winner_start: usize = 0;
         var winner_end: usize = names.items.len;
-        {
-            var starts = std.ArrayListUnmanaged(usize).empty;
-            defer starts.deinit(self.allocator);
-            for (names.items, 0..) |n, i| {
-                if (i == 0 or (several and try self.fileStartsChain(sub, n.name))) {
-                    try starts.append(self.allocator, i);
+        if (several) {
+            const spans = try self.allocator.alloc(Span, names.items.len);
+            defer self.allocator.free(spans);
+            for (names.items, spans) |n, *span| span.* = try self.fileSpan(sub, n.name);
+            winner_end = generationEnd(spans, 0);
+            var start = winner_end;
+            while (start < spans.len) {
+                const end = generationEnd(spans, start);
+                if (supersedes(spans[start..end], spans[winner_start..winner_end])) {
+                    winner_start = start;
+                    winner_end = end;
                 }
-            }
-            // When no newer generation is complete, the first generation
-            // wins and the partial newer ones are deleted with the stale
-            // files below.
-            if (starts.items.len > 1) winner_end = starts.items[1];
-            var w = starts.items.len;
-            while (w > 1) {
-                w -= 1;
-                const start = starts.items[w];
-                const end = if (w + 1 < starts.items.len) starts.items[w + 1] else names.items.len;
-                if (end - start != start - starts.items[w - 1]) continue; // partial
-                const head = names.items[end - 1].name;
-                if (!try self.fileDecodesFully(sub, head)) continue; // torn head
-                winner_start = start;
-                winner_end = end;
-                break;
-            }
-        }
-        // Everything outside the winner's generation is stale — both the
-        // older generations and any newer one that failed the completeness
-        // check (a partial new generation left in place would fold on top
-        // of the winner and refuse the open).
-        if (winner_start > 0 or winner_end < names.items.len) {
-            for (names.items, 0..) |n, i| {
-                if (i < winner_start or i >= winner_end) {
-                    sub.deleteFile(self.io, n.name) catch {};
-                }
+                start = end;
             }
         }
 
@@ -1670,6 +1646,19 @@ pub const Store = struct {
             try self.readLater(sub, &later);
             return err;
         };
+        // Everything outside the winner's generation is stale: older ones,
+        // and a newer one that a crash cut short, which would fold on top of
+        // the winner. It goes only now that the winner has loaded, so a
+        // refused open leaves every copy on the disk. A file that cannot be
+        // deleted refuses the open too: the next segment could reuse its name.
+        if (winner_start > 0 or winner_end < names.items.len) {
+            var i = names.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (i >= winner_start and i < winner_end) continue;
+                try deleteIfThere(sub, self.io, names.items[i].name);
+            }
+        }
 
         // Fresh segment names start one past the highest loaded ordinal.
 
@@ -1681,6 +1670,138 @@ pub const Store = struct {
     }
 
     const Listed = struct { name: []u8, len: u64 };
+
+    /// What one segment file says about its place in a chain.
+    const Span = struct {
+        /// The slot hash its first record continues; null if none decodes.
+        after: ?[32]u8 = null,
+        /// The last record that decodes from the start of the file.
+        last: slot.Position = .{ .epoch = 0, .seq = 0 },
+        last_hash: [32]u8 = undefined,
+        /// Every byte belongs to a record that decodes, or to a valid seal.
+        whole: bool = false,
+
+        fn starts(self: *const Span) bool {
+            const after = self.after orelse return false;
+            return std.mem.eql(u8, &after, &slot.genesis_prev);
+        }
+    };
+
+    fn fileSpan(self: *Store, sub: std.Io.Dir, name: []const u8) !Span {
+        const file = try sub.openFile(self.io, name, .{ .mode = .read_write });
+        defer file.close(self.io);
+        const len = try file.length(self.io);
+        if (len < segment.header_len) return .{};
+        const seal = try self.sealStatus(file, len);
+        const seal_len: u64 = if (seal == .valid) segment.seal_len else 0;
+        var w = self.newWindow();
+        defer w.deinit();
+        w.source(&.{
+            .file = file,
+            .records_len = len - segment.header_len - seal_len,
+            .sealed = seal == .valid,
+        }, 0);
+        var span = Span{};
+        while (w.next() catch |err| switch (err) {
+            error.BadCrc,
+            error.BadMagic,
+            error.TrailingBytes,
+            error.Truncated,
+            error.UnknownKind,
+            error.UnsupportedVersion,
+            => return span,
+            else => return err,
+        }) |rec| {
+            if (span.after == null) span.after = rec.slot.prev_slot_hash;
+            span.last = rec.slot.position();
+            span.last_hash = slot.slotHash(&rec.slot);
+        }
+        span.whole = seal != .corrupt;
+        return span;
+    }
+
+    /// Where the generation that starts at `start` ends: at the next file
+    /// that starts a chain of its own.
+    fn generationEnd(spans: []const Span, start: usize) usize {
+        var end = start + 1;
+        while (end < spans.len and !spans[end].starts()) end += 1;
+        return end;
+    }
+
+    /// Whether the newer of two generations is the one to keep.
+    fn supersedes(newer: []const Span, older: []const Span) bool {
+        // Files are missing: its start, or one between two that remain. Only
+        // records that decode prove that; a damaged file is not a missing one.
+        var damaged = false;
+        for (older, 0..) |*span, i| {
+            const after = span.after orelse {
+                damaged = damaged or !span.whole;
+                continue;
+            };
+            if (i == 0) {
+                if (!span.starts()) return true;
+            } else if (older[i - 1].whole and older[i - 1].after != null and
+                !std.mem.eql(u8, &after, &older[i - 1].last_hash)) return true;
+            damaged = damaged or !span.whole;
+        }
+        // How far the damaged one reached is not known. A rewrite that got as
+        // many files whole was made from it before the damage.
+        if (damaged) return newer.len == older.len and newer[newer.len - 1].whole;
+        return reach(newer).order(reach(older)) != .lt;
+    }
+
+    /// The last record of a generation that all before it lead up to.
+    fn reach(spans: []const Span) slot.Position {
+        var last = spans[0].last;
+        for (spans[1..], spans[0 .. spans.len - 1]) |*span, *before| {
+            const after = span.after orelse break;
+            if (!before.whole or !std.mem.eql(u8, &after, &before.last_hash)) break;
+            last = span.last;
+        }
+        return last;
+    }
+
+    fn deleteIfThere(dir: std.Io.Dir, io: std.Io, name: []const u8) !void {
+        dir.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
+    }
+
+    /// Deletes the files a rewrite replaced, all segments below `first_new`.
+    /// Their replacements' names are made durable first. The newest goes
+    /// first, so that a crash leaves a chain with its start, and one file that
+    /// cannot be deleted does not keep the others.
+    fn deleteReplaced(self: *Store, dir: std.Io.Dir, first_new: u64) !void {
+        if (self.fsync != .never) try syncDir(dir, self.io);
+        var old = std.ArrayListUnmanaged(u64).empty;
+        defer old.deinit(self.allocator);
+        var it = dir.iterate();
+        while (try it.next(self.io)) |f| {
+            if (f.kind != .file or !std.mem.startsWith(u8, f.name, "seg-")) continue;
+            const ordinal = std.fmt.parseUnsigned(u64, f.name["seg-".len..], 10) catch continue;
+            if (ordinal < first_new) try old.append(self.allocator, ordinal);
+        }
+        std.mem.sort(u64, old.items, {}, std.sort.desc(u64));
+        var failed: ?anyerror = null;
+        for (old.items) |ordinal| {
+            var buf: [32]u8 = undefined;
+            const name = std.fmt.bufPrint(&buf, "seg-{d:0>8}", .{ordinal}) catch unreachable;
+            deleteIfThere(dir, self.io, name) catch |err| {
+                failed = failed orelse err;
+            };
+        }
+        if (failed) |err| return err;
+    }
+
+    /// Makes the names in a directory durable: a synced file is no use after
+    /// a power loss that forgot what it was called. A file system that cannot
+    /// sync a directory keeps names in its own order.
+    fn syncDir(dir: std.Io.Dir, io: std.Io) !void {
+        if (@import("builtin").os.tag == .windows) return;
+        const file = std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+        file.sync(io) catch |err| switch (err) {
+            error.InputOutput, error.NoSpaceLeft, error.DiskQuota, error.Canceled => return err,
+            else => {},
+        };
+    }
 
     /// Reads the segments after the first the way the search for a second
     /// generation does. A file that can not be read refuses the open there,
@@ -2018,27 +2139,6 @@ pub const Store = struct {
         if (n != records.len) return false;
         const rec = segment.decodeRecord(records) catch return false;
         return std.mem.eql(u8, &rec.slot.prev_slot_hash, &slot.genesis_prev);
-    }
-
-    /// Whether the segment file's records all decode — no torn tail — the
-    /// completeness check for a candidate generation's head segment (bug
-    /// 2026-08-30-generation-recovery-partial-new).
-    fn fileDecodesFully(
-        self: *Store,
-        sub: std.Io.Dir,
-        seg_name: []const u8,
-    ) !bool {
-        const file = try sub.openFile(self.io, seg_name, .{ .mode = .read_write });
-        defer file.close(self.io);
-        const len = try file.length(self.io);
-        if (len < segment.header_len) return false;
-        const seal = try self.sealStatus(file, len);
-        if (seal == .corrupt) return false;
-        const sealed = seal == .valid;
-        const records_len = len - segment.header_len -
-            if (sealed) @as(u64, segment.seal_len) else 0;
-        if (records_len == 0) return true; // an empty head: nothing to lose
-        return self.recordsDecodeExactly(file, records_len);
     }
 };
 
@@ -3186,6 +3286,241 @@ test "journal dir names are lowercase hex and round-trip" {
     try std.testing.expectError(error.WrongLength, hexToJournalId("short"));
 }
 
+/// Copies of a journal's segment files, to put a directory into any state a
+/// crash could leave.
+const Files = struct {
+    const Kept = struct { ordinal: u64, bytes: []u8 };
+    list: std.ArrayListUnmanaged(Kept) = .empty,
+
+    fn of(store: *Store, journal_id: [16]u8) !Files {
+        var files = Files{};
+        errdefer files.deinit();
+        for (store.journals.get(journal_id).?.segments.items) |seg| {
+            const bytes = try test_alloc.alloc(u8, @intCast(try seg.file.length(tio)));
+            errdefer test_alloc.free(bytes);
+            _ = try seg.file.readPositionalAll(tio, bytes, 0);
+            try files.list.append(test_alloc, .{ .ordinal = seg.ordinal, .bytes = bytes });
+        }
+        return files;
+    }
+
+    fn deinit(self: *Files) void {
+        for (self.list.items) |f| test_alloc.free(f.bytes);
+        self.list.deinit(test_alloc);
+    }
+
+    fn clear(env: *TestEnv, journal_id: [16]u8) !void {
+        var path: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&path, "data/{x}", .{journal_id});
+        const dir = try env.tmp.dir.openDir(tio, name, .{ .iterate = true });
+        defer dir.close(tio);
+        var names: [32][12]u8 = undefined;
+        var n: usize = 0;
+        var it = dir.iterate();
+        while (try it.next(tio)) |f| : (n += 1) names[n] = f.name[0..12].*;
+        for (names[0..n]) |*f| try dir.deleteFile(tio, f);
+    }
+
+    /// Writes the first `len` bytes of one file.
+    fn put(env: *TestEnv, journal_id: [16]u8, file: Kept, len: usize) !void {
+        var path: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(
+            &path,
+            "data/{x}/seg-{d:0>8}",
+            .{ journal_id, file.ordinal },
+        );
+        const out = try env.tmp.dir.createFile(tio, name, .{ .permissions = data_file_perm });
+        defer out.close(tio);
+        try out.writePositionalAll(tio, file.bytes[0..len], 0);
+    }
+
+    /// Opens the directory and expects exactly the records 1..last, twice:
+    /// what the first open tidied up must not change the second.
+    fn expect(env: *TestEnv, journal_id: [16]u8, last: u64) !void {
+        for (0..2) |_| {
+            const store = try env.openStore();
+            defer store.deinit();
+            var next: u64 = 1;
+            try store.scan(journal_id, &next, struct {
+                fn cb(seq: *u64, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                    try std.testing.expectEqual(seq.*, sl.seq);
+                    try std.testing.expect(en != null);
+                    seq.* += 1;
+                }
+            }.cb);
+            try std.testing.expectEqual(last + 1, next);
+        }
+    }
+};
+
+test "a crash while the old files are deleted never loses the rewritten journal" {
+    // The recovery took a new generation for partial when the old one no
+    // longer had as many files, kept the leftovers and deleted the only
+    // complete copy.
+    const id = "0123456789abcdef".*;
+    var env = TestEnv.init();
+    defer env.deinit();
+    var old: Files = undefined;
+    var new: Files = undefined;
+    var grown: Files = undefined;
+    var cut: Files = undefined;
+    {
+        const dir = try env.dataDir();
+        const store = try Store.open(test_alloc, tio, dir, .{ .seal_threshold = 200 });
+        defer store.deinit();
+        try store.createJournal(id, @splat(0));
+        try appendN(store, id, 5);
+        old = try .of(store, id);
+        errdefer old.deinit();
+        try store.compact(id, &.{}, .none);
+        new = try .of(store, id);
+        errdefer new.deinit();
+        for (6..9) |seq| try store.append(id, &testSlot(seq), &testEntry(seq, "payload"));
+        grown = try .of(store, id);
+        errdefer grown.deinit();
+        try store.truncate(id, .{ .epoch = 1, .seq = 3 });
+        cut = try .of(store, id);
+    }
+    defer for ([_]*Files{ &old, &new, &grown, &cut }) |files| files.deinit();
+    const count = old.list.items.len;
+    try std.testing.expect(count >= 3);
+    // Any of the old files may be left: v0.12.0 deleted them in the order
+    // the directory listed them, and a file that cannot be deleted stays.
+    for (0..@as(usize, 1) << @intCast(count)) |left| {
+        for ([_]struct { *const Files, u64 }{ .{ &new, 5 }, .{ &grown, 8 } }) |case| {
+            try Files.clear(&env, id);
+            for (old.list.items, 0..) |f, i| {
+                if (left >> @intCast(i) & 1 == 1) try Files.put(&env, id, f, f.bytes.len);
+            }
+            for (case[0].list.items) |f| try Files.put(&env, id, f, f.bytes.len);
+            try Files.expect(&env, id, case[1]);
+        }
+    }
+    // A truncation deletes the newest first, so a crash leaves a chain that
+    // ends somewhere between the old end and the new one.
+    for (0..grown.list.items.len + 1) |left| {
+        try Files.clear(&env, id);
+        for (grown.list.items[0..left]) |f| try Files.put(&env, id, f, f.bytes.len);
+        for (cut.list.items) |f| try Files.put(&env, id, f, f.bytes.len);
+        const store = try env.openStore();
+        defer store.deinit();
+        var last: u64 = 0;
+        try store.scan(id, &last, struct {
+            fn cb(seq: *u64, sl: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {
+                try std.testing.expectEqual(seq.* + 1, sl.seq);
+                seq.* = sl.seq;
+            }
+        }.cb);
+        try std.testing.expect(last >= 3);
+    }
+}
+
+test "a crash at any byte of a rewrite keeps every record of the old files" {
+    // One segment with several records, then several segments: a new file cut
+    // at the end of a record looks whole, but holds less than the old ones.
+    const id = "0123456789abcdef".*;
+    for ([_]u64{ 1 << 20, 700, 200 }) |threshold| {
+        var env = TestEnv.init();
+        defer env.deinit();
+        var old: Files = undefined;
+        var new: Files = undefined;
+        {
+            const store = try Store.open(
+                test_alloc,
+                tio,
+                try env.dataDir(),
+                .{ .seal_threshold = threshold },
+            );
+            defer store.deinit();
+            try store.createJournal(id, @splat(0));
+            try appendN(store, id, 5);
+            old = try .of(store, id);
+            errdefer old.deinit();
+            try store.compact(id, &.{}, .none);
+            new = try .of(store, id);
+        }
+        defer old.deinit();
+        defer new.deinit();
+        for (new.list.items, 0..) |torn, whole| {
+            for (0..torn.bytes.len + 1) |len| {
+                // Every byte of a record would take minutes; its edges matter.
+                if (len % 23 != 0 and len + 60 < torn.bytes.len and
+                    (len -% segment.header_len) % 300 > 2) continue;
+                try Files.clear(&env, id);
+                for (old.list.items) |f| try Files.put(&env, id, f, f.bytes.len);
+                for (new.list.items[0..whole]) |f| try Files.put(&env, id, f, f.bytes.len);
+                try Files.put(&env, id, torn, len);
+                try Files.expect(&env, id, 5);
+            }
+        }
+    }
+}
+
+test "a rewrite that fails leaves nothing behind that a later open could read twice" {
+    const id = "0123456789abcdef".*;
+    for ([_]bool{ false, true }) |truncating| {
+        var room: usize = 0;
+        while (room < 3000) : (room += 61) {
+            var env = TestEnv.init();
+            defer env.deinit();
+            var last: u64 = 8;
+            {
+                const io = TestIo.init(1 << 30);
+                const dir = try env.dataDir();
+                const store = try Store.open(test_alloc, io, dir, .{ .seal_threshold = 200 });
+                defer store.deinit();
+                try store.createJournal(id, @splat(0));
+                try appendN(store, id, 5);
+                TestIo.room = room;
+                const result = if (truncating)
+                    store.truncate(id, .{ .epoch = 1, .seq = 3 })
+                else
+                    store.compact(id, &.{}, .none);
+                TestIo.room = 1 << 30;
+                const from: u64 = if (result) |_| (if (truncating) 4 else 6) else |err| blk: {
+                    try std.testing.expectEqual(error.NoSpaceLeft, err);
+                    break :blk 6;
+                };
+                last = from + 2;
+                for (from..from + 3) |seq|
+                    try store.append(id, &testSlot(seq), &testEntry(seq, "payload"));
+            }
+            try Files.expect(&env, id, last);
+        }
+    }
+}
+
+test "an open that is refused deletes nothing" {
+    // Damage in the generation that is kept is for a person to look at, with
+    // everything that was on the disk still there.
+    const id = "0123456789abcdef".*;
+    var env = TestEnv.init();
+    defer env.deinit();
+    var old: Files = undefined;
+    var new: Files = undefined;
+    {
+        const dir = try env.dataDir();
+        const store = try Store.open(test_alloc, tio, dir, .{ .seal_threshold = 200 });
+        defer store.deinit();
+        try store.createJournal(id, @splat(0));
+        try appendN(store, id, 5);
+        old = try .of(store, id);
+        errdefer old.deinit();
+        try store.compact(id, &.{}, .none);
+        new = try .of(store, id);
+    }
+    defer old.deinit();
+    defer new.deinit();
+    try Files.clear(&env, id);
+    for (old.list.items[1..]) |f| try Files.put(&env, id, f, f.bytes.len);
+    new.list.items[1].bytes[segment.header_len + 40] ^= 1;
+    for (new.list.items) |f| try Files.put(&env, id, f, f.bytes.len);
+    try std.testing.expectError(error.Corrupt, env.openStore());
+    new.list.items[1].bytes[segment.header_len + 40] ^= 1;
+    try Files.put(&env, id, new.list.items[1], new.list.items[1].bytes.len);
+    try Files.expect(&env, id, 5);
+}
+
 test "truncate drops the tail and keeps the prefix readable across a sealed segment" {
     var env = TestEnv.init();
     defer env.deinit();
@@ -3232,7 +3567,8 @@ test "compact audit reads sealed payloads and stops at a head that has since rol
     defer env.deinit();
     const id = "0123456789abcdef".*;
     const group: [32]u8 = @splat(0x37);
-    const store = try Store.open(test_alloc, tio, try env.dataDir(), .{ .seal_threshold = 200 });
+    const dir = try env.dataDir();
+    const store = try Store.open(test_alloc, tio, dir, .{ .seal_threshold = 200 });
     defer store.deinit();
     try store.createJournal(id, group);
     store.streaming = true;
