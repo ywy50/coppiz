@@ -66,11 +66,11 @@ pub const OpenError = error{
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// A walk's buffer, and the first read of a walk or of a single record: a
-/// 64 KiB page for the wire stops at the record that no longer fits it, and
-/// that one should not cost a second read.
+/// A walk reads this much first, then twice as much each time up to its whole
+/// buffer: a host that asks for one record after the other pays for little
+/// more than that record, and a long walk soon reads in large pieces.
+const first_read = 16 * 1024;
 const walk_len = 256 * 1024;
-const first_read = 80 * 1024;
 
 /// Bytes about to be overwritten by a file read. `alloc` would first fill
 /// them with 0xaa in a safe build, which costs as much as the read.
