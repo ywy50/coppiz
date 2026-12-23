@@ -468,7 +468,7 @@ creates them is the source of truth):
 | Crash or full disk while segments are rewritten | the old files stay valid until the new ones are complete; the open picks one set and deletes the other after it has loaded. A file it cannot delete refuses the open |
 | Hole in a segment with valid records behind it | refused as damage (`Corrupt`), unless every record from the hole on waits in the queue of a single member. Then it is what a power loss left of a group, and the queue fills it |
 | Payload larger than `journal.max_entry_bytes` | refused at `append` with `too_large` before anything is written |
-| Unknown entry or segment `version` | refused with `unsupported_version`; a directory that holds one does not open |
+| Unknown entry or segment `version` | refused with `UnsupportedVersion`; a directory that holds one does not open |
 | Author's `author_seq` has a gap | accepted (OQ 11, resolved); a number that was used before for another entry is refused `duplicate_conflict` |
 | Disk full | `append` fails with the OS error. A cluster member that cannot store a replicated slot stops its loop, because its state would run ahead of its files |
 | Clock on the leader jumps backwards | `slot_ts_ms` is clamped to the previous slot's value; expiry is delayed, never advanced |
