@@ -41,11 +41,10 @@ pub const k_stale_cleanup = schema.keyIndex("stale.cleanup").?;
 /// The effective TTL for an entry, per the enforce x entry-ttl matrix
 /// (PRD 0002). `null` means the entry never expires.
 pub fn effectiveTtl(entry_ttl_ms: u64, settings: *const schema.SettingsState) ?u64 {
-    const enforce = settings.getEnum(k_ttl_enforce);
-    if (std.mem.eql(u8, enforce, "off")) return null;
+    if (settings.enumIs(k_ttl_enforce, "off")) return null;
     const requested: u64 = if (entry_ttl_ms > 0)
         entry_ttl_ms
-    else if (std.mem.eql(u8, enforce, "per_entry"))
+    else if (settings.enumIs(k_ttl_enforce, "per_entry"))
         return null // no TTL on the entry, per_entry: never expires
     else
         settings.getU64(k_ttl_default); // enforce=all: the journal's default
@@ -63,10 +62,7 @@ pub fn expiresAt(slot_ts_ms: u64, entry_ttl_ms: u64, settings: *const schema.Set
 
 /// The expiry action in force for the entry's settings.
 pub fn action(settings: *const schema.SettingsState) TtlAction {
-    return if (std.mem.eql(u8, settings.getEnum(k_ttl_action), "delete"))
-        .delete
-    else
-        .mark_stale;
+    return if (settings.enumIs(k_ttl_action, "delete")) .delete else .mark_stale;
 }
 
 /// Whether an entry that was never removed reads as stale at local time
@@ -255,7 +251,7 @@ pub fn removes(
 
 /// Whether checkpoints also remove stale entries.
 pub fn cleansStale(settings: *const schema.SettingsState) bool {
-    return std.mem.eql(u8, settings.getEnum(k_stale_cleanup), "delete");
+    return settings.enumIs(k_stale_cleanup, "delete");
 }
 
 // ---------------------------------------------------------------------------

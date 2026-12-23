@@ -98,22 +98,33 @@ pub fn applyJoin(
 ) ApplyError!void {
     const payload = decodeJoinPayload(fold.allocator, en.payload) catch |err|
         return chain.decodeCatch(err, error.BadControlPayload);
-    defer payload.deinit(fold.allocator);
-    const derived = chain.deriveMemberId(payload.public_key);
-    if (!std.mem.eql(u8, &payload.member_id, &derived)) return error.BadJoin;
-    if (fold.memberById(payload.member_id) != null) return error.AlreadyMember;
-    // The dupe is a separate step so its failure path is nameable: as an
-    // argument to `append` it was allocated first and orphaned when `append`
-    // itself failed. Once the member is in the table, `removeMember` is what
-    // frees the address, so the errdefer hands over at that point.
-    const address = try fold.allocator.dupe(u8, payload.address);
+    if (try admit(fold, sl, payload) == .already_member) return error.AlreadyMember;
+}
+
+/// The join rule both apply paths share, over a decoded payload it takes
+/// ownership of: the address moves into the member table, or is freed when
+/// nobody is admitted.
+fn admit(
+    fold: *chain.FoldState,
+    sl: *const slot.Slot,
+    payload: JoinPayload,
+) ApplyError!enum { admitted, already_member } {
     {
-        errdefer fold.allocator.free(address);
+        // Until the member is in the table the address is this function's to
+        // free. After that `removeMember` frees it, so the errdefer ends
+        // with this scope.
+        errdefer payload.deinit(fold.allocator);
+        const derived = chain.deriveMemberId(payload.public_key);
+        if (!std.mem.eql(u8, &payload.member_id, &derived)) return error.BadJoin;
+        if (fold.memberById(payload.member_id) != null) {
+            payload.deinit(fold.allocator);
+            return .already_member;
+        }
         try fold.members.append(fold.allocator, .{
             .id = payload.member_id,
             .public_key = payload.public_key,
             .seniority = sl.position(),
-            .address = address,
+            .address = payload.address,
         });
     }
     // Every failure from here rolls the member back. `validateState` did so
@@ -130,10 +141,14 @@ pub fn applyJoin(
     // leader can author settings entries, one that can never self-heal.
     // Refuse the join, rolling the member back, when the state would be
     // invalid at the new count.
-    const views = try fold.memberViews(fold.allocator, null);
+    const count = fold.memberCount();
+    const views: []validate.MemberView = if (validate.readsMembers(&fold.settings, count))
+        try fold.memberViews(fold.allocator, null)
+    else
+        &.{};
     defer fold.allocator.free(views);
-    validate.validateState(&fold.settings, fold.memberCount(), views) catch
-        return error.InvalidSettings;
+    validate.validateState(&fold.settings, count, views) catch return error.InvalidSettings;
+    return .admitted;
 }
 
 /// Applies a re-slotted `join` after a merge — the same validation and the
@@ -161,13 +176,10 @@ pub fn applyJoinReslotted(
 ) ApplyError!void {
     const payload = decodeJoinPayload(fold.allocator, en.payload) catch |err|
         return chain.decodeCatch(err, error.BadControlPayload);
-    defer payload.deinit(fold.allocator);
-    // Checked before the no-op: a re-slot must not smuggle an id that does
-    // not derive from its key past the live rule, present member or not.
-    const derived = chain.deriveMemberId(payload.public_key);
-    if (!std.mem.eql(u8, &payload.member_id, &derived)) return error.BadJoin;
-    if (fold.memberById(payload.member_id) != null) return;
-    try applyJoin(fold, sl, en);
+    // `admit` checks the derived id before it looks the member up, so a
+    // re-slot cannot smuggle an id that does not derive from its key past
+    // the live rule, present member or not.
+    _ = try admit(fold, sl, payload);
 }
 
 /// Validates and applies a `leave` control entry. The author is the leaving
@@ -220,10 +232,13 @@ fn applyLeaveChecked(
     if (check_whole_state) {
         // The would-be state with the leaving member excluded; on refusal
         // nothing was mutated (the member is removed only after the check).
-        const views = try fold.memberViews(fold.allocator, payload.member_id);
+        const count = fold.memberCount() - 1;
+        const views: []validate.MemberView = if (validate.readsMembers(&fold.settings, count))
+            try fold.memberViews(fold.allocator, payload.member_id)
+        else
+            &.{};
         defer fold.allocator.free(views);
-        validate.validateState(&fold.settings, fold.memberCount() - 1, views) catch
-            return error.InvalidSettings;
+        validate.validateState(&fold.settings, count, views) catch return error.InvalidSettings;
     }
     removeMember(fold, payload.member_id);
 }
@@ -231,7 +246,7 @@ fn applyLeaveChecked(
 /// Removes the target member, ending its seniority. Validation has already
 /// run; the caller has checked the author.
 fn removeMember(fold: *chain.FoldState, member_id: [16]u8) void {
-    for (fold.members.items, 0..) |member, i| {
+    for (fold.members.items, 0..) |*member, i| {
         if (std.mem.eql(u8, &member.id, &member_id)) {
             fold.allocator.free(member.address);
             _ = fold.members.swapRemove(i);
@@ -1123,4 +1138,181 @@ test "a join that runs out of memory leaves the fold exactly as it found it" {
     }
     // The sweep is only meaningful if it actually induced failures.
     try std.testing.expect(failed_at_least_once);
+}
+
+/// The apply functions as they were when every join and leave built the
+/// member views and a re-slot decoded its payload twice, kept as the
+/// reference model.
+const Reference = struct {
+    fn join(fold: *chain.FoldState, sl: *const slot.Slot, en: *const entry.Entry) ApplyError!void {
+        const payload = decodeJoinPayload(fold.allocator, en.payload) catch |err|
+            return chain.decodeCatch(err, error.BadControlPayload);
+        defer payload.deinit(fold.allocator);
+        const derived = chain.deriveMemberId(payload.public_key);
+        if (!std.mem.eql(u8, &payload.member_id, &derived)) return error.BadJoin;
+        if (fold.memberById(payload.member_id) != null) return error.AlreadyMember;
+        const address = try fold.allocator.dupe(u8, payload.address);
+        try fold.members.append(fold.allocator, .{
+            .id = payload.member_id,
+            .public_key = payload.public_key,
+            .seniority = sl.position(),
+            .address = address,
+        });
+        errdefer removeMember(fold, payload.member_id);
+        const views = try fold.memberViews(fold.allocator, null);
+        defer fold.allocator.free(views);
+        validate.validateState(&fold.settings, fold.memberCount(), views) catch
+            return error.InvalidSettings;
+    }
+
+    fn joinReslotted(
+        fold: *chain.FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+    ) ApplyError!void {
+        const payload = decodeJoinPayload(fold.allocator, en.payload) catch |err|
+            return chain.decodeCatch(err, error.BadControlPayload);
+        defer payload.deinit(fold.allocator);
+        const derived = chain.deriveMemberId(payload.public_key);
+        if (!std.mem.eql(u8, &payload.member_id, &derived)) return error.BadJoin;
+        if (fold.memberById(payload.member_id) != null) return;
+        try join(fold, sl, en);
+    }
+
+    fn leave(fold: *chain.FoldState, en: *const entry.Entry, live: bool) ApplyError!void {
+        const payload = decodeLeavePayload(en.payload) catch return error.BadControlPayload;
+        const known = fold.memberById(payload.member_id) != null;
+        if (!live and !known) return;
+        const self_leave = std.mem.eql(u8, &payload.member_id, &en.author);
+        const leader_evicts = std.mem.eql(u8, &en.author, &fold.epoch.?.leader);
+        if (!self_leave and !leader_evicts) return error.BadLeave;
+        if (!known) return error.BadLeave;
+        if (live) {
+            const views = try fold.memberViews(fold.allocator, payload.member_id);
+            defer fold.allocator.free(views);
+            validate.validateState(&fold.settings, fold.memberCount() - 1, views) catch
+                return error.InvalidSettings;
+        }
+        removeMember(fold, payload.member_id);
+    }
+};
+
+test "joins and leaves answer exactly as the reference that always builds the views" {
+    var prng = std.Random.DefaultPrng.init(0x3e3b);
+    const r = prng.random();
+    // The rules under test read no signature, so the entries carry none.
+    var joins: [6][16 + 32 + 2 + 32]u8 = undefined;
+    var ids: [6][16]u8 = undefined;
+    var hexes: [6][32]u8 = undefined;
+    const lens = [6]usize{ 0, 6, 6, 32, 32, 6 };
+    for (&joins, &ids, &hexes, 0..) |*join, *id, *hex, i| {
+        var key: [32]u8 = undefined;
+        r.bytes(&key);
+        id.* = chain.deriveMemberId(key);
+        _ = try std.fmt.bufPrint(hex, "{x}", .{id.*});
+        // One member's address is another's id in hex, two share an address.
+        const address: []const u8 = switch (i) {
+            0 => "",
+            1, 5 => "node-1",
+            2 => "node-2",
+            else => &hexes[i - 3],
+        };
+        encodeJoinPayload(.{ .member_id = id.*, .public_key = key, .address = address }, join);
+    }
+
+    const keys = [_]u16{
+        schema.keyIndex("leadership.mode").?,
+        schema.keyIndex("leadership.fallback").?,
+        schema.keyIndex("leadership.authorities").?,
+    };
+    var outcomes = std.EnumArray(enum { ok, refused }, usize).initFill(0);
+    for (0..400) |_| {
+        var folds: [2]chain.FoldState = undefined;
+        for (&folds) |*fold| {
+            fold.* = try chain.FoldState.init(test_alloc, true, @splat(1));
+            fold.epoch = .{ .number = 1, .leader = ids[0], .reason = "genesis" };
+        }
+        defer for (&folds) |*fold| fold.deinit();
+        for (1..40) |seq| {
+            // The settings move under the members, valid for them or not.
+            if (r.uintLessThan(u8, 6) == 0) {
+                var list: [2][]const u8 = undefined;
+                const len = r.uintAtMost(usize, list.len);
+                for (list[0..len]) |*name| name.* = switch (r.uintLessThan(u8, 3)) {
+                    0 => &hexes[r.uintLessThan(usize, hexes.len)],
+                    1 => "node-1",
+                    else => "ghost",
+                };
+                const mode = r.uintLessThan(u16, 3);
+                const fallback: u16 = @intFromBool(r.uintLessThan(u8, 4) == 0);
+                for (&folds) |*fold| {
+                    try fold.settings.set(keys[0], .{ .enum_value = mode });
+                    try fold.settings.set(keys[1], .{ .enum_value = fallback });
+                    try fold.settings.set(keys[2], .{ .string_list = list[0..len] });
+                }
+            }
+            const who = r.uintLessThan(usize, ids.len);
+            const joining = r.uintLessThan(u8, 3) != 0;
+            var forged = joins[who];
+            var payload: []const u8 = if (joining) joins[who][0 .. 50 + lens[who]] else &ids[who];
+            switch (r.uintLessThan(u8, 12)) {
+                0 => payload = payload[0 .. payload.len - 1],
+                1 => if (joining) {
+                    forged[0] ^= 1;
+                    payload = forged[0..payload.len];
+                },
+                else => {},
+            }
+            const en = entry.Entry{
+                .kind = if (joining) .join else .leave,
+                .journal = @splat(1),
+                .author = if (r.boolean()) ids[0] else ids[r.uintLessThan(usize, ids.len)],
+                .author_seq = seq,
+                .author_ts_ms = 0,
+                .ttl_ms = 0,
+                .payload_hash = @splat(0),
+                .payload_len = @intCast(payload.len),
+                .payload_omitted = false,
+                .signature = @splat(0),
+                .payload = payload,
+            };
+            const sl = slot.Slot{
+                .epoch = 1,
+                .seq = seq,
+                .slot_ts_ms = 0,
+                .entry_hash = @splat(0),
+                .prev_slot_hash = @splat(0),
+                .leader = ids[0],
+                .signature = @splat(0),
+            };
+            const live = r.uintLessThan(u8, 3) != 0;
+            const want = if (joining)
+                if (live)
+                    Reference.join(&folds[0], &sl, &en)
+                else
+                    Reference.joinReslotted(&folds[0], &sl, &en)
+            else
+                Reference.leave(&folds[0], &en, live);
+            const got = if (joining)
+                if (live)
+                    applyJoin(&folds[1], &sl, &en)
+                else
+                    applyJoinReslotted(&folds[1], &sl, &en)
+            else if (live)
+                applyLeave(&folds[1], &en)
+            else
+                applyLeaveReslotted(&folds[1], &en);
+            try std.testing.expectEqual(want, got);
+            outcomes.getPtr(if (want) |_| .ok else |_| .refused).* += 1;
+            // Same members in the same order: the fold hash covers both.
+            try std.testing.expectEqual(folds[0].members.items.len, folds[1].members.items.len);
+            for (folds[0].members.items, folds[1].members.items) |a, b| {
+                try std.testing.expectEqualSlices(u8, &a.id, &b.id);
+                try std.testing.expectEqualSlices(u8, &a.public_key, &b.public_key);
+                try std.testing.expectEqual(a.seniority, b.seniority);
+                try std.testing.expectEqualStrings(a.address, b.address);
+            }
+        }
+    }
+    try std.testing.expect(outcomes.get(.ok) > 1000 and outcomes.get(.refused) > 1000);
 }

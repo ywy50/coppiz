@@ -62,6 +62,10 @@ pub fn Election(comptime Id: type) type {
         /// The hex length an `authorities` entry needs to name this id.
         pub const hex_len = @typeInfo(Id).array.len * 2;
 
+        /// An id as a vector, so comparing two is one instruction and not a
+        /// call. (`@bitCast` to a wide integer would gather it bytewise.)
+        const IdVec = @Vector(@typeInfo(Id).array.len, u8);
+
         /// One member's inputs to the election: everything `leader` needs to
         /// rank it. The caller builds these from the fold's member table and
         /// its own liveness view.
@@ -99,11 +103,21 @@ pub fn Election(comptime Id: type) type {
         /// entry has to belong to exactly one of them - see
         /// `authorityIndex`.
         pub fn authorityNamesAnId(authority: []const u8) bool {
-            if (authority.len != Self.hex_len) return false;
-            for (authority) |c| {
-                if (hexNibble(c) == null) return false;
+            return Self.parseId(authority) != null;
+        }
+
+        /// The id an entry in the id form spells, null for any other entry.
+        fn parseId(authority: []const u8) ?Id {
+            if (authority.len != Self.hex_len) return null;
+            var id: Id = undefined;
+            var seen: u8 = 0;
+            for (&id, 0..) |*byte, i| {
+                const hi = nibbles[authority[i * 2]];
+                const lo = nibbles[authority[i * 2 + 1]];
+                seen |= hi | lo;
+                byte.* = hi << 4 | lo;
             }
-            return true;
+            return if (seen > 0xf) null else id;
         }
 
         /// The index of `member` in the authority list; null when the member
@@ -122,11 +136,11 @@ pub fn Election(comptime Id: type) type {
         /// *Identity*; bug 2026-08-30-authority-address-id-collision).
         pub fn authorityIndex(authorities: []const []const u8, member: Self.View) ?usize {
             for (authorities, 0..) |authority, i| {
-                if (Self.authorityNamesAnId(authority)) {
-                    if (isHexId(authority, &member.id)) return i;
-                    continue;
-                }
-                if (std.mem.eql(u8, authority, member.address)) return i;
+                // `isHexId` implies the id form, so which form a mismatch
+                // was written in only matters once the address matches.
+                if (isHexId(authority, &member.id)) return i;
+                if (std.mem.eql(u8, authority, member.address) and
+                    !Self.authorityNamesAnId(authority)) return i;
             }
             return null;
         }
@@ -163,14 +177,18 @@ pub fn Election(comptime Id: type) type {
             }
             if (a_idx != null and b_idx == null) return .lt;
             if (b_idx != null and a_idx == null) return .gt;
-            return tiebreakOrder(inputs.tiebreak, a, b);
+            return tiebreakOrder(std.mem.eql(u8, inputs.tiebreak, "freshest"), &a, &b);
         }
 
         /// The `combined` tiebreak: `seniority` (default) or `freshest`.
         /// `freshest` prefers the eligible member with the higher acknowledged
         /// head; ties fall to seniority. `.lt` means `a` is preferred.
-        fn tiebreakOrder(tiebreak: []const u8, a: Self.View, b: Self.View) std.math.Order {
-            if (std.mem.eql(u8, tiebreak, "freshest")) {
+        fn tiebreakOrder(
+            freshest: bool,
+            a: *const Self.View,
+            b: *const Self.View,
+        ) std.math.Order {
+            if (freshest) {
                 const o = slot.Position.order(a.last_ack, b.last_ack);
                 if (o == .gt) return .lt;
                 if (o == .lt) return .gt;
@@ -191,24 +209,36 @@ pub fn Election(comptime Id: type) type {
             if (std.mem.eql(u8, inputs.mode, "seniority")) return seniorityLeader(members);
 
             // configured and combined: only live, fully-synced authorities
-            // lead.
-            var best: ?Self.View = null;
-            for (members) |m| {
-                if (m.state != .member) continue;
-                if (Self.authorityIndex(inputs.authorities, m) == null) continue;
-                if (best) |b| {
-                    if (Self.compareRank(inputs, m, b) == .lt) best = m;
-                } else {
-                    best = m;
+            // lead. The list is the outer loop, so each entry is parsed
+            // once instead of once per member. The order is `compareRank`'s:
+            // under `configured` the first entry that names anybody live
+            // decides and seniority orders the members it names; under
+            // `combined` every authority competes by the tiebreak. Members
+            // that rank equal keep the order of `members`.
+            const configured = std.mem.eql(u8, inputs.mode, "configured");
+            const freshest = !configured and std.mem.eql(u8, inputs.tiebreak, "freshest");
+            var best: ?usize = null;
+            for (inputs.authorities) |authority| {
+                const named_id = Self.parseId(authority);
+                for (members, 0..) |*m, i| {
+                    if (m.state != .member) continue;
+                    const named = if (named_id) |id|
+                        @reduce(.And, @as(IdVec, id) == @as(IdVec, m.id))
+                    else
+                        authority.len == m.address.len and std.mem.eql(u8, authority, m.address);
+                    if (!named) continue;
+                    if (best) |b| switch (tiebreakOrder(freshest, m, &members[b])) {
+                        .lt => {},
+                        .eq => if (i >= b) continue,
+                        .gt => continue,
+                    };
+                    best = i;
                 }
+                if (configured and best != null) break;
             }
-            if (best == null) {
-                if (std.mem.eql(u8, inputs.fallback, "seniority")) {
-                    return seniorityLeader(members);
-                }
-                return null; // stall: no leader, `append` returns no_leader
-            }
-            return best.?.id;
+            if (best) |b| return members[b].id;
+            if (std.mem.eql(u8, inputs.fallback, "seniority")) return seniorityLeader(members);
+            return null; // stall: no leader, `append` returns no_leader
         }
     };
 }
@@ -237,6 +267,13 @@ fn hexNibble(c: u8) ?u8 {
         else => null,
     };
 }
+
+/// `hexNibble` of every byte, 0xff for one that is no hex digit.
+const nibbles: [256]u8 = blk: {
+    var table: [256]u8 = undefined;
+    for (&table, 0..) |*nibble, c| nibble.* = hexNibble(c) orelse 0xff;
+    break :blk table;
+};
 
 /// Whether `text` is the hex of `id` (either letter case). Takes the id as a
 /// slice so one implementation serves every id width.
@@ -612,4 +649,185 @@ test "(PRD 0006 G3) the same election functions rank groups as they rank members
         Group.compareRank(combined, groups[0], groups[1]),
     );
     try std.testing.expectEqual(g2, Group.leader(combined, &groups).?);
+}
+
+/// The election as it was before the authority list became the outer loop:
+/// one `authorityIndex` per member per comparison. Kept as the reference
+/// the shipped functions are compared with - one different answer splits a
+/// cluster.
+fn Reference(comptime Elect: type, comptime Id: type) type {
+    return struct {
+        fn spellsAnId(authority: []const u8) bool {
+            if (authority.len != Elect.hex_len) return false;
+            for (authority) |c| if (hexNibble(c) == null) return false;
+            return true;
+        }
+
+        fn authorityIndex(authorities: []const []const u8, member: Elect.View) ?usize {
+            for (authorities, 0..) |authority, i| {
+                if (spellsAnId(authority)) {
+                    if (isHexId(authority, &member.id)) return i;
+                    continue;
+                }
+                if (std.mem.eql(u8, authority, member.address)) return i;
+            }
+            return null;
+        }
+
+        fn compareRank(inputs: Inputs, a: Elect.View, b: Elect.View) std.math.Order {
+            if (std.mem.eql(u8, inputs.mode, "seniority"))
+                return P.order(a.seniority, b.seniority);
+            const a_idx = @This().authorityIndex(inputs.authorities, a);
+            const b_idx = @This().authorityIndex(inputs.authorities, b);
+            if (a_idx == null and b_idx == null) return P.order(a.seniority, b.seniority);
+            if (b_idx == null) return .lt;
+            if (a_idx == null) return .gt;
+            if (std.mem.eql(u8, inputs.mode, "configured")) {
+                if (a_idx.? < b_idx.?) return .lt;
+                if (a_idx.? > b_idx.?) return .gt;
+            } else if (std.mem.eql(u8, inputs.tiebreak, "freshest")) {
+                const o = P.order(a.last_ack, b.last_ack);
+                if (o == .gt) return .lt;
+                if (o == .lt) return .gt;
+            }
+            return P.order(a.seniority, b.seniority);
+        }
+
+        fn senior(members: []const Elect.View) ?Id {
+            var best: ?Elect.View = null;
+            for (members) |m| {
+                if (m.state != .member) continue;
+                if (best == null or P.order(m.seniority, best.?.seniority) == .lt) best = m;
+            }
+            return if (best) |b| b.id else null;
+        }
+
+        fn leader(inputs: Inputs, members: []const Elect.View) ?Id {
+            if (members.len == 1 and members[0].state == .member) return members[0].id;
+            if (std.mem.eql(u8, inputs.mode, "seniority")) return senior(members);
+            var best: ?Elect.View = null;
+            for (members) |m| {
+                if (m.state != .member) continue;
+                if (@This().authorityIndex(inputs.authorities, m) == null) continue;
+                if (best == null or @This().compareRank(inputs, m, best.?) == .lt) best = m;
+            }
+            if (best) |b| return b.id;
+            return if (std.mem.eql(u8, inputs.fallback, "seniority")) senior(members) else null;
+        }
+    };
+}
+
+fn electionMatchesReference(comptime Id: type, seed: u64, rounds: usize) !void {
+    const Elect = Election(Id);
+    const Ref = Reference(Elect, Id);
+    const width = Elect.hex_len / 2;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+
+    // Every name an entry or an address may take is drawn from one small
+    // pool, so ids, addresses and list entries collide constantly: ids in
+    // both letter cases, the same width with one non-hex digit, one digit
+    // short, plain names, and nothing at all.
+    var ids: [5]Id = undefined;
+    var names: [5 * 5 + 3][]const u8 = undefined;
+    var text: [5][5][Elect.hex_len]u8 = undefined;
+    for (&ids, &text, 0..) |*id, *forms, i| {
+        r.bytes(id);
+        // Two ids that share every byte but the last.
+        if (i == 1) id[0 .. width - 1].* = ids[0][0 .. width - 1].*;
+        _ = try std.fmt.bufPrint(&forms[0], "{x}", .{id.*});
+        _ = try std.fmt.bufPrint(&forms[1], "{X}", .{id.*});
+        for (&forms[2], forms[0], forms[1], 0..) |*c, lo, hi, n| c.* = if (n % 3 == 0) hi else lo;
+        forms[3] = forms[0];
+        forms[3][r.uintLessThan(usize, Elect.hex_len)] = "g:/@`G"[r.uintLessThan(usize, 6)];
+        forms[4] = forms[0];
+        for (forms, 0..) |*form, n| {
+            names[i * 5 + n] = form[0..if (n == 4) Elect.hex_len - 1 else Elect.hex_len];
+        }
+    }
+    names[25..].* = .{ "", "node-a:1", "node-b:1" };
+    const modes = [_][]const u8{ "seniority", "configured", "combined", "configured", "other" };
+    // Half of all names are one of the three plain ones, so that one entry
+    // often names several members and the order between those decides.
+    const draw = struct {
+        fn name(random: std.Random, pool: []const []const u8) []const u8 {
+            const from = if (random.boolean()) pool[25..] else pool;
+            return from[random.uintLessThan(usize, from.len)];
+        }
+    }.name;
+    var tied: usize = 0;
+
+    for (0..rounds) |_| {
+        var views: [7]Elect.View = undefined;
+        const n = r.uintAtMost(usize, views.len);
+        for (views[0..n]) |*v| v.* = .{
+            .id = ids[r.uintLessThan(usize, ids.len)],
+            .seniority = .{ .epoch = r.uintLessThan(u64, 2), .seq = r.uintLessThan(u64, 3) },
+            .address = draw(r, &names),
+            .state = if (r.uintLessThan(u8, 3) == 0) r.enumValue(State) else .member,
+            .last_ack = .{ .epoch = r.uintLessThan(u64, 2), .seq = r.uintLessThan(u64, 3) },
+        };
+        var list: [6][]const u8 = undefined;
+        const len = r.uintAtMost(usize, list.len);
+        for (list[0..len]) |*name| name.* = draw(r, &names);
+        const inputs = Inputs{
+            .mode = modes[r.uintLessThan(usize, modes.len)],
+            .authorities = list[0..len],
+            .tiebreak = ([_][]const u8{ "seniority", "freshest", "" })[r.uintLessThan(usize, 3)],
+            .fallback = if (r.boolean()) "stall" else "seniority",
+        };
+        try std.testing.expectEqual(
+            Ref.leader(inputs, views[0..n]),
+            Elect.leader(inputs, views[0..n]),
+        );
+        // Would the freshest tiebreak have changed a `configured` answer?
+        if (std.mem.eql(u8, inputs.mode, "configured")) {
+            var other = inputs;
+            other.mode = "combined";
+            other.fallback = "stall";
+            for (list[0..len], 0..) |_, i| {
+                other.authorities = list[i..][0..1];
+                other.tiebreak = "seniority";
+                const senior = Ref.leader(other, views[0..n]) orelse continue;
+                other.tiebreak = "freshest";
+                const freshest = Ref.leader(other, views[0..n]).?;
+                tied += @intFromBool(!std.mem.eql(u8, &senior, &freshest));
+                break;
+            }
+        }
+        for (views[0..n]) |a| {
+            try std.testing.expectEqual(
+                Ref.authorityIndex(inputs.authorities, a),
+                Elect.authorityIndex(inputs.authorities, a),
+            );
+            for (views[0..n]) |b| try std.testing.expectEqual(
+                Ref.compareRank(inputs, a, b),
+                Elect.compareRank(inputs, a, b),
+            );
+        }
+    }
+    try std.testing.expect(tied > rounds / 200);
+}
+
+test "an id is read from exactly the digits hexNibble takes" {
+    const half = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+    const id: [16]u8 = half ++ half;
+    const hex = "0123456789abcdef0123456789ABCDEF";
+    try std.testing.expectEqual(@as(?[16]u8, id), Member.parseId(hex));
+    // Every byte value at every position, against the digit-by-digit rule.
+    for (0..hex.len) |at| for (0..256) |c| {
+        var text = hex.*;
+        text[at] = @intCast(c);
+        const got = Member.parseId(&text);
+        try std.testing.expectEqual(hexNibble(@intCast(c)) != null, got != null);
+        if (got) |read| try std.testing.expect(isHexId(&text, &read));
+    };
+    try std.testing.expect(Member.parseId(hex[1..]) == null);
+    try std.testing.expect(Member.parseId(hex ++ "0") == null);
+    try std.testing.expect(Member.parseId("") == null);
+}
+
+test "the election answers exactly as the per-member reference does" {
+    try electionMatchesReference([16]u8, 0x1ead, 20_000);
+    try electionMatchesReference([32]u8, 0x9009, 5_000);
 }

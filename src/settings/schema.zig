@@ -352,22 +352,26 @@ pub const Value = union(enum) {
 /// The parameter is comptime so every call with a literal name resolves at
 /// compile time - the hot paths re-resolve key indices on every tick and
 /// every append, and the scan over the schema table would otherwise run
-/// again on each call. Runtime lookups (a TOML or CLI key name) use
-/// `keyIndexRuntime`.
-pub fn keyIndex(comptime name: []const u8) ?u16 {
-    inline for (keys, 0..) |key, i| {
-        if (std.mem.eql(u8, key.name, name)) return @intCast(i);
-    }
-    return null;
+/// again on each call. `inline` and the `comptime` block are what force
+/// that: a comptime parameter alone leaves the comparisons to the optimizer,
+/// which did not always fold them. Runtime lookups (a TOML or CLI key name)
+/// use `keyIndexRuntime`.
+pub inline fn keyIndex(comptime name: []const u8) ?u16 {
+    return comptime key_by_name.get(name);
 }
 
 /// Runtime lookup for a name parsed from user input (config, CLI).
 pub fn keyIndexRuntime(name: []const u8) ?u16 {
-    for (keys, 0..) |key, i| {
-        if (std.mem.eql(u8, key.name, name)) return @intCast(i);
-    }
-    return null;
+    return key_by_name.get(name);
 }
+
+/// Every key name to its table index, bucketed by length.
+const key_by_name = blk: {
+    @setEvalBranchQuota(20_000);
+    var pairs: [key_count]struct { []const u8, u16 } = undefined;
+    for (keys, &pairs, 0..) |key, *pair, i| pair.* = .{ key.name, i };
+    break :blk std.StaticStringMap(u16).initComptime(pairs);
+};
 
 pub fn keyName(index: u16) []const u8 {
     return keys[index].name;
@@ -391,6 +395,28 @@ pub fn defaultValue(allocator: std.mem.Allocator, index: u16) !Value {
         .string_list => .{ .string_list = try allocator.alloc([]const u8, key.default_list.len) },
     };
 }
+
+/// Every key's default in table order. The one container among them is the
+/// empty string_list, which owns no storage and frees as a no-op, so a copy
+/// of this table is a fully owned state.
+const default_values: [key_count]Value = blk: {
+    @setEvalBranchQuota(20_000);
+    var values: [key_count]Value = undefined;
+    for (keys, &values, 0..) |key, *value, i| {
+        // A non-empty list default would hand every state borrowed slices.
+        if (key.default_list.len != 0) @compileError("string_list defaults must be empty");
+        value.* = switch (key.value_type) {
+            .boolean => .{ .boolean = key.default_bool },
+            .u64 => .{ .u64 = key.default_int },
+            .u32 => .{ .u32 = key.default_int },
+            .u16 => .{ .u16 = key.default_int },
+            .string_enum => .{ .enum_value = enumValue(i, key.default_enum) orelse
+                @compileError("bad default for " ++ key.name) },
+            .string_list => .{ .string_list = &.{} },
+        };
+    }
+    break :blk values;
+};
 
 /// The string for an enum value index, if in range.
 pub fn enumName(key_index: u16, value: u16) ?[]const u8 {
@@ -533,31 +559,31 @@ pub const SettingsState = struct {
     allocator: std.mem.Allocator,
     values: []Value,
 
-    pub fn initDefaults(allocator: std.mem.Allocator) !SettingsState {
-        const values = try allocator.alloc(Value, key_count);
-        errdefer allocator.free(values);
-        for (0..key_count) |i| {
-            values[i] = try defaultValue(allocator, @intCast(i));
-        }
-        return .{ .allocator = allocator, .values = values };
+    pub fn initDefaults(
+        allocator: std.mem.Allocator,
+    ) error{ OutOfMemory, BadSchemaDefault }!SettingsState {
+        return .{ .allocator = allocator, .values = try allocator.dupe(Value, &default_values) };
     }
 
     pub fn deinit(self: *SettingsState) void {
-        for (self.values) |value| value.deinit(self.allocator);
+        for (self.values) |*value| {
+            if (value.* == .string_list) value.deinit(self.allocator);
+        }
         self.allocator.free(self.values);
         self.* = undefined;
     }
 
     pub fn clone(self: *const SettingsState) !SettingsState {
-        const values = try self.allocator.alloc(Value, key_count);
+        // Everything but a string_list is plain data, so the table is copied
+        // whole and only the lists are cloned over it.
+        const values = try self.allocator.dupe(Value, self.values[0..key_count]);
         errdefer self.allocator.free(values);
         // A mid-loop clone failure (OOM on a string_list dupe) must not
-        // leak the values already cloned; the fold clones the whole state
-        // on every settings entry (bug 2026-08-30-settings-clone-leak).
+        // leak the values already cloned (bug 2026-08-30-settings-clone-leak).
         var cloned: usize = 0;
         errdefer for (values[0..cloned]) |*v| v.deinit(self.allocator);
-        for (0..key_count) |i| {
-            values[i] = try self.values[i].clone(self.allocator);
+        for (values) |*value| {
+            if (value.* == .string_list) value.* = try value.clone(self.allocator);
             cloned += 1;
         }
         return .{ .allocator = self.allocator, .values = values };
@@ -589,6 +615,21 @@ pub const SettingsState = struct {
         return enumName(key_index, self.values[key_index].enum_value) orelse unreachable;
     }
 
+    /// Whether an enum-typed key holds `name`: `getEnum` compared with a
+    /// literal, as one integer comparison. A name the key does not allow is
+    /// a compile error, and an out-of-range index is the same safety panic
+    /// `getEnum` raises.
+    pub fn enumIs(
+        self: *const SettingsState,
+        comptime key_index: u16,
+        comptime name: []const u8,
+    ) bool {
+        const want = comptime enumValue(key_index, name).?;
+        const got = self.values[key_index].enum_value;
+        if (got >= keys[key_index].allowed.len) unreachable;
+        return got == want;
+    }
+
     pub fn getList(self: *const SettingsState, key_index: u16) []const []const u8 {
         return self.values[key_index].string_list;
     }
@@ -604,21 +645,21 @@ pub const SettingsState = struct {
     /// The canonical encoding of the whole state, in table order: key index,
     /// encoded value, concatenated. Two states are equal iff their canonical
     /// encodings are equal, which is what the fold determinism hash checks.
-    /// Values are encoded in place into the output buffer (each value's
-    /// encoded size is known up front), so a hash costs no scratch
-    /// allocations per key.
+    /// Every value's encoded size is known up front, so the output is
+    /// allocated once and encoded in place.
     pub fn encodeCanonical(self: *const SettingsState, allocator: std.mem.Allocator) ![]u8 {
-        var out = std.ArrayListUnmanaged(u8).empty;
-        errdefer out.deinit(allocator);
+        var total: usize = 0;
+        for (self.values) |value| total += 2 + valueLen(value);
+        const out = try allocator.alloc(u8, total);
+        errdefer allocator.free(out);
+        var off: usize = 0;
         for (self.values, 0..) |value, i| {
-            var key_buf: [2]u8 = undefined;
-            std.mem.writeInt(u16, &key_buf, @intCast(i), .little);
-            try out.appendSlice(allocator, &key_buf);
-            const len = valueLen(value);
-            try out.appendNTimes(allocator, 0, len);
-            try encodeValue(value, out.items[out.items.len - len ..]);
+            std.mem.writeInt(u16, out[off..][0..2], @intCast(i), .little);
+            const end = off + 2 + valueLen(value);
+            try encodeValue(value, out[off + 2 .. end]);
+            off = end;
         }
-        return out.toOwnedSlice(allocator);
+        return out;
     }
 
     pub fn hash(self: *const SettingsState, allocator: std.mem.Allocator) ![32]u8 {
@@ -832,4 +873,103 @@ test "settings state: defaults, set, clone, hash" {
     try std.testing.expectEqualStrings("configured", copy.getEnum(mode));
     // The original state is untouched by the clone's set.
     try std.testing.expectEqualStrings("seniority", state.getEnum(mode));
+}
+
+test "a runtime name lookup answers exactly as a scan of the table does" {
+    const scan = struct {
+        fn f(name: []const u8) ?u16 {
+            for (keys, 0..) |key, i| {
+                if (std.mem.eql(u8, key.name, name)) return @intCast(i);
+            }
+            return null;
+        }
+    }.f;
+    var prng = std.Random.DefaultPrng.init(0x5e77);
+    const r = prng.random();
+    var buf: [64]u8 = undefined;
+    for (keys, 0..) |key, i| {
+        try std.testing.expectEqual(@as(?u16, @intCast(i)), keyIndexRuntime(key.name));
+        // Every prefix, the name with one byte more, and one byte changed.
+        for (0..key.name.len) |len| {
+            try std.testing.expectEqual(scan(key.name[0..len]), keyIndexRuntime(key.name[0..len]));
+        }
+        @memcpy(buf[0..key.name.len], key.name);
+        for (0..64) |_| {
+            buf[key.name.len] = r.int(u8);
+            const longer = buf[0 .. key.name.len + 1];
+            try std.testing.expectEqual(scan(longer), keyIndexRuntime(longer));
+            const at = r.uintLessThan(usize, key.name.len);
+            buf[at] = r.int(u8);
+            const changed = buf[0..key.name.len];
+            try std.testing.expectEqual(scan(changed), keyIndexRuntime(changed));
+            buf[at] = key.name[at];
+        }
+    }
+    inline for (keys, 0..) |key, i| {
+        try std.testing.expectEqual(@as(?u16, i), comptime keyIndex(key.name));
+    }
+}
+
+test "the default table is every key's defaultValue" {
+    for (default_values, 0..) |value, i| {
+        const want = try defaultValue(std.testing.allocator, @intCast(i));
+        defer want.deinit(std.testing.allocator);
+        try std.testing.expect(want.eql(value));
+    }
+}
+
+test "enumIs is getEnum compared with the name" {
+    var state = try SettingsState.initDefaults(std.testing.allocator);
+    defer state.deinit();
+    inline for (keys, 0..) |key, i| {
+        if (key.value_type != .string_enum) continue;
+        for (0..key.allowed.len) |held| {
+            try state.set(i, .{ .enum_value = @intCast(held) });
+            inline for (key.allowed) |name| {
+                const want = std.mem.eql(u8, state.getEnum(i), name);
+                try std.testing.expectEqual(want, state.enumIs(i, name));
+            }
+        }
+    }
+}
+
+test "a state with lists clones whole or not at all, and hashes as its encoding" {
+    // The canonical encoding as it was built before the output was sized up
+    // front, one append per piece.
+    const reference = struct {
+        fn f(state: *const SettingsState, allocator: std.mem.Allocator) ![]u8 {
+            var out = std.ArrayListUnmanaged(u8).empty;
+            errdefer out.deinit(allocator);
+            for (state.values, 0..) |value, i| {
+                var key_buf: [2]u8 = undefined;
+                std.mem.writeInt(u16, &key_buf, @intCast(i), .little);
+                try out.appendSlice(allocator, &key_buf);
+                const len = valueLen(value);
+                try out.appendNTimes(allocator, 0, len);
+                try encodeValue(value, out.items[out.items.len - len ..]);
+            }
+            return out.toOwnedSlice(allocator);
+        }
+    }.f;
+    const ok = struct {
+        fn f(allocator: std.mem.Allocator) !void {
+            var state = try SettingsState.initDefaults(allocator);
+            defer state.deinit();
+            const names = [_][]const u8{ "node-a", "", "node.example:3939" };
+            try state.set(keyIndex("leadership.authorities").?, .{ .string_list = &names });
+            // A list under a key of another type is not refused by `set`,
+            // so the copy cannot assume which keys hold one.
+            try state.set(keyIndex("ttl.max_ms").?, .{ .string_list = names[0..1] });
+            var copy = try state.clone();
+            defer copy.deinit();
+            for (state.values, copy.values) |a, b| try std.testing.expect(a.eql(b));
+            const got = try copy.encodeCanonical(allocator);
+            defer allocator.free(got);
+            const want = try reference(&state, std.testing.allocator);
+            defer std.testing.allocator.free(want);
+            try std.testing.expectEqualSlices(u8, want, got);
+        }
+    }.f;
+    // Fails each allocation in turn and checks for a leak every time.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, ok, .{});
 }
