@@ -979,8 +979,11 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow:
         else
             std.math.maxInt(u64),
     };
+    var kept: ?journal.Parked = if (follow) try .init(gpa, io, dir) else null;
+    defer if (kept) |*parked| parked.deinit();
+    const keep = if (kept) |*parked| parked else null;
     while (records.remaining != 0) {
-        records.scan(gpa, io, dir, name, include_stale, include_expired) catch |err| {
+        records.scan(gpa, io, dir, name, include_stale, include_expired, keep) catch |err| {
             if (err != error.LimitReached) return err;
         };
         try records.writer.flush();
@@ -1012,11 +1015,25 @@ const Records = struct {
         name: []const u8,
         stale: bool,
         expired: bool,
+        keep: ?*journal.Parked,
     ) !void {
         const guard = try cliLock(io, dir);
         defer guard.close(io);
+        // Started without a stdout, the lock file has its descriptor and gets
+        // what a small buffer pushes out. Leave that as it always was.
+        const no_stdout = guard.handle == std.Io.File.stdout().handle;
+        if (keep) |parked| switch (parked.wake()) {
+            .idle => return,
+            .ready => {
+                const node = parked.node.?;
+                try node.streamRange(parked.journal_id, self.next, stale, expired, self, emit);
+                return parked.release();
+            },
+            .gone => if (!no_stdout) parked.note(),
+        };
         const node = openNode(gpa, io, dir) catch |err| switch (err) {
             error.AlreadyOpen => {
+                if (keep) |parked| parked.taken = true;
                 self.writer.buffer = stdout_buf[0..unsettled_buf_len];
                 var session = try wireHello(gpa, io, dir);
                 defer session.client.deinit();
@@ -1024,13 +1041,12 @@ const Records = struct {
             },
             else => return err,
         };
-        defer node.deinit();
-        // Started without a stdout, the lock file has its descriptor and gets
-        // what a small buffer pushes out. Leave that as it always was.
-        const no_stdout = guard.handle == std.Io.File.stdout().handle;
+        var kept = false;
+        defer if (!kept) node.deinit();
         self.writer.buffer = stdout_buf[0..if (no_stdout) unsettled_buf_len else stdout_buf.len];
         const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
         try node.streamRange(jid, self.next, stale, expired, self, emit);
+        if (keep) |parked| kept = parked.keep(node, jid);
     }
 
     /// The longest head of a record: position, id and kind.
@@ -2541,6 +2557,12 @@ test "offline status, framed records and bounded follow" {
     }
 }
 
+/// Ends a child that never closes its output, so that waiting for it fails.
+fn killAfter(io: std.Io, id: std.process.Child.Id, milliseconds: i64) void {
+    std.Io.sleep(io, .fromMilliseconds(milliseconds), .awake) catch return;
+    std.posix.kill(id, .KILL) catch {};
+}
+
 test "follow delivers what other processes append and then reports damage" {
     var bt = try BinTest.init();
     defer bt.deinit();
@@ -2560,6 +2582,8 @@ test "follow delivers what other processes append and then reports damage" {
         .stderr = .ignore,
     });
     defer child.kill(tio);
+    var deadline = try tio.concurrent(killAfter, .{ tio, child.id.?, 60_000 });
+    defer deadline.cancel(tio);
     var buf: [512]u8 = undefined;
     var n: usize = 0;
     for ([_][]const u8{ "zero", "one", "two", "three" }, 0..) |payload, i| {

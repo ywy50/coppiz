@@ -121,6 +121,8 @@ pub const Store = struct {
     fsync: Fsync,
     seal_threshold: u64,
     lock_file: std.Io.File,
+    /// No file is open any more: see `detach`.
+    detached: bool = false,
     journals: std.AutoHashMap([16]u8, *JournalDir),
 
     /// Opens the data directory and locks it to this process. Takes
@@ -194,10 +196,10 @@ pub const Store = struct {
         var it = self.journals.valueIterator();
         while (it.next()) |jd_ptr| {
             const jd = jd_ptr.*;
-            for (jd.segments.items) |seg| seg.file.close(self.io);
+            if (!self.detached) for (jd.segments.items) |seg| seg.file.close(self.io);
             jd.segments.deinit(self.allocator);
             jd.index.deinit();
-            jd.dir.close(self.io);
+            if (!self.detached) jd.dir.close(self.io);
             self.allocator.destroy(jd);
         }
         self.journals.deinit();
@@ -205,10 +207,44 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store) void {
         self.destroyJournals();
+        if (!self.detached) {
+            self.lock_file.unlock(self.io);
+            self.lock_file.close(self.io);
+            self.data_dir.close(self.io);
+        }
+        self.allocator.destroy(self);
+    }
+
+    /// Indexes records that another process appended to the head segment. On
+    /// an error the store has to be opened again.
+    pub fn acceptTail(self: *Store, journal_id: [16]u8, records: []const u8) !void {
+        const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        var off: usize = 0;
+        while (off < records.len) {
+            const rec = try segment.decodeRecord(records[off..]);
+            try jd.index.put(rec.slot.position(), .{
+                .segment = jd.segments.items.len - 1,
+                .offset = segment.header_len + jd.head_records_len + off,
+            });
+            off += rec.next_offset;
+        }
+        jd.head_records_len += records.len;
+        jd.segments.items[jd.segments.items.len - 1].records_len = jd.head_records_len;
+    }
+
+    /// Closes every file and releases the directory lock, but keeps what is
+    /// known about the journals. Until `deinit`, a segment can only be read
+    /// after its file has been set again.
+    pub fn detach(self: *Store) void {
+        var it = self.journals.valueIterator();
+        while (it.next()) |jd| {
+            for (jd.*.segments.items) |seg| seg.file.close(self.io);
+            jd.*.dir.close(self.io);
+        }
         self.lock_file.unlock(self.io);
         self.lock_file.close(self.io);
         self.data_dir.close(self.io);
-        self.allocator.destroy(self);
+        self.detached = true;
     }
 
     pub fn hasJournal(self: *const Store, journal_id: [16]u8) bool {

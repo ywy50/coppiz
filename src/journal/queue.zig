@@ -51,6 +51,8 @@ pub const Queue = struct {
     /// The queue file's directory, for the atomic temp-file rename in
     /// `remove` (bug 2026-08-30-queue-remove-not-atomic). Not owned.
     dir: std.Io.Dir,
+    /// `file` is closed: see `Store.detach`.
+    detached: bool = false,
 
     /// Opens (or creates) the queue file and recovers a torn tail.
     pub fn open(
@@ -142,7 +144,7 @@ pub const Queue = struct {
     }
 
     pub fn deinit(self: *Queue) void {
-        self.file.close(self.io);
+        if (!self.detached) self.file.close(self.io);
         self.* = undefined;
     }
 

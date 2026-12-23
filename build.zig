@@ -231,6 +231,16 @@ fn addChecks(
     exe_tests_run.step.dependOn(&install_sidecar.step);
     test_step.dependOn(&exe_tests_run.step);
     test_step.dependOn(&b.addRunArtifact(build_tests).step);
+    // The backend of Debug builds cannot assemble the digest that guards
+    // `follow`, so its tests and that guard's also run in an LLVM build.
+    const digest_tests = b.addTest(.{
+        .name = "digest",
+        .root_module = lib_mod,
+        // The first one makes the imports that bring in the others.
+        .filters = &.{ "all public declarations", "crypto.mac", "journal.parked" },
+        .use_llvm = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(digest_tests).step);
     const adapter = exampleModule(b, lib_mod, target, optimize, "embed-c");
     const adapter_tests = b.addTest(.{ .root_module = adapter });
     test_step.dependOn(&b.addRunArtifact(adapter_tests).step);
