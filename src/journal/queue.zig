@@ -167,13 +167,19 @@ pub const Queue = struct {
     pub fn stageGroup(self: *Queue, entries: []const entry.Entry) !void {
         const buf = try self.allocator.alloc(u8, store.write_buffer_max);
         defer self.allocator.free(buf);
-        return self.stage(entries, buf);
+        try self.stage(entries, buf);
+        try self.sync();
     }
 
-    /// `stageGroup` over entries or whole records, encoding through the
-    /// caller's buffer. A buffer smaller than the group means several
-    /// writes, but still one barrier: until it returns nothing is slotted,
-    /// so a crash leaves a prefix of the group and a torn tail either way.
+    /// The barrier `stage` leaves to its caller.
+    pub fn sync(self: *Queue) std.Io.File.SyncError!void {
+        return self.file.sync(self.io);
+    }
+
+    /// Writes a group of entries or whole records, encoding through the
+    /// caller's buffer. The caller must `sync` before it slots any of them:
+    /// a crash until then leaves a prefix of the group and a torn tail,
+    /// however many writes the buffer made of it.
     pub fn stage(self: *Queue, group: anytype, buf: []u8) !void {
         if (self.queued_bytes != 0) return error.PendingEntries;
         var total: usize = 0;
@@ -203,7 +209,6 @@ pub const Queue = struct {
         }
         try self.file.writePositionalAll(self.io, buf[0..used], offset);
         self.queued_bytes = total;
-        try self.file.sync(self.io);
     }
 
     /// Iterates the queued entries (for replay at open and after a crash).
@@ -726,6 +731,7 @@ test "staging a group writes the bytes of single appends whatever its buffer hol
         defer queue.deinit();
         _ = store.TestIo.take();
         try queue.stage(&entries, buf[0..room]);
+        try queue.sync();
         const ops = store.TestIo.take();
         for (ops, 1..) |op, i| try std.testing.expectEqual(i == ops.len, op.kind == .sync);
         // The small ones together, the large one alone, one sync.

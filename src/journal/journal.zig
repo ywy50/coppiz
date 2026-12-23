@@ -424,6 +424,18 @@ pub const Node = struct {
             rec.entry = try self.signData(jid, payload, 0, try std.math.add(u64, first, i));
             bytes = try std.math.add(usize, bytes, segment.record_head_len + payload.len);
         }
+        // One buffer serves both files in turn.
+        const buf = try self.allocator.alloc(u8, @min(bytes, store.write_buffer_max));
+        defer self.allocator.free(buf);
+        try self.queue.stage(records, buf);
+        // The queue holds no slots, so a large group signs them while the
+        // disk works. Neither the fold nor the segment sees any of it until
+        // the sync has returned.
+        var staged: std.Io.Future(std.Io.File.SyncError!void) = if (ids.len >= 64)
+            self.io.async(queue.Queue.sync, .{self.queue})
+        else
+            .{ .any_future = null, .result = self.queue.sync() };
+        defer staged.await(self.io) catch {};
         var cursor = SlotCursor.from(fold);
         for (ids, records) |*result, *rec| {
             const en = &rec.entry.?;
@@ -435,10 +447,7 @@ pub const Node = struct {
             };
             result.* = en.id();
         }
-        // One buffer serves both files in turn.
-        const buf = try self.allocator.alloc(u8, @min(bytes, store.write_buffer_max));
-        defer self.allocator.free(buf);
-        try self.queue.stage(records, buf);
+        try staged.await(self.io);
         // Failure closes this exclusive writer. The synced queue recovers
         // any suffix missing from the segment on the next open.
         try fold.applyBatch(&self.control, records, .group);
@@ -2282,6 +2291,43 @@ test "a group writes and syncs the queue, then the segment, then trims, once eac
     const payloads: [100][]const u8 = @splat("grouped");
     try node.appendGroup(jid, &payloads, &ids);
     try std.testing.expectEqualDeep(&sequence, store.TestIo.take());
+}
+
+test "a group whose queue sync fails never reaches the segment or the fold" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    // Signed in line, and signed while the sync runs.
+    for ([_]usize{ 3, 100 }) |n| {
+        const before = blk: {
+            const io = store.TestIo.init(1 << 20);
+            const node = try Node.open(test_alloc, io, try env.dataDir(), .{ .now = &fakeClock });
+            defer node.deinit();
+            const jid = node.journalIdByName("main").?;
+            const head_before = node.head(jid);
+            var ids: [100]entry.Id = undefined;
+            const payloads: [100][]const u8 = @splat("grouped");
+            _ = store.TestIo.take();
+            store.TestIo.sync_fails = true;
+            try std.testing.expectError(
+                error.InputOutput,
+                node.appendGroup(jid, payloads[0..n], ids[0..n]),
+            );
+            const q = node.queue.file.handle;
+            try std.testing.expectEqualDeep(&[_]store.TestIo.Op{
+                .{ .kind = .write, .handle = q },
+                .{ .kind = .sync, .handle = q },
+            }, store.TestIo.take());
+            try std.testing.expectEqual(head_before, node.head(jid));
+            break :blk if (head_before) |h| h.seq else 0;
+        };
+        // The bytes did reach the file, so the reopen still slots them.
+        const node = try openNode(&env);
+        defer node.deinit();
+        const jid = node.journalIdByName("main").?;
+        try std.testing.expectEqual(before + n, node.head(jid).?.seq);
+    }
 }
 
 test "a group torn at any byte recovers to a prefix that keeps every acknowledged entry" {

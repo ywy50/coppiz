@@ -1590,12 +1590,14 @@ pub const TestIo = struct {
     pub const Op = struct { kind: enum { write, sync, truncate }, handle: std.Io.File.Handle };
 
     pub var room: usize = undefined;
+    pub var sync_fails: bool = undefined;
     var ops: [64]Op = undefined;
     var len: usize = undefined;
     var vtable: std.Io.VTable = undefined;
 
     pub fn init(bytes: usize) std.Io {
         room = bytes;
+        sync_fails = false;
         len = 0;
         vtable = tio.vtable.*;
         vtable.fileWritePositional = write;
@@ -1644,6 +1646,7 @@ pub const TestIo = struct {
 
     fn sync(ctx: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
         note(.{ .kind = .sync, .handle = file.handle });
+        if (sync_fails) return error.InputOutput;
         return tio.vtable.fileSync(ctx, file);
     }
 
