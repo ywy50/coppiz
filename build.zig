@@ -34,6 +34,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    // The usual process limit. std's 16 MiB default makes every start raise
+    // the limit first; the busiest commands touch less than 128 KiB.
+    exe.stack_size = 8 * 1024 * 1024;
     b.installArtifact(exe);
     // Fetched packages omit the examples and repository-only lint inputs.
     if (!b.isRoot()) return;
