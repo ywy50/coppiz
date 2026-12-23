@@ -641,20 +641,7 @@ pub const Node = struct {
             fold.may_expire_delete,
             fold.may_remove_stale,
         )) return &.{};
-        const candidates = try fold.expiryCandidates(self.allocator);
-        defer self.allocator.free(candidates);
-        const set = try expiry.removalSet(
-            self.allocator,
-            candidates,
-            through,
-            @intCast(now),
-            &fold.settings,
-            skip_removed,
-        );
-        defer self.allocator.free(set);
-        const ids = try self.allocator.alloc(entry.Id, set.len);
-        for (set, 0..) |se, i| ids[i] = se.id;
-        return ids;
+        return fold.removalIds(self.allocator, through, @intCast(now), skip_removed);
     }
 
     /// The entries a checkpoint at `through` with stamp `now` would remove —

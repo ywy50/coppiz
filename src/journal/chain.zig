@@ -28,6 +28,10 @@ const expiry = @import("expiry.zig");
 const membership = @import("../cluster/membership.zig");
 const epoch = @import("../cluster/epoch.zig");
 
+// Read for every record, so found once, at compile time.
+const k_max_entry_bytes = schema.keyIndex("journal.max_entry_bytes").?;
+const k_allow_append = schema.keyIndex("journal.allow_append").?;
+
 /// The refusals the fold can name. The error name *is* the refusal name;
 /// `refusalName` maps it to the lowercase text used in messages and tests.
 pub const Refusal = error{
@@ -269,6 +273,10 @@ pub const FoldState = struct {
     may_expire_delete: bool,
     may_remove_stale: bool,
 
+    /// What checkpoints may still remove. It is built at the first one that
+    /// can remove anything, so that a journal without any pays nothing.
+    removable: ?Removable = null,
+
     /// Threads that batches of this fold share. Whoever sets it keeps it
     /// alive and clears it first; without it each batch starts its own.
     workers: ?*Workers = null,
@@ -311,6 +319,7 @@ pub const FoldState = struct {
         while (journal_it.next()) |meta| self.allocator.free(meta.name);
         self.journals.deinit();
         self.checkpoints.deinit(self.allocator);
+        if (self.removable) |*removable| removable.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -616,7 +625,7 @@ pub const FoldState = struct {
         if (!std.mem.eql(u8, &en.journal, &self.journal_id)) return error.WrongJournal;
         if (!facts.verified) try checkEntrySignature(cluster, en);
         try self.checkAuthorSeq(en);
-        const max_bytes = self.settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
+        const max_bytes = self.settings.getU64(k_max_entry_bytes);
         if (en.payload.len > max_bytes) return error.TooLarge;
         if (reslotted) {
             switch (en.kind) {
@@ -636,7 +645,7 @@ pub const FoldState = struct {
                 // a stale local view cannot accept what the leader
                 // refused.
                 .data => if (!self.settings.getBool(
-                    schema.keyIndex("journal.allow_append").?,
+                    k_allow_append,
                 )) return error.JournalFrozen,
                 // A journal-scoped `settings` or `checkpoint` is
                 // leader-authored, so the record is live exactly when its
@@ -815,6 +824,8 @@ pub const FoldState = struct {
             .stale_position = if (previous) |p| p.stale_position else null,
             .removed = if (previous) |p| p.removed else false,
         };
+        if (self.removable) |*removable|
+            try removable.add(self.allocator, en.id(), known.value_ptr);
         // The author's high-water mark is monotone: a redelivered entry
         // below it must not lower it, or a conflicting entry between the
         // lowered mark and the true last seq would pass the seq check
@@ -999,6 +1010,10 @@ pub const FoldState = struct {
             info.stale_marked = true;
             info.stale_position = sl.position();
             self.may_remove_stale = true;
+            if (self.removable) |*removable| try removable.stale.push(
+                self.allocator,
+                .{ .at = 0, .id = payload.target },
+            );
         }
         try self.registerEntry(sl, en);
     }
@@ -1059,29 +1074,97 @@ pub const FoldState = struct {
             try self.registerEntry(sl, en);
             return;
         }
-        const candidates = try self.expiryCandidates(self.allocator);
-        defer self.allocator.free(candidates);
-        const set = try expiry.removalSet(
-            self.allocator,
-            candidates,
-            payload.expire_through,
-            sl.slot_ts_ms,
-            &self.settings,
-            false,
-        );
-        defer self.allocator.free(set);
-        for (set) |removed| {
-            const info = self.entries.getPtr(removed.id) orelse continue;
-            info.removed = true;
+        const cleanup = expiry.cleansStale(&self.settings);
+        const removable = try self.trackRemovable();
+        for ([_]*Removable.Queue{ &removable.expiring, &removable.stale }) |queue| {
+            if (queue == &removable.stale and !cleanup) break;
+            // Due, but slotted or marked past what this checkpoint covers.
+            var held = std.ArrayListUnmanaged(Removable.Due).empty;
+            defer held.deinit(self.allocator);
+            while (queue.peek()) |due| {
+                if (due.at > sl.slot_ts_ms) break;
+                _ = queue.pop();
+                const info = self.entries.getPtr(due.id) orelse continue;
+                if (info.removed) continue;
+                if (removedBy(info, payload.expire_through, sl.slot_ts_ms, cleanup))
+                    info.removed = true
+                else
+                    try held.append(self.allocator, due);
+            }
+            try queue.pushSlice(self.allocator, held.items);
         }
         try self.checkpoints.append(self.allocator, sl.position());
         try self.registerEntry(sl, en);
     }
 
-    /// The fold's entries as expiry candidates: the input both
-    /// `applyCheckpoint` and the node's compaction feed to
-    /// `expiry.removalSet`, so the set a checkpoint folds and the set
-    /// compaction drops can never disagree. Caller owns the slice.
+    fn removedBy(
+        info: *const EntryInfo,
+        through: slot.Position,
+        checkpoint_ts_ms: u64,
+        cleanup_delete: bool,
+    ) bool {
+        return expiry.removes(
+            info.position,
+            info.expires_at_ms,
+            info.ttl_action,
+            info.stale_marked,
+            info.stale_position,
+            through,
+            checkpoint_ts_ms,
+            cleanup_delete,
+        );
+    }
+
+    fn trackRemovable(self: *FoldState) error{OutOfMemory}!*Removable {
+        if (self.removable == null) {
+            var removable = Removable{};
+            errdefer removable.deinit(self.allocator);
+            var it = self.entries.iterator();
+            while (it.next()) |kv| try removable.add(self.allocator, kv.key_ptr.*, kv.value_ptr);
+            self.removable = removable;
+        }
+        return &self.removable.?;
+    }
+
+    /// The ids a checkpoint with these facts names, for the node's
+    /// compaction. The rule is `applyCheckpoint`'s, so the set a checkpoint
+    /// folds and the set compaction drops can never disagree. With
+    /// `skip_removed` only entries that no checkpoint has removed yet, found
+    /// without a walk over the whole table; an id can then appear twice.
+    /// Caller owns the slice.
+    pub fn removalIds(
+        self: *FoldState,
+        allocator: std.mem.Allocator,
+        through: slot.Position,
+        checkpoint_ts_ms: u64,
+        skip_removed: bool,
+    ) ![]entry.Id {
+        const cleanup = expiry.cleansStale(&self.settings);
+        var ids = std.ArrayListUnmanaged(entry.Id).empty;
+        errdefer ids.deinit(allocator);
+        if (skip_removed) {
+            const removable = try self.trackRemovable();
+            for ([_][]const Removable.Due{
+                removable.expiring.items,
+                removable.stale.items,
+            }) |queue| for (queue) |due| {
+                if (due.at > checkpoint_ts_ms) continue;
+                const info = self.entries.getPtr(due.id) orelse continue;
+                if (!info.removed and removedBy(info, through, checkpoint_ts_ms, cleanup))
+                    try ids.append(allocator, due.id);
+            };
+        } else {
+            var it = self.entries.iterator();
+            while (it.next()) |kv| {
+                if (removedBy(kv.value_ptr, through, checkpoint_ts_ms, cleanup))
+                    try ids.append(allocator, kv.key_ptr.*);
+            }
+        }
+        return ids.toOwnedSlice(allocator);
+    }
+
+    /// The fold's entries as expiry candidates, the input of
+    /// `expiry.removalSet`. Caller owns the slice.
     pub fn expiryCandidates(
         self: *const FoldState,
         allocator: std.mem.Allocator,
@@ -1112,12 +1195,11 @@ pub const FoldState = struct {
     /// is emitted in a fixed order (map entries sorted by key), so the hash
     /// never depends on map iteration order.
     pub fn hash(self: *const FoldState, allocator: std.mem.Allocator) ![32]u8 {
-        var canon = std.ArrayListUnmanaged(u8).empty;
-        defer canon.deinit(allocator);
+        var canon = crypto.hash.sha2.Sha256.init(.{});
 
         const settings_hash = try self.settings.hash(allocator);
-        try canon.appendSlice(allocator, &settings_hash);
-        try canon.appendSlice(allocator, &self.head_slot_hash);
+        canon.update(&settings_hash);
+        canon.update(&self.head_slot_hash);
         var pos_buf: [16]u8 = undefined;
         if (self.head) |h| {
             std.mem.writeInt(u64, pos_buf[0..8], h.epoch, .little);
@@ -1125,7 +1207,7 @@ pub const FoldState = struct {
         } else {
             @memset(&pos_buf, 0);
         }
-        try canon.appendSlice(allocator, &pos_buf);
+        canon.update(&pos_buf);
 
         // The epoch in force and the last merge — folded state a divergent
         // fold could get wrong even from the same chain (the chain covers
@@ -1133,35 +1215,35 @@ pub const FoldState = struct {
         // explicitly rather than left to the head hash.
         if (self.epoch) |e| {
             std.mem.writeInt(u64, pos_buf[0..8], e.number, .little);
-            try canon.appendSlice(allocator, pos_buf[0..8]);
-            try canon.appendSlice(allocator, &e.leader);
+            canon.update(pos_buf[0..8]);
+            canon.update(&e.leader);
             std.mem.writeInt(u16, pos_buf[0..2], @intCast(e.reason.len), .little);
-            try canon.appendSlice(allocator, pos_buf[0..2]);
-            try canon.appendSlice(allocator, e.reason);
+            canon.update(pos_buf[0..2]);
+            canon.update(e.reason);
         } else {
-            try canon.appendSlice(allocator, &@as([26]u8, @splat(0)));
+            canon.update(&@as([26]u8, @splat(0)));
         }
         if (self.last_merge) |m| {
             std.mem.writeInt(u64, pos_buf[0..8], m.position.epoch, .little);
             std.mem.writeInt(u64, pos_buf[8..16], m.position.seq, .little);
-            try canon.appendSlice(allocator, &pos_buf);
+            canon.update(&pos_buf);
             std.mem.writeInt(u64, pos_buf[0..8], m.slot_ts_ms, .little);
-            try canon.appendSlice(allocator, pos_buf[0..8]);
+            canon.update(pos_buf[0..8]);
         } else {
-            try canon.appendSlice(allocator, &@as([24]u8, @splat(0)));
+            canon.update(&@as([24]u8, @splat(0)));
         }
 
         var count_buf: [4]u8 = undefined;
         std.mem.writeInt(u32, &count_buf, @intCast(self.members.items.len), .little);
-        try canon.appendSlice(allocator, &count_buf);
+        canon.update(&count_buf);
         for (self.members.items) |member| {
-            try canon.appendSlice(allocator, &member.id);
+            canon.update(&member.id);
             std.mem.writeInt(u64, pos_buf[0..8], member.seniority.epoch, .little);
             std.mem.writeInt(u64, pos_buf[8..16], member.seniority.seq, .little);
-            try canon.appendSlice(allocator, &pos_buf);
+            canon.update(&pos_buf);
             std.mem.writeInt(u16, pos_buf[0..2], @intCast(member.address.len), .little);
-            try canon.appendSlice(allocator, pos_buf[0..2]);
-            try canon.appendSlice(allocator, member.address);
+            canon.update(pos_buf[0..2]);
+            canon.update(member.address);
         }
 
         // Journals, sorted by id.
@@ -1169,16 +1251,16 @@ pub const FoldState = struct {
             const ids = try self.sortedJournalIds(allocator);
             defer allocator.free(ids);
             std.mem.writeInt(u32, &count_buf, @intCast(ids.len), .little);
-            try canon.appendSlice(allocator, &count_buf);
+            canon.update(&count_buf);
             for (ids) |id| {
                 const meta = self.journals.get(id).?;
-                try canon.appendSlice(allocator, &id);
+                canon.update(&id);
                 std.mem.writeInt(u16, pos_buf[0..2], @intCast(meta.name.len), .little);
-                try canon.appendSlice(allocator, pos_buf[0..2]);
-                try canon.appendSlice(allocator, meta.name);
+                canon.update(pos_buf[0..2]);
+                canon.update(meta.name);
                 std.mem.writeInt(u64, pos_buf[0..8], meta.created_at.epoch, .little);
                 std.mem.writeInt(u64, pos_buf[8..16], meta.created_at.seq, .little);
-                try canon.appendSlice(allocator, &pos_buf);
+                canon.update(&pos_buf);
             }
         }
 
@@ -1187,21 +1269,21 @@ pub const FoldState = struct {
             const ids = try self.sortedEntryIds(allocator);
             defer allocator.free(ids);
             std.mem.writeInt(u32, &count_buf, @intCast(ids.len), .little);
-            try canon.appendSlice(allocator, &count_buf);
+            canon.update(&count_buf);
             for (ids) |id| {
                 const info = self.entries.get(id).?;
-                try canon.appendSlice(allocator, &id.author);
+                canon.update(&id.author);
                 std.mem.writeInt(u64, pos_buf[0..8], id.author_seq, .little);
-                try canon.appendSlice(allocator, pos_buf[0..8]);
+                canon.update(pos_buf[0..8]);
                 std.mem.writeInt(u64, pos_buf[0..8], info.position.epoch, .little);
                 std.mem.writeInt(u64, pos_buf[8..16], info.position.seq, .little);
-                try canon.appendSlice(allocator, &pos_buf);
-                try canon.appendSlice(allocator, &info.entry_hash);
+                canon.update(&pos_buf);
+                canon.update(&info.entry_hash);
                 std.mem.writeInt(u64, pos_buf[0..8], info.expires_at_ms orelse 0, .little);
-                try canon.appendSlice(allocator, pos_buf[0..8]);
+                canon.update(pos_buf[0..8]);
                 std.mem.writeInt(u8, pos_buf[0..1], @intFromBool(info.stale_marked), .little);
                 std.mem.writeInt(u8, pos_buf[1..2], @intFromBool(info.removed), .little);
-                try canon.appendSlice(allocator, pos_buf[0..2]);
+                canon.update(pos_buf[0..2]);
             }
         }
 
@@ -1210,18 +1292,16 @@ pub const FoldState = struct {
             const ids = try self.sortedAuthorIds(allocator);
             defer allocator.free(ids);
             std.mem.writeInt(u32, &count_buf, @intCast(ids.len), .little);
-            try canon.appendSlice(allocator, &count_buf);
+            canon.update(&count_buf);
             for (ids) |id| {
                 const author = self.authors.get(id).?;
-                try canon.appendSlice(allocator, &id);
+                canon.update(&id);
                 std.mem.writeInt(u64, pos_buf[0..8], author.last_seq, .little);
-                try canon.appendSlice(allocator, pos_buf[0..8]);
+                canon.update(pos_buf[0..8]);
             }
         }
 
-        var out: [32]u8 = undefined;
-        crypto.hash.sha2.Sha256.hash(canon.items, &out, .{});
-        return out;
+        return canon.finalResult();
     }
 
     fn sortedEntryIds(self: *const FoldState, allocator: std.mem.Allocator) ![]entry.Id {
@@ -1258,6 +1338,43 @@ pub const FoldState = struct {
         }
         std.mem.sort([16]u8, ids, {}, id16LessThan);
         return ids;
+    }
+};
+
+/// Entries that checkpoints may still remove, soonest first, so that one
+/// looks at what it removes and not at the whole journal. An entry can be
+/// listed twice and stays listed after its facts changed: the table decides.
+const Removable = struct {
+    const Due = struct { at: u64, id: entry.Id };
+    const Queue = std.PriorityQueue(Due, void, struct {
+        fn order(_: void, a: Due, b: Due) std.math.Order {
+            return std.math.order(a.at, b.at);
+        }
+    }.order);
+
+    /// Stamped `delete`, by expiry instant.
+    expiring: Queue = .empty,
+    /// Stamped `mark_stale`, by expiry instant, and marked by the author, at
+    /// 0. These go only while `stale.cleanup = delete`.
+    stale: Queue = .empty,
+
+    fn add(
+        self: *Removable,
+        allocator: std.mem.Allocator,
+        id: entry.Id,
+        info: *const EntryInfo,
+    ) error{OutOfMemory}!void {
+        if (info.removed) return;
+        if (info.expires_at_ms) |at| {
+            const queue = if (info.ttl_action == .delete) &self.expiring else &self.stale;
+            try queue.push(allocator, .{ .at = at, .id = id });
+        }
+        if (info.stale_marked) try self.stale.push(allocator, .{ .at = 0, .id = id });
+    }
+
+    fn deinit(self: *Removable, allocator: std.mem.Allocator) void {
+        self.expiring.deinit(allocator);
+        self.stale.deinit(allocator);
     }
 };
 
@@ -3651,4 +3768,154 @@ test "a threaded replay gives everything back when an allocation fails" {
         try std.testing.expectEqual(130, fold.head.?.seq);
         break;
     }
+}
+
+test "checkpoints remove what a pass over every entry would" {
+    const fix = Fix.init();
+    var cluster = try clusterWithDataJournal(&fix);
+    defer cluster.control.deinit();
+    defer cluster.data.deinit();
+    const fold = &cluster.data;
+    const enforce = schema.keyIndex("ttl.enforce").?;
+    const cleanup = schema.keyIndex("stale.cleanup").?;
+    try fold.settings.set(enforce, .{ .enum_value = schema.enumValue(enforce, "per_entry").? });
+    const stale_enforce = schema.keyIndex("stale.enforce").?;
+    try fold.settings.set(
+        stale_enforce,
+        .{ .enum_value = schema.enumValue(stale_enforce, "author").? },
+    );
+
+    var prng = std.Random.DefaultPrng.init(0xc4ec);
+    const random = prng.random();
+    var en = try fix.entryFor(.data, fix.data_id, 1, 0, "");
+    var sl = try fix.slotFor(1, 1, @splat(0), slot.genesis_prev, 1000);
+    var payload: [24]u8 = undefined;
+    var removed: usize = 0;
+    // The rules below the signature checks, so that a long history is cheap.
+    for (1..4000) |i| {
+        sl.seq = i;
+        sl.slot_ts_ms += random.uintLessThan(u64, 20);
+        en.author_seq = i;
+        en.ttl_ms = 0;
+        const some_entry = 1 + random.uintLessThan(u64, i);
+        switch (random.uintLessThan(u32, 40)) {
+            0 => {
+                const key = if (random.boolean()) cleanup else expiry.k_ttl_action;
+                const values: [2][]const u8 = if (key == cleanup)
+                    .{ "keep", "delete" }
+                else
+                    .{ "mark_stale", "delete" };
+                const value = schema.enumValue(key, values[random.uintLessThan(usize, 2)]).?;
+                try fold.settings.set(key, .{ .enum_value = value });
+            },
+            1, 2 => {
+                en.kind = .checkpoint;
+                const through = slot.Position{
+                    .epoch = 1,
+                    .seq = if (random.boolean()) i else some_entry,
+                };
+                encodeCheckpointPayload(.{ .expire_through = through }, payload[0..16]);
+                en.payload = payload[0..16];
+                const candidates = try fold.expiryCandidates(test_alloc);
+                defer test_alloc.free(candidates);
+                for ([_]bool{ true, false }) |skip| {
+                    const want = try expiry.removalSet(
+                        test_alloc,
+                        candidates,
+                        through,
+                        sl.slot_ts_ms,
+                        &fold.settings,
+                        skip,
+                    );
+                    defer test_alloc.free(want);
+                    const got = try fold.removalIds(test_alloc, through, sl.slot_ts_ms, skip);
+                    defer test_alloc.free(got);
+                    var set = std.AutoHashMap(entry.Id, void).init(test_alloc);
+                    defer set.deinit();
+                    for (got) |id| try set.put(id, {});
+                    try std.testing.expectEqual(want.len, set.count());
+                    for (want) |se| try std.testing.expect(set.contains(se.id));
+                }
+                try fold.applyCheckpoint(&sl, &en, &cluster.control, fix.founder_id);
+                // `candidates` still holds the facts from before.
+                for (candidates) |*se| {
+                    const gone = expiry.removes(
+                        se.position,
+                        se.expires_at,
+                        se.ttl_action,
+                        se.stale_marked,
+                        se.stale_position,
+                        through,
+                        sl.slot_ts_ms,
+                        expiry.cleansStale(&fold.settings),
+                    );
+                    if (gone and !se.removed) removed += 1;
+                    try std.testing.expectEqual(
+                        se.removed or gone,
+                        fold.entries.get(se.id).?.removed,
+                    );
+                }
+            },
+            3...6 => {
+                en.kind = .stale;
+                const target = entry.Id{ .author = fix.founder_id, .author_seq = some_entry };
+                if (!fold.entries.contains(target)) continue;
+                encodeStalePayload(.{ .target = target }, &payload);
+                en.payload = &payload;
+                try fold.applyStale(&sl, &en);
+            },
+            else => |kind| {
+                en.kind = .data;
+                en.payload = "";
+                en.ttl_ms = random.uintLessThan(u64, 3000);
+                // Now and then an entry comes again at a later slot.
+                if (kind == 7) en.author_seq = some_entry;
+                try fold.registerEntry(&sl, &en);
+            },
+        }
+    }
+    try std.testing.expect(removed > 1000);
+}
+
+test "a checkpoint that runs out of memory leaks nothing" {
+    const fix = Fix.init();
+    var cluster = try clusterWithDataJournal(&fix);
+    defer cluster.control.deinit();
+    defer cluster.data.deinit();
+    const cleanup = schema.keyIndex("stale.cleanup").?;
+    var payload: [16]u8 = undefined;
+    encodeCheckpointPayload(.{ .expire_through = .{ .epoch = 1, .seq = 20 } }, &payload);
+    const checkpoint = try fix.entryFor(.checkpoint, fix.data_id, 41, 0, &payload);
+    var en = try fix.entryFor(.data, fix.data_id, 1, 1, "");
+    var sl = try fix.slotFor(1, 1, @splat(0), slot.genesis_prev, 1000);
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(test_alloc, .{});
+        var fold = try FoldState.init(fa.allocator(), false, fix.data_id);
+        defer fold.deinit();
+        try fold.settings.set(expiry.k_ttl_enforce, .{
+            .enum_value = schema.enumValue(expiry.k_ttl_enforce, "all").?,
+        });
+        try fold.settings.set(cleanup, .{ .enum_value = schema.enumValue(cleanup, "delete").? });
+        for (1..41) |seq| {
+            en.author_seq = seq;
+            sl.seq = seq;
+            try fold.registerEntry(&sl, &en);
+        }
+        sl.seq = 41;
+        sl.slot_ts_ms = 2000;
+        defer sl.slot_ts_ms = 1000;
+        fa.fail_index = fa.alloc_index + i;
+        const leader = fix.founder_id;
+        fold.applyCheckpoint(&sl, &checkpoint, &cluster.control, leader) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        for (1..41) |seq| try std.testing.expectEqual(
+            seq <= 20,
+            fold.entries.get(.{ .author = leader, .author_seq = seq }).?.removed,
+        );
+        break;
+    }
+    try std.testing.expect(i > 1);
 }
