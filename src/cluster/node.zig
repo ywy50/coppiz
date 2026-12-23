@@ -9196,3 +9196,36 @@ test "the next tick is due when the first thing that waits for one is" {
     n.cn.setSyncing(true);
     try std.testing.expectEqual(null, n.cn.nextTick());
 }
+
+test "a follower's writes that share the queue's sync lie in one page of it" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+    var n: Leader = undefined;
+    try n.init(template.dir, io);
+    defer n.deinit();
+    // Some other member leads and cannot be reached, so the queue only grows.
+    n.cn.node.control.epoch.?.leader = @splat(0x5A);
+    n.cn.grouping = true;
+    SyncIo.syncs = 0;
+    for (0..100) |i| {
+        const payload: [100]u8 = @splat(0x44);
+        const len = if (i % 7 == 0) i else i % 9;
+        try n.cn.onAppend(1, .{ .journal = "main", .payload = payload[0..len], .ttl_ms = 0 });
+        if (i % 40 == 39) try std.testing.expect(n.cn.commit());
+    }
+    try std.testing.expect(n.cn.commit());
+    try std.testing.expect(!SyncIo.gap and !SyncIo.early);
+    try std.testing.expect(SyncIo.syncs < 40);
+    try std.testing.expectEqual(100, n.cn.pending_clients.count());
+    // Every one of them is in the file, in order.
+    var next: u64 = 1;
+    try n.node.queue.scan(&next, struct {
+        fn cb(seq: *u64, en: *const entry.Entry) anyerror!void {
+            try std.testing.expectEqual(seq.*, en.author_seq);
+            seq.* += 1;
+        }
+    }.cb);
+    try std.testing.expectEqual(101, next);
+}

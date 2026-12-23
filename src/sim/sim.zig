@@ -2077,6 +2077,11 @@ test "LoopWorld: bursts that share syncs replicate and ack as single writes do" 
                 const en = try entry.decode(forwards[1][6..]);
                 forwards[1][6 + std.mem.find(u8, forwards[1][6..], &en.signature).? + 40] ^= 1;
             }
+            // Another arrives twice, and is slotted once.
+            if (round % 4 == 2) {
+                const wire = &world.wires.items[world.wireIndex(2, 0)].frames;
+                try wire.insert(test_alloc, 1, try test_alloc.dupe(u8, wire.items[0]));
+            }
             // The leader's own clients write in between the forwards.
             for (0..count) |k| {
                 try world.deliverAppend(0, round, k, &text);
