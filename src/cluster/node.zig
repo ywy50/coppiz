@@ -596,6 +596,10 @@ pub const ClusterNode = struct {
     segment_at: u64 = 0,
     /// Whether the queue held nothing before them.
     queue_was_empty: bool = false,
+    /// Holds the frames of both lists. Emptied when they are, by the commit
+    /// that nobody else's commit is waiting on.
+    staging: std.heap.ArenaAllocator,
+    committing: bool = false,
     ahead: Ahead = .{},
     /// Whether `ahead` vouches for the broadcast being handled.
     slot_checked: bool = false,
@@ -615,6 +619,7 @@ pub const ClusterNode = struct {
             .node = node,
             .options = options,
             .mailbox = .{ .allocator = allocator, .tick_ms = &self.tick_ms },
+            .staging = .init(allocator),
         };
         // `deinit` is the only thing that frees the maps these two build
         // (the members table with its duped addresses, `my_seq`, and the
@@ -651,10 +656,9 @@ pub const ClusterNode = struct {
         var sit = self.seed_retry.keyIterator();
         while (sit.next()) |addr| self.allocator.free(addr.*);
         self.seed_retry.deinit(self.allocator);
-        for ([_]*std.ArrayListUnmanaged(Staged){ &self.slots, &self.queued }) |list| {
-            for (list.items) |item| self.allocator.free(item.body);
-            list.deinit(self.allocator);
-        }
+        self.slots.deinit(self.allocator);
+        self.queued.deinit(self.allocator);
+        self.staging.deinit();
         self.next_checkpoint_ms.deinit(self.allocator);
         self.last_scan_head.deinit(self.allocator);
         // Events the loop never processed (it exited on stop while readers
@@ -1883,8 +1887,11 @@ pub const ClusterNode = struct {
     fn sendMessage(self: *ClusterNode, conn_id: u64, m: message.Message) !void {
         _ = self.commit();
         const cs = self.conns.get(conn_id) orelse return error.NoConn;
-        const body = try self.allocator.alloc(u8, message.encodedLen(m));
-        defer self.allocator.free(body);
+        const len = message.encodedLen(m);
+        // Room for any ack, request or hello; only pages are larger.
+        var small: [512]u8 = undefined;
+        const body = if (len <= small.len) small[0..len] else try self.allocator.alloc(u8, len);
+        defer if (len > small.len) self.allocator.free(body);
         message.encode(m, body);
         try cs.conn.send(self.io, body);
     }
@@ -2115,8 +2122,11 @@ pub const ClusterNode = struct {
         if (self.node.control.epoch == null) return false;
         if (self.isSyncing()) return false;
         const inputs = self.electionInputs();
-        const views = try self.viewsFor();
-        defer self.allocator.free(views);
+        // Asked once per write: most clusters fit on the stack.
+        var buffer: [16 * @sizeOf(election.View)]u8 align(@alignOf(election.View)) = undefined;
+        var first: std.heap.BufferFirstAllocator = .init(&buffer, self.allocator);
+        const views = try self.viewsIn(first.allocator());
+        defer first.allocator().free(views);
         return election.leader(inputs, views) == null;
     }
 
@@ -2445,8 +2455,9 @@ pub const ClusterNode = struct {
         const en = try self.signedEntry(.data, jid, payload, ttl_ms);
         const q = self.node.queue;
         try self.makeRoom(&en, true);
-        const body = try self.forwardFrame(&en);
-        errdefer self.allocator.free(body);
+        // What a refused write leaves there must not wait for a later commit.
+        errdefer self.emptyStaging();
+        const body = try forwardFrame(self.staging.allocator(), &en);
         {
             const policy = q.fsync;
             q.fsync = .never; // `commitQueued` does it
@@ -2461,7 +2472,7 @@ pub const ClusterNode = struct {
     /// Takes a follower's entry to be slotted in its turn.
     fn queueForwarded(self: *ClusterNode, en: *const entry.Entry, conn_id: u64) !void {
         try self.makeRoom(en, false);
-        const body = try self.forwardFrame(en);
+        const body = try forwardFrame(self.staging.allocator(), en);
         self.queued.appendAssumeCapacity(.{
             .id = en.scopedId(),
             .origin = .{ .forward = conn_id },
@@ -2521,8 +2532,7 @@ pub const ClusterNode = struct {
                 .{ try self.node.slotFor(fold, en), false }
         else
             .{ try self.node.slotFor(fold, en), false };
-        const body = try self.slotFrame(&sl, en, false);
-        errdefer self.allocator.free(body);
+        const body = try slotFrame(self.staging.allocator(), &sl, en, false);
         try self.applyStaged(en.journal, &sl, en, body[slot_record_at..], checked);
         self.slots.appendAssumeCapacity(.{ .id = en.scopedId(), .origin = origin, .body = body });
     }
@@ -2583,9 +2593,19 @@ pub const ClusterNode = struct {
     /// the order it was written. False when a sync failed; the entries'
     /// origins then get the answer a failed write gives them.
     fn commit(self: *ClusterNode) bool {
+        if (self.slots.items.len == 0 and self.queued.items.len == 0) return true;
+        const outermost = !self.committing;
+        self.committing = true;
         const slots_ok = self.commitSlots();
         const queued_ok = self.queued.items.len == 0 or self.commitQueued();
+        if (outermost) self.committing = false;
+        self.emptyStaging();
         return slots_ok and queued_ok;
+    }
+
+    fn emptyStaging(self: *ClusterNode) void {
+        if (self.committing or self.slots.items.len + self.queued.items.len != 0) return;
+        _ = self.staging.reset(.{ .retain_with_limit = 64 * 1024 });
     }
 
     fn commitSlots(self: *ClusterNode) bool {
@@ -2703,11 +2723,10 @@ pub const ClusterNode = struct {
     }
 
     fn returnGroup(
-        self: *ClusterNode,
+        _: *ClusterNode,
         list: *std.ArrayListUnmanaged(Staged),
         group: *std.ArrayListUnmanaged(Staged),
     ) void {
-        for (group.items) |item| self.allocator.free(item.body);
         group.clearRetainingCapacity();
         std.debug.assert(list.capacity == 0);
         list.* = group.*;
@@ -3046,7 +3065,7 @@ pub const ClusterNode = struct {
         // (bug 2026-08-30-three-member-merge-strands-the-losing-follower).
         const prev_head = self.node.control.head;
         const prev_epoch_number = if (self.node.control.epoch) |ep| ep.number else 0;
-        const body = try self.slotFrame(&sl, en, reslotted);
+        const body = try slotFrame(self.allocator, &sl, en, reslotted);
         defer self.allocator.free(body);
         try self.node.applyReplicated(en.journal, &sl, en, reslotted, body[slot_record_at..]);
         self.stirred = true;
@@ -3069,12 +3088,12 @@ pub const ClusterNode = struct {
     /// The broadcast of a slot, encoded once: the store writes the record out
     /// of the frame, and every member gets the same bytes.
     fn slotFrame(
-        self: *ClusterNode,
+        allocator: std.mem.Allocator,
         sl: *const slot.Slot,
         en: *const entry.Entry,
         reslotted: bool,
     ) ![]u8 {
-        const body = try self.allocator.alloc(u8, slot_record_at + segment.recordSize(sl, en));
+        const body = try allocator.alloc(u8, slot_record_at + segment.recordSize(sl, en));
         body[0] = message.version;
         body[1] = @backingInt(message.Kind.slot);
         message.encodeSlot(reslotted, sl, en, body[2..]);
@@ -3142,7 +3161,7 @@ pub const ClusterNode = struct {
         const prev_head = self.node.control.head;
         // Encode once for the store write and the broadcast, as in
         // `slotAndBroadcast`.
-        const body = try self.slotFrame(&sl, &en, false);
+        const body = try slotFrame(self.allocator, &sl, &en, false);
         defer self.allocator.free(body);
         const record = body[slot_record_at..];
         try self.node.applyReplicated(fold.journal_id, &sl, &en, false, record);
@@ -3162,17 +3181,17 @@ pub const ClusterNode = struct {
             return;
         };
         const cs = self.conns.get(lid) orelse return error.NoConn;
-        const body = try self.forwardFrame(en);
+        const body = try forwardFrame(self.allocator, en);
         defer self.allocator.free(body);
         try cs.conn.send(self.io, body);
     }
 
     /// One allocation for the whole frame body (version | kind | u32 len |
     /// entry) instead of an entry buffer copied into a second message buffer.
-    fn forwardFrame(self: *ClusterNode, en: *const entry.Entry) ![]u8 {
+    fn forwardFrame(allocator: std.mem.Allocator, en: *const entry.Entry) ![]u8 {
         const entry_len = entry.header_len + en.payload.len;
-        const body = try self.allocator.alloc(u8, 2 + 4 + entry_len);
-        errdefer self.allocator.free(body);
+        const body = try allocator.alloc(u8, 2 + 4 + entry_len);
+        errdefer allocator.free(body);
         body[0] = message.version;
         body[1] = @backingInt(message.Kind.forward);
         std.mem.writeInt(u32, body[2..6], @intCast(entry_len), .little);
@@ -4510,9 +4529,12 @@ pub const ClusterNode = struct {
     }
 
     fn viewsFor(self: *ClusterNode) ![]election.View {
+        return self.viewsIn(self.allocator);
+    }
+
+    fn viewsIn(self: *ClusterNode, allocator: std.mem.Allocator) ![]election.View {
         const fold = &self.node.control;
-        const views = try self.allocator.alloc(election.View, fold.members.items.len);
-        errdefer self.allocator.free(views);
+        const views = try allocator.alloc(election.View, fold.members.items.len);
         for (fold.members.items, 0..) |member, i| {
             const is_me = std.mem.eql(u8, &member.id, &self.node.member_id);
             const state: election.State = if (is_me)
@@ -8927,7 +8949,7 @@ test "a leader's burst through the loop leaves what its events leave one at a ti
             en.author_seq = i * 3;
             en.signature = (try entry.sign(n.node.keypair, &en)).toBytes();
             if (i % 5 == 3) en.signature[3] ^= 4;
-            const body = if (forward) try n.cn.forwardFrame(&en) else body: {
+            const body = if (forward) try ClusterNode.forwardFrame(test_alloc, &en) else body: {
                 const m = message.Message{ .append = .{
                     .journal = if (i % 23 == 5) "nowhere" else "main",
                     .payload = bytes[0..len],
@@ -8998,12 +9020,19 @@ test "a refused write of the leader stays queued, as it did when all of them wer
     try std.testing.expect(n.cn.chainStamp() != n.cn.refused_at.?);
     try n.cn.onTick();
     try std.testing.expectEqual(n.cn.chainStamp(), n.cn.refused_at.?);
-    // The bound still refuses, though    // The bound counts it.
+    // The bound still refuses, though    try std.testing.expectEqual(0, n.cn.queued.items.len);
+    // The bound counts it.
     n.node.queue.max_bytes = n.node.queue.queued_bytes + 100;
     try n.cn.onAppend(1, .{ .journal = "main", .payload = "full", .ttl_ms = 0 });
     var full = try message.decode(test_alloc, n.wires[1].frames.items[1]);
     defer full.deinit(test_alloc);
     try std.testing.expectEqualStrings("queue_full", full.ack.refusal);
+    const held = n.cn.staging.queryCapacity();
+    for (0..50) |_| {
+        const large: [3000]u8 = @splat(1);
+        try n.cn.onAppend(1, .{ .journal = "main", .payload = &large, .ttl_ms = 0 });
+    }
+    try std.testing.expect(n.cn.staging.queryCapacity() <= held + 64 * 1024);
     // And damage to the file stops the node on the next tick.
     try n.node.queue.file.writePositionalAll(tio, "?", queue.header_len + 60);
     try std.testing.expectError(error.BadCrc, n.cn.onTick());
