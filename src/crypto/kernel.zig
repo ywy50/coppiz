@@ -1,4 +1,5 @@
-//! The part of signing that profits from a richer CPU than the baseline.
+//! The parts of signing and hashing that profit from a richer CPU than the
+//! baseline.
 //!
 //! build.zig compiles copies of this file and those it imports with BMI2
 //! and with AVX-512 IFMA; `sign.zig` picks a copy at run time. They import
@@ -10,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const basemul = @import("basemul.zig");
+pub const crc = @import("crc.zig");
 pub const scalar = @import("scalar.zig");
 pub const sha512 = @import("sha512.zig");
 
@@ -28,26 +30,42 @@ pub fn sign(
     messages: []const []const u8,
     out: [][64]u8,
 ) bool {
+    if (messages.len > batch or messages.len != out.len) @panic("batch of the wrong size");
+    // A lone signature may run on a small stack: it gets small buffers.
+    return if (messages.len <= 1)
+        signUpTo(1, table, secret, prefix, public, messages, out)
+    else
+        signUpTo(batch, table, secret, prefix, public, messages, out);
+}
+
+noinline fn signUpTo(
+    comptime most: usize,
+    table: *align(64) const basemul.Table,
+    secret: *const u256,
+    prefix: *const [32]u8,
+    public: *const [32]u8,
+    messages: []const []const u8,
+    out: [][64]u8,
+) bool {
     const n = messages.len;
-    if (n > batch or n != out.len) @panic("batch of the wrong size");
     // Safe builds fill undefined memory, here 10 KiB a call. Every slice below
-    // is of the first n of `batch` elements.
+    // is of the first n of `most` elements.
     @setRuntimeSafety(builtin.mode == .debug);
-    var heads: [batch][64]u8 = undefined;
+    var heads: [most][64]u8 = undefined;
     for (heads[0..n]) |*head| head[0..32].* = prefix.*;
-    var nonces: [batch]u256 = undefined;
+    var nonces: [most]u256 = undefined;
     hashAll(32, heads[0..n], messages, nonces[0..n]);
     var zero = false;
     for (nonces[0..n]) |nonce| zero = zero or nonce == 0;
     if (zero) return false;
 
-    var points: [batch][32]u8 = undefined;
+    var points: [most][32]u8 = undefined;
     basemul.encodeMultiples(table, nonces[0..n], points[0..n]);
     for (heads[0..n], points[0..n]) |*head, *r| {
         head[0..32].* = r.*;
         head[32..].* = public.*;
     }
-    var challenges: [batch]u256 = undefined;
+    var challenges: [most]u256 = undefined;
     hashAll(64, heads[0..n], messages, challenges[0..n]);
     for (out, points[0..n], challenges[0..n], nonces[0..n]) |*signature, *r, challenge, nonce| {
         signature[0..32].* = r.*;

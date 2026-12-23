@@ -84,8 +84,8 @@ pub const Node = struct {
     store: *store.Store,
     queue: *queue.Queue,
     keypair: crypto.sign.Ed25519.KeyPair,
-    /// `keypair`, expanded for signing.
-    signer: signing.Key,
+    /// `keypair`, expanded for signing: use it through `key`.
+    signer: signing.Signer,
     member_id: [16]u8,
     now: *const fn (std.Io) i64,
     /// The control journal's genesis entry hash — the group identity (PRD
@@ -141,7 +141,7 @@ pub const Node = struct {
             .store = st,
             .queue = q,
             .keypair = keypair,
-            .signer = try signing.Key.init(keypair),
+            .signer = try .init(keypair),
             .member_id = chain.deriveMemberId(keypair.public_key.toBytes()),
             .now = options.now,
             .group_hash = @as([32]u8, @splat(0)),
@@ -373,6 +373,11 @@ pub const Node = struct {
         return en.id();
     }
 
+    /// The key to sign with, which is always `keypair`'s.
+    pub fn key(self: *Node) signing.Error!*const signing.Key {
+        return self.signer.of(&self.keypair);
+    }
+
     fn signData(
         self: *Node,
         journal_id: [16]u8,
@@ -382,7 +387,7 @@ pub const Node = struct {
     ) !entry.Entry {
         var en = self.unsealedData(journal_id, payload, ttl_ms, author_seq);
         en.payload_hash = entry.payloadHash(payload);
-        en.signature = (try entry.signWith(&self.signer, &en)).toBytes();
+        en.signature = (try entry.signWith(try self.key(), &en)).toBytes();
         return en;
     }
 
@@ -435,7 +440,7 @@ pub const Node = struct {
             if (payload.len > limit) return error.TooLarge;
             en.* = self.unsealedData(jid, payload, 0, try std.math.add(u64, first, i));
         }
-        try entry.sealMany(&self.signer, entries);
+        try entry.sealMany(try self.key(), entries);
         const records = try self.allocator.alloc(@import("segment.zig").Record, ids.len);
         defer self.allocator.free(records);
         var cursor = SlotCursor.from(fold);
@@ -580,7 +585,7 @@ pub const Node = struct {
         };
         en.payload = try self.allocator.dupe(u8, &buf);
         errdefer self.allocator.free(en.payload);
-        en.signature = (try entry.signWith(&self.signer, &en)).toBytes();
+        en.signature = (try entry.signWith(try self.key(), &en)).toBytes();
         const sl = try self.slotFor(fold, &en);
 
         // The removal set is computed against the checkpoint's own stamp —
@@ -732,7 +737,7 @@ pub const Node = struct {
             .leader = self.member_id,
             .signature = undefined,
         };
-        sl.signature = (try slot.signWith(&self.signer, &sl)).toBytes();
+        sl.signature = (try slot.signWith(try self.key(), &sl)).toBytes();
         return sl;
     }
 
@@ -758,7 +763,7 @@ pub const Node = struct {
             .signature = undefined,
             .payload = payload,
         };
-        en.signature = (try entry.signWith(&self.signer, &en)).toBytes();
+        en.signature = (try entry.signWith(try self.key(), &en)).toBytes();
         const sl = try self.slotFor(fold, &en);
         if (fold.is_control) {
             try fold.applyControl(&sl, &en);

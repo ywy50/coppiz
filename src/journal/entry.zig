@@ -182,12 +182,18 @@ pub fn signedRegion(header: *const [header_len]u8) []const u8 {
 /// Signs the header fields with the author's key. The signature itself is
 /// not part of the signed region, so the caller fills `entry.signature` from
 /// the result before encoding.
-pub fn sign(kp: crypto.sign.Ed25519.KeyPair, entry: *const Entry) !crypto.sign.Ed25519.Signature {
+pub fn sign(
+    kp: crypto.sign.Ed25519.KeyPair,
+    entry: *const Entry,
+) signing.Error!crypto.sign.Ed25519.Signature {
     return signWith(&try signing.Key.init(kp), entry);
 }
 
 /// `sign` for a key expanded once, for a caller that signs repeatedly.
-pub fn signWith(key: *const signing.Key, entry: *const Entry) !crypto.sign.Ed25519.Signature {
+pub fn signWith(
+    key: *const signing.Key,
+    entry: *const Entry,
+) signing.Error!crypto.sign.Ed25519.Signature {
     var header: [header_len]u8 = undefined;
     encodeHeader(entry, &header);
     return key.sign(signedRegion(&header));
@@ -195,7 +201,7 @@ pub fn signWith(key: *const signing.Key, entry: *const Entry) !crypto.sign.Ed255
 
 /// Fills in the payload hash and the signature of every entry, sharing work
 /// between them.
-pub fn sealMany(key: *const signing.Key, entries: []Entry) !void {
+pub fn sealMany(key: *const signing.Key, entries: []Entry) signing.Error!void {
     const batch = signing.Key.batch;
     var payloads: [batch][]const u8 = undefined;
     var hashes: [batch][32]u8 = undefined;

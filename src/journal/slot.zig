@@ -101,12 +101,18 @@ pub fn decode(bytes: *const [encoded_len]u8) Slot {
 /// Signs the slot's fields with the leader's key. The signature is not part
 /// of the signed region, so the caller fills `slot.signature` from the
 /// result before encoding.
-pub fn sign(kp: crypto.sign.Ed25519.KeyPair, slot: *const Slot) !crypto.sign.Ed25519.Signature {
+pub fn sign(
+    kp: crypto.sign.Ed25519.KeyPair,
+    slot: *const Slot,
+) signing.Error!crypto.sign.Ed25519.Signature {
     return signWith(&try signing.Key.init(kp), slot);
 }
 
 /// `sign` for a key expanded once, for a caller that signs repeatedly.
-pub fn signWith(key: *const signing.Key, slot: *const Slot) !crypto.sign.Ed25519.Signature {
+pub fn signWith(
+    key: *const signing.Key,
+    slot: *const Slot,
+) signing.Error!crypto.sign.Ed25519.Signature {
     var buf: [encoded_len]u8 = undefined;
     encode(slot, &buf);
     return key.sign(buf[0..signed_region_len]);

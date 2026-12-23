@@ -253,10 +253,21 @@ pub const batch = 64;
 /// out[i] = the encoding of [scalars[i]]B. Every scalar is below 2^253.
 pub fn encodeMultiples(table: *align(64) const Table, scalars: []const u256, out: [][32]u8) void {
     if (scalars.len > batch or scalars.len != out.len) @panic("batch of the wrong size");
+    // A lone signature may run on a small stack: it gets small buffers.
+    if (scalars.len <= 1) return encodeUpTo(1, table, scalars, out);
+    encodeUpTo(batch, table, scalars, out);
+}
+
+noinline fn encodeUpTo(
+    comptime most: usize,
+    table: *align(64) const Table,
+    scalars: []const u256,
+    out: [][32]u8,
+) void {
     // Outside Debug this also spares filling the unused part of the buffers.
     @setRuntimeSafety(checked);
-    var points: [batch]Point = undefined;
-    var before: [batch]Fe = undefined;
+    var points: [most]Point = undefined;
+    var before: [most]Fe = undefined;
     if (lanes.compiled) {
         lanes.multiplyAll(table, scalars, points[0..scalars.len]);
     } else {

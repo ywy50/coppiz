@@ -114,7 +114,8 @@ fn addKernels(
     // `Features` in src/crypto/cpu.zig checks for exactly these.
     const bmi2 = features(&.{ .bmi, .bmi2, .avx2 });
     var ifma = features(&.{
-        .avx512f, .avx512dq, .avx512cd, .avx512bw, .avx512vl, .avx512ifma, .avx512vbmi2,
+        .avx512f,    .avx512dq, .avx512cd, .avx512bw, .avx512vl, .avx512ifma, .avx512vbmi2,
+        .vpclmulqdq,
     });
     ifma.addFeatureSet(bmi2);
     const files = b.addWriteFiles();
@@ -122,7 +123,7 @@ fn addKernels(
         var query: std.Target.Query = .fromTarget(&target.result);
         query.cpu_features_add.addFeatureSet(extra);
         for ([_][]const u8{
-            "basemul.zig", "invert.zig", "lanes.zig", "scalar.zig", "sha512.zig",
+            "basemul.zig", "crc.zig", "invert.zig", "lanes.zig", "scalar.zig", "sha512.zig",
         }) |file| {
             const source = b.path(b.pathJoin(&.{ "src/crypto", file }));
             _ = files.addCopyFile(source, b.pathJoin(&.{ name, file }));
@@ -253,7 +254,7 @@ fn addChecks(
     const test_step = b.step("test", "Run unit tests and the lint gates");
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
     // The self-hosted backend of Debug builds cannot assemble the AVX-512
-    // kernel, so the signing tests also run as an optimized LLVM build.
+    // kernels, so the tests of src/crypto also run as an optimized LLVM build.
     const sign_mod = b.createModule(.{
         .root_source_file = b.path("src/crypto/sign.zig"),
         .target = target,

@@ -14,7 +14,8 @@ pub const Features = packed struct(u8) {
     crc32: bool = false,
     /// x86 BMI1, BMI2 and AVX2, with ymm state saved by the OS.
     bmi2: bool = false,
-    /// `bmi2` and AVX-512 F, DQ, BW, VL, IFMA and VBMI2, with zmm state saved.
+    /// `bmi2`, AVX-512 F, DQ, CD, BW, VL, IFMA and VBMI2, and VPCLMULQDQ, with
+    /// zmm state saved.
     ifma: bool = false,
     _: u3 = 0,
     probed: bool = true,
@@ -51,7 +52,8 @@ fn ask() Features {
                 found.bmi2 = hasAll(saved, &.{ 1, 2 }) and hasAll(one.ecx, &.{28}) and
                     hasAll(seven.ebx, &.{ 3, 5, 8 });
                 found.ifma = found.bmi2 and hasAll(saved, &.{ 5, 6, 7 }) and
-                    hasAll(seven.ebx, &.{ 16, 17, 21, 28, 30, 31 }) and hasAll(seven.ecx, &.{6});
+                    hasAll(seven.ebx, &.{ 16, 17, 21, 28, 30, 31 }) and
+                    hasAll(seven.ecx, &.{ 6, 10 });
             }
             return found;
         },

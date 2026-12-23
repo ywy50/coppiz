@@ -367,25 +367,23 @@ pub fn crc32(bytes: []const u8) u32 {
 /// earlier ones.
 pub fn crc32From(before: u32, bytes: []const u8) u32 {
     if (has_asm and (arch == .x86_64 or arch == .aarch64)) {
-        if (bytes.len >= 16 and features().crc32) return crc32Cpu(~before, bytes);
+        const found = features();
+        if (crc_wide.compiled and found.ifma and bytes.len >= 128)
+            return ~crc_wide.update(~before, bytes);
+        if (found.crc32 and bytes.len >= 16) return crc32Cpu(~before, bytes);
     }
     var crc: StdCrc32 = .{ .crc = ~before };
     crc.update(bytes);
     return crc.final();
 }
 
+/// The copy for 512-bit registers, which build.zig compiles for them.
+const crc_wide = if (arch == .x86_64) @import("kernel_ifma").crc else @import("crc.zig");
+const foldBy = @import("crc.zig").foldBy;
+
 const crc32Cpu = if (arch == .aarch64) crc32Arm else crc32Clmul;
 
 const V2 = @Vector(2, u64);
-
-/// `x^n mod P`, bit-reflected and shifted by one: the multiplier that moves
-/// a 64-bit half `n` bits along in a reflected carry-less fold.
-fn foldBy(comptime n: usize) u64 {
-    @setEvalBranchQuota(4 * n);
-    var r: u32 = 0x8000_0000;
-    for (0..n) |_| r = (r >> 1) ^ (r & 1) * 0xedb8_8320;
-    return @as(u64, r) << 1;
-}
 
 /// Folds 64 bytes a step, then 16, then reduces 128 bits to 32 (Gopal et
 /// al., "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ").
@@ -484,7 +482,12 @@ test "crc32 matches std at every length and alignment, on each path" {
         try testing.expectEqual(want, crc32(bytes));
         if (len >= 16 and features().crc32)
             try testing.expectEqual(want, crc32Cpu(0xffff_ffff, bytes));
-        try testing.expectEqual(want, crc32From(crc32(bytes[0 .. len / 3]), bytes[len / 3 ..]));
+        if (len >= 64 and crc_wide.compiled and features().ifma)
+            try testing.expectEqual(want, ~crc_wide.update(0xffff_ffff, bytes));
+        for ([_]usize{ len / 3, len -| 1, len -| 200 }) |split| {
+            const before = crc32(bytes[0..split]);
+            try testing.expectEqual(want, crc32From(before, bytes[split..]));
+        }
     };
     try testing.expectEqual(@as(u32, 0xcbf43926), crc32("123456789"));
 }

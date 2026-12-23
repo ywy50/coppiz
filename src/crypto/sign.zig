@@ -59,6 +59,10 @@ fn words(fe: Curve.Fe) [4]u64 {
     return out;
 }
 
+/// What `KeyPair.sign` may return.
+pub const Error = std.crypto.errors.IdentityElementError || std.crypto.errors.NonCanonicalError ||
+    std.crypto.errors.KeyMismatchError || std.crypto.errors.WeakPublicKeyError;
+
 /// A signing key with the parts every signature needs already derived.
 pub const Key = struct {
     public: [32]u8,
@@ -66,7 +70,7 @@ pub const Key = struct {
     prefix: [32]u8,
 
     /// Refuses, as `KeyPair.sign` does, a pair whose halves disagree.
-    pub fn init(pair: Ed25519.KeyPair) error{KeyMismatch}!Key {
+    pub fn init(pair: Ed25519.KeyPair) Error!Key {
         const public = pair.public_key.toBytes();
         if (!std.mem.eql(u8, &pair.secret_key.publicKeyBytes(), &public)) return error.KeyMismatch;
         const expanded = expand(pair.secret_key.seed());
@@ -78,7 +82,7 @@ pub const Key = struct {
     }
 
     /// The signature `KeyPair.sign(message, null)` returns.
-    pub fn sign(key: *const Key, message: []const u8) error{IdentityElement}!Ed25519.Signature {
+    pub fn sign(key: *const Key, message: []const u8) Error!Ed25519.Signature {
         var out: [1][64]u8 = undefined;
         try key.signMany(&.{message}, &out);
         return .fromBytes(out[0]);
@@ -92,7 +96,7 @@ pub const Key = struct {
         key: *const Key,
         messages: []const []const u8,
         out: [][64]u8,
-    ) error{IdentityElement}!void {
+    ) Error!void {
         const found = cpu.features();
         if (!switch (found.ifma) {
             true => run(kernel_ifma, key, messages, out),
@@ -101,6 +105,25 @@ pub const Key = struct {
             else
                 run(kernel, key, messages, out),
         }) return error.IdentityElement;
+    }
+};
+
+/// The expanded key of a pair that others may replace at any time.
+pub const Signer = struct {
+    pair: Ed25519.KeyPair,
+    key: Key,
+
+    pub fn init(pair: Ed25519.KeyPair) Error!Signer {
+        return .{ .pair = pair, .key = try .init(pair) };
+    }
+
+    /// The key of `pair`, expanded again only if it is not the pair of the
+    /// last call.
+    pub fn of(s: *Signer, pair: *const Ed25519.KeyPair) Error!*const Key {
+        const same = std.mem.eql(u8, &s.pair.secret_key.bytes, &pair.secret_key.bytes) and
+            std.mem.eql(u8, &s.pair.public_key.bytes, &pair.public_key.bytes);
+        if (!same) s.* = try .init(pair.*);
+        return &s.key;
     }
 };
 
@@ -155,6 +178,10 @@ fn expand(seed: [32]u8) [64]u8 {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test {
+    _ = @import("hash.zig"); // build.zig tests this file with LLVM, alone
+}
 
 /// Every copy of the kernel this CPU runs.
 fn testCopies() [3]bool {
@@ -215,6 +242,21 @@ test "key pairs are std's, and a wrong public half gets std's refusal" {
     mixed.public_key = pairFromSeed(@splat(2)).public_key;
     try testing.expectError(error.KeyMismatch, mixed.sign("", null));
     try testing.expectError(error.KeyMismatch, Key.init(mixed));
+
+    // A signer follows the pair it is given, and refuses what std refuses.
+    const pairs = [_]Ed25519.KeyPair{ pairFromSeed(@splat(3)), pairFromSeed(@splat(4)) };
+    var signer = try Signer.init(pairs[0]);
+    for ([_]usize{ 0, 0, 1, 0, 1, 1 }) |i| {
+        const want = try pairs[i].sign("message", null);
+        const got = try (try signer.of(&pairs[i])).sign("message");
+        try testing.expectEqual(want.toBytes(), got.toBytes());
+        try testing.expectError(error.KeyMismatch, signer.of(&mixed));
+    }
+}
+
+test "the error set of signing is std's" {
+    const std_set = @typeInfo(@TypeOf(Ed25519.KeyPair.sign)).@"fn".return_type.?;
+    try testing.expect(@typeInfo(std_set).error_union.error_set == Error);
 }
 
 test "signatures are std's, byte for byte, on every copy of the kernel" {
