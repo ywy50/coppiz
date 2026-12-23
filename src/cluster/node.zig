@@ -194,6 +194,8 @@ const Mailbox = struct {
     /// the loop touches these while it runs.
     taken: std.ArrayListUnmanaged(Event) = .empty,
     next: usize = 0,
+    /// Counts the batches taken.
+    batch: u64 = 0,
     /// When the next `.tick` is due on the monotonic clock, `never` while
     /// the loop is not running. Guarded by `mutex`. A tick takes the place
     /// in the queue that a timer thread posting at that instant would have
@@ -239,6 +241,7 @@ const Mailbox = struct {
         std.debug.assert(self.next == self.taken.items.len);
         self.taken.clearRetainingCapacity();
         self.next = 0;
+        self.batch += 1;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.tick_at != never) self.tickIfDue(monotonicMs(io));
@@ -362,6 +365,24 @@ const Origin = union(enum) {
     slot: u64,
     /// A backfill page.
     page: u64,
+};
+
+/// Signature checks done ahead of the fold, for data records that arrived
+/// together: a batch of signatures costs far less than as many single ones.
+/// A record the batch did not accept is checked again at its turn, which is
+/// what names the refusal, and its precedence over the fold's other rules.
+const Ahead = struct {
+    const max = 64;
+
+    ok: [max]bool = @splat(false),
+    /// What `ok` speaks of: the events from `first` up to `end` of one batch
+    /// taken from the mailbox.
+    batch: u64 = 0,
+    first: usize = 0,
+    end: usize = 0,
+    /// The control chain it was found under. Membership can change with the
+    /// chain, and with it whose signatures count.
+    control: [32]u8 = @splat(0),
 };
 
 /// An entry that is written, and whose sync and every message about it wait
@@ -570,6 +591,9 @@ pub const ClusterNode = struct {
     /// they are durable.
     queued: std.ArrayListUnmanaged(Staged) = .empty,
     queued_page: u64 = 0,
+    ahead: Ahead = .{},
+    /// Whether `ahead` vouches for the broadcast being handled.
+    slot_checked: bool = false,
 
     // -- lifecycle -----------------------------------------------------------
 
@@ -1060,6 +1084,8 @@ pub const ClusterNode = struct {
                 ) catch self.fatal(),
                 .frame => |f| {
                     defer self.allocator.free(f.body);
+                    self.slot_checked = self.checkedAhead(f);
+                    defer self.slot_checked = false;
                     // Operator refusals are acked inside the handler. Anything
                     // that still errors here isolates the peer, not the loop.
                     self.onFrame(f.conn_id, f.body) catch self.closeConn(f.conn_id);
@@ -1075,6 +1101,48 @@ pub const ClusterNode = struct {
                 },
             }
         }
+    }
+
+    /// Whether the signatures of a broadcast are known to hold. Checks those
+    /// of the ones waiting behind it as well.
+    fn checkedAhead(self: *ClusterNode, f: Frame) bool {
+        if (f.body.len < 2 or f.body[1] != @backingInt(message.Kind.slot)) return false;
+        const mb = &self.mailbox;
+        const at = mb.next - 1; // `f` is what `pop` returned last
+        const a = &self.ahead;
+        const control = &self.node.control.head_slot_hash;
+        if (a.batch != mb.batch or at >= a.end or !std.mem.eql(u8, &a.control, control)) {
+            a.* = .{ .batch = mb.batch, .first = at, .control = control.* };
+            a.end = @min(at + Ahead.max, mb.taken.items.len);
+            if (a.end - at < 2) return false; // one alone is no batch
+            var records: [Ahead.max]segment.Record = undefined;
+            var index: [Ahead.max]usize = undefined;
+            var n: usize = 0;
+            for (mb.taken.items[at..a.end], 0..) |ev, i| {
+                if (ev != .frame) continue;
+                records[n] = self.aheadRecord(ev.frame) orelse continue;
+                index[n] = i;
+                n += 1;
+            }
+            if (n < 2) return false;
+            var ok: [Ahead.max]bool = @splat(false);
+            chain.FoldState.verifyAhead(&self.node.control, records[0..n], ok[0..n]);
+            for (index[0..n], ok[0..n]) |i, good| a.ok[i] = good;
+        }
+        return a.ok[at - a.first];
+    }
+
+    /// The record in a member's broadcast that a data journal would fold.
+    fn aheadRecord(self: *ClusterNode, f: Frame) ?segment.Record {
+        if (f.body.len < slot_record_at) return null;
+        if (f.body[1] != @backingInt(message.Kind.slot)) return null;
+        if (f.body[2] != 0) return null; // re-slotted
+        const cs = self.conns.getPtr(f.conn_id) orelse return null;
+        if (cs.role != .member) return null;
+        const bytes = f.body[slot_record_at..];
+        const rec = segment.decodeRecord(bytes) catch return null;
+        const en = if (rec.entry) |*e| e else return null;
+        return if (rec.next_offset == bytes.len and en.kind == .data) rec else null;
     }
 
     /// Whether handling `ev` may leave a group open. Everything else reads or
@@ -2470,7 +2538,7 @@ pub const ClusterNode = struct {
         const sl = try self.node.slotFor(fold, en);
         const body = try self.slotFrame(&sl, en, false);
         errdefer self.allocator.free(body);
-        try self.applyStaged(en.journal, &sl, en, body[slot_record_at..]);
+        try self.applyStaged(en.journal, &sl, en, body[slot_record_at..], false);
         self.slots.appendAssumeCapacity(.{ .id = en.scopedId(), .origin = origin, .body = body });
     }
 
@@ -2512,13 +2580,16 @@ pub const ClusterNode = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
         record: []const u8,
+        checked: bool,
     ) !void {
         self.node.store.fsync = .batched;
+        self.node.checked = checked;
         const kept = self.node.keep_queued;
         self.node.keep_queued = true;
         defer {
             self.node.store.fsync = .every;
             self.node.keep_queued = kept;
+            self.node.checked = false;
         }
         try self.node.applyReplicated(journal_id, sl, en, false, record);
     }
@@ -3144,7 +3215,7 @@ pub const ClusterNode = struct {
             try self.slots.ensureUnusedCapacity(self.allocator, 1);
         } else _ = self.commit();
         const applied = if (staged)
-            self.applyStaged(jid, &m.sl, &en, m.record)
+            self.applyStaged(jid, &m.sl, &en, m.record, self.slot_checked)
         else
             self.node.applyReplicated(jid, &m.sl, &en, m.reslotted, m.record);
         applied catch |err| switch (err) {
@@ -3406,7 +3477,17 @@ pub const ClusterNode = struct {
             return self.mergePage(p, conn_id);
         }
         var off: usize = 0;
-        while (off < p.records.len) {
+        // The control chain is still while a data journal's page is folded.
+        const is_data = !std.mem.eql(u8, &p.journal_id, &self.node.control.journal_id);
+        var ok: [Ahead.max]bool = undefined;
+        var ahead: usize = Ahead.max;
+        while (off < p.records.len) : (ahead += 1) {
+            if (is_data and ahead == Ahead.max) {
+                ahead = 0;
+                ok = @splat(false);
+                self.checkRecords(p.records[off..], &ok);
+            }
+            const checked = is_data and ok[ahead];
             const rec = segment.decodeRecord(p.records[off..]) catch {
                 self.closeConn(conn_id);
                 return;
@@ -3485,7 +3566,7 @@ pub const ClusterNode = struct {
             const applied = if (staged) applied: {
                 self.slots.ensureUnusedCapacity(self.allocator, 1) catch |err|
                     break :applied err;
-                break :applied self.applyStaged(p.journal_id, &rec.slot, &e, raw);
+                break :applied self.applyStaged(p.journal_id, &rec.slot, &e, raw, checked);
             } else self.node.applyReplicated(p.journal_id, &rec.slot, &e, false, raw);
             applied catch {
                 self.closeConn(conn_id);
@@ -3556,6 +3637,18 @@ pub const ClusterNode = struct {
                 }
             }
         }
+    }
+
+    /// `Ahead` for the next records of a page.
+    fn checkRecords(self: *ClusterNode, bytes: []const u8, ok: *[Ahead.max]bool) void {
+        var records: [Ahead.max]segment.Record = undefined;
+        var n: usize = 0;
+        var off: usize = 0;
+        while (n < records.len and off < bytes.len) : (n += 1) {
+            records[n] = segment.decodeRecord(bytes[off..]) catch break;
+            off += records[n].next_offset;
+        }
+        if (n > 1) chain.FoldState.verifyAhead(&self.node.control, records[0..n], ok[0..n]);
     }
 
     /// Folds a slot-only (`retain = none` compacted) record from a sync
@@ -8607,6 +8700,93 @@ test "a group whose sync fails acks nothing and broadcasts nothing" {
         var msg = try message.decode(test_alloc, frame);
         defer msg.deinit(test_alloc);
         try std.testing.expectEqualStrings("failed", msg.ack.refusal);
+    }
+}
+
+/// Flips a bit of the entry's signature in an encoded record, under a CRC
+/// that is right again.
+fn forgeRecord(record: []u8) void {
+    const signature = std.mem.find(
+        u8,
+        record,
+        &(segment.decodeRecord(record) catch unreachable).entry.?.signature,
+    ).?;
+    record[signature + 40] ^= 1;
+    const crc = std.hash.Crc32.hash(record[segment.record_prefix_len..]);
+    std.mem.writeInt(u32, record[4..8], crc, .little);
+}
+
+test "records checked in a batch fold like records checked alone, and a forged one does not" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.unsynced.deinit(test_alloc);
+    var a: Leader = undefined;
+    try a.init(template.dir, io);
+    defer a.deinit();
+    const count = 150;
+    for (0..count) |i| {
+        const payload: [300]u8 = @splat(@truncate(i));
+        try a.cn.onAppend(1, .{ .journal = "main", .payload = payload[i..], .ttl_ms = 0 });
+    }
+    const broadcasts = a.wires[Leader.member].frames.items;
+    try std.testing.expectEqual(count, broadcasts.len);
+    try a.cn.onSyncReq(1, .{
+        .journal_id = a.jid,
+        .from = .{ .epoch = 1, .seq = 1 },
+        .max_bytes = 1 << 20,
+    });
+    const frames = a.wires[1].frames.items;
+    var sync = try message.decode(test_alloc, frames[frames.len - 1]);
+    defer sync.deinit(test_alloc);
+
+    // As a burst of broadcasts through the loop, and as a backfill page;
+    // whole, and with one forged record at each kind of place in a batch.
+    for ([_]bool{ true, false }) |live| {
+        for ([_]?usize{ null, 0, 1, 63, 64, 100, count - 1 }) |forged| {
+            var b: Leader = undefined;
+            try b.init(template.dir, io);
+            defer b.deinit();
+            SyncIo.syncs = 0;
+            if (live) {
+                for (broadcasts, 0..) |frame, i| {
+                    const body = try test_alloc.dupe(u8, frame);
+                    if (i == forged) forgeRecord(body[ClusterNode.slot_record_at..]);
+                    const f = Frame{ .conn_id = Leader.member, .body = body };
+                    try std.testing.expect(b.cn.mailbox.post(io, .{ .frame = f }));
+                }
+                try std.testing.expect(b.cn.mailbox.post(io, .stop));
+                try b.cn.loopMain();
+            } else {
+                b.cn.grouping = true;
+                const records = try test_alloc.dupe(u8, sync.sync_page.records);
+                defer test_alloc.free(records);
+                var off: usize = 0;
+                for (0..count) |i| {
+                    const len = (try segment.decodeRecord(records[off..])).next_offset;
+                    if (i == forged) forgeRecord(records[off..][0..len]);
+                    off += len;
+                }
+                try b.cn.onSyncPage(Leader.member, .{
+                    .journal_id = a.jid,
+                    .next = sync.sync_page.next,
+                    .records = records,
+                });
+                try std.testing.expectEqual(forged != null, b.cn.closing(Leader.member));
+            }
+            const kept = forged orelse count;
+            const head: slot.Position = .{ .epoch = 1, .seq = kept };
+            try std.testing.expectEqual(if (kept == 0) null else head, b.node.head(b.jid));
+            const want = try a.segment1();
+            defer test_alloc.free(want);
+            const got = try b.segment1();
+            defer test_alloc.free(got);
+            try std.testing.expect(std.mem.startsWith(u8, want, got));
+            if (forged == null) try std.testing.expectEqual(want.len, got.len);
+            // About eight of these records start in a page.
+            try std.testing.expect(SyncIo.syncs <= kept / 4 + 1);
+            try std.testing.expect(!SyncIo.gap);
+        }
     }
 }
 

@@ -496,6 +496,28 @@ pub const FoldState = struct {
         try self.applyDataChecked(cluster, sl, en, false, false);
     }
 
+    /// Sets ok[i] where both signatures and the payload hash of records[i]
+    /// hold, as `applyData` would find them under this control chain. The
+    /// others stay as they are.
+    pub fn verifyAhead(
+        cluster: *const FoldState,
+        records: []const segment.Record,
+        ok: []bool,
+    ) void {
+        verifyRange(cluster, records, ok);
+    }
+
+    /// `applyData` for a record that `verifyAhead` accepted under the same
+    /// control chain.
+    pub fn applyDataVerified(
+        self: *FoldState,
+        cluster: *const FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+    ) ApplyError!void {
+        try self.applyDataChecked(cluster, sl, en, false, true);
+    }
+
     /// The merge re-slot rule for data journals (PRD 0003 *Partition and
     /// merge*; OQ 33): `data` folds normally — the entries-table dedup makes
     /// a redelivered re-slot idempotent (OQ 11) — while journal-scoped

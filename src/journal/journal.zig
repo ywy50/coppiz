@@ -98,6 +98,9 @@ pub const Node = struct {
     /// `applyReplicated` leaves the queue alone: the caller syncs the store
     /// later and removes the entry after that.
     keep_queued: bool = false,
+    /// The data record `applyReplicated` is given has passed
+    /// `chain.FoldState.verifyAhead` under the control chain as it is now.
+    checked: bool = false,
 
     // -- open/close ---------------------------------------------------------
 
@@ -812,6 +815,8 @@ pub const Node = struct {
             const js = self.journals.get(journal_id) orelse return error.UnknownJournal;
             if (reslotted) {
                 try js.fold.applyDataReslotted(&self.control, sl, en);
+            } else if (self.checked) {
+                try js.fold.applyDataVerified(&self.control, sl, en);
             } else {
                 try js.fold.applyData(&self.control, sl, en);
             }
