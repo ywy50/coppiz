@@ -491,10 +491,11 @@ pub const ClusterNode = struct {
     /// requestSync is a silent no-op while the flag is set (bug
     /// 2026-08-30-sync-in-flight-stuck).
     sync_started_at_ms: u64 = 0,
-    /// Whether the last page a backfill applied was full, so that the loop
-    /// asks for the next one at once. The first and the last request of each
-    /// journal still wait for a tick.
-    page_was_full: bool = false,
+    /// Where the last page came from and what it was of, when it was full and
+    /// brought something: more lies behind it, and the loop asks for that at
+    /// once. The first and the last request of a journal's backfill still wait
+    /// for a tick.
+    more_behind: ?struct { conn_id: u64, journal_id: [16]u8 } = null,
     /// Whether this member is backfilling (never leader-eligible). Atomic
     /// because the suite's waits observe it from the test thread while the
     /// node loop writes it, and a plain `bool` made that a data race - UB,
@@ -1100,9 +1101,9 @@ pub const ClusterNode = struct {
                     // Operator refusals are acked inside the handler. Anything
                     // that still errors here isolates the peer, not the loop.
                     self.onFrame(f.conn_id, f.body) catch self.closeConn(f.conn_id);
-                    if (self.page_was_full) {
-                        self.page_was_full = false;
-                        self.driveBackfill() catch self.fatal();
+                    if (self.more_behind) |more| {
+                        self.more_behind = null;
+                        self.askForMore(more.conn_id, more.journal_id);
                     }
                 },
                 .peer_gone => |conn_id| self.onPeerGone(conn_id),
@@ -3593,6 +3594,16 @@ pub const ClusterNode = struct {
         try self.sendPage(conn_id, &page);
     }
 
+    /// Fetches what lies behind a full page. A member that is not backfilling
+    /// used to get one page per later broadcast, so one that had missed more
+    /// than a page stayed behind until enough had been written after it.
+    fn askForMore(self: *ClusterNode, conn_id: u64, journal_id: [16]u8) void {
+        if (self.isSyncing()) return self.driveBackfill() catch self.fatal();
+        if (self.merging_from != null) return;
+        const from = self.headFor(journal_id).next();
+        _ = self.requestSync(conn_id, journal_id, from) catch {};
+    }
+
     fn onSyncPage(self: *ClusterNode, conn_id: u64, p: message.SyncPage) !void {
         self.sync_in_flight = false;
         // Merge mode: the survivor is fetching the loser's branch to re-slot
@@ -3601,6 +3612,7 @@ pub const ClusterNode = struct {
             if (conn_id != mconn) return; // drop other peers' pages while merging
             return self.mergePage(p, conn_id);
         }
+        const before = self.headFor(p.journal_id);
         var off: usize = 0;
         // The control chain is still while a data journal's page is folded.
         const is_data = !std.mem.eql(u8, &p.journal_id, &self.node.control.journal_id);
@@ -3720,7 +3732,14 @@ pub const ClusterNode = struct {
             off += rec.next_offset;
         }
         if (!self.commit() or self.closing(conn_id)) return;
-        if (self.isSyncing()) {
+        const full = p.records.len >= provisional_page_bytes / 2;
+        if (!self.isSyncing()) {
+            const after = self.headFor(p.journal_id);
+            if (full and slot.Position.order(after, before) == .gt) self.more_behind = .{
+                .conn_id = conn_id,
+                .journal_id = p.journal_id,
+            };
+        } else {
             // Advance the cursor; a page that served nothing marks the
             // journal done.
             if (p.records.len > 0) {
@@ -3741,8 +3760,10 @@ pub const ClusterNode = struct {
                     }
                 }
                 try self.sync_cursors.put(self.allocator, p.journal_id, p.next);
-                // A page this full has more behind it.
-                self.page_was_full = p.records.len >= provisional_page_bytes / 2;
+                if (full) self.more_behind = .{
+                    .conn_id = conn_id,
+                    .journal_id = p.journal_id,
+                };
             } else {
                 _ = self.sync_cursors.remove(p.journal_id);
                 // The control chain is done: the fold now knows the data
@@ -9406,4 +9427,42 @@ test "a write whose sync fails stays queued though the ones before it are done" 
         }
     }.cb);
     try std.testing.expectEqual(1, seen);
+}
+
+test "a member that missed more than a page asks on until it has caught up" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var a: Leader = undefined;
+    try a.init(template.dir, tio);
+    defer a.deinit();
+    const payload: [900]u8 = @splat(0x61);
+    for (0..100) |_| {
+        try a.cn.onAppend(1, .{ .journal = "main", .payload = &payload, .ttl_ms = 0 });
+    }
+    var b: Leader = undefined;
+    try b.init(template.dir, tio);
+    defer b.deinit();
+    // One request, as a gap makes it; `a` answers whatever `b` asks.
+    try std.testing.expect(try b.cn.requestSync(Leader.member, b.jid, .{ .epoch = 1, .seq = 1 }));
+    const asked = &b.wires[Leader.member].frames;
+    const answered = &a.wires[1].frames;
+    var rounds: usize = 0;
+    while (rounds < asked.items.len) : (rounds += 1) {
+        var req = try message.decode(test_alloc, asked.items[rounds]);
+        defer req.deinit(test_alloc);
+        const n = answered.items.len;
+        try a.cn.onSyncReq(1, req.sync_req);
+        const f = Frame{
+            .conn_id = Leader.member,
+            .body = try test_alloc.dupe(u8, answered.items[n]),
+        };
+        try std.testing.expect(b.cn.mailbox.post(tio, .{ .frame = f }));
+        try std.testing.expect(b.cn.mailbox.post(tio, .stop));
+        try b.cn.loopMain();
+        try std.testing.expect(rounds < 10);
+    }
+    // 100 KB in pages of 64: the second is more than half full, so a third
+    // is asked for, and brings nothing.
+    try std.testing.expectEqual(a.node.head(a.jid), b.node.head(b.jid));
+    try std.testing.expect(rounds == 2 or rounds == 3);
 }
