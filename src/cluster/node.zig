@@ -9258,3 +9258,44 @@ test "a follower's writes that share the queue's sync lie in one page of it" {
     }.cb);
     try std.testing.expectEqual(101, next);
 }
+
+test "a write whose sync fails stays queued though the ones before it are done" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+    var n: Leader = undefined;
+    try n.init(template.dir, io);
+    defer n.deinit();
+    n.cn.grouping = true;
+    try n.cn.onAppend(1, .{ .journal = "main", .payload = "first", .ttl_ms = 0 });
+    // A stranger's entry is refused in between, which ends what came before.
+    var en = try n.cn.signedEntry(.data, n.jid, "stranger", 0);
+    en.author = @splat(0x77);
+    const bytes = try test_alloc.alloc(u8, entry.header_len + en.payload.len);
+    defer test_alloc.free(bytes);
+    try entry.encode(&en, bytes);
+    try n.cn.onForward(Leader.member, .{ .entry_bytes = bytes });
+    try n.cn.onAppend(2, .{ .journal = "main", .payload = "second", .ttl_ms = 0 });
+    try std.testing.expectEqual(3, n.cn.queued.items.len);
+
+    SyncIo.passing = 2; // the queue's and the first entry's
+    try std.testing.expect(!n.cn.commit());
+    SyncIo.passing = std.math.maxInt(usize);
+    try std.testing.expect(n.cn.closing(Leader.member));
+    for ([_]usize{ 1, 2 }, [_][]const u8{ "", "failed" }) |client, refusal| {
+        try std.testing.expectEqual(1, n.wires[client].frames.items.len);
+        var msg = try message.decode(test_alloc, n.wires[client].frames.items[0]);
+        defer msg.deinit(test_alloc);
+        try std.testing.expectEqualStrings(refusal, msg.ack.refusal);
+    }
+    try std.testing.expectEqual(1, n.wires[Leader.member].frames.items.len);
+    var seen: usize = 0;
+    try n.node.queue.scan(&seen, struct {
+        fn cb(c: *usize, left: *const entry.Entry) anyerror!void {
+            try std.testing.expectEqualStrings("second", left.payload);
+            c.* += 1;
+        }
+    }.cb);
+    try std.testing.expectEqual(1, seen);
+}
