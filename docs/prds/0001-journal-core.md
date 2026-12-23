@@ -353,6 +353,9 @@ time.
 (`storage.fsync = every | batched | never`; PRD 0004's layer rule); the
 default is `every` on the leader and `batched` on followers
 ([open question 14](../research/0003-fsync-default-measurement.md)).
+Under `every`, a serving node syncs entries that are waiting together once,
+as long as all of them start in one 4 KiB page of the file. Nobody hears of
+any of them - no ack, no broadcast, no forward - before that sync returns.
 
 **Multiple journals per cluster.** A cluster holds many journals; each has its
 own id, name, chain, and PRD 0002 settings ("schema"). Membership and
