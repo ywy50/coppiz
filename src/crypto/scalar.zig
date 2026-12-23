@@ -14,6 +14,15 @@ pub inline fn limbs(v: u256) [4]u64 {
     return .{ @truncate(v), @truncate(v >> 64), @truncate(v >> 128), @truncate(v >> 192) };
 }
 
+/// `x`, which the compiler then knows nothing about: it cannot see that a mask
+/// is all or nothing and trade the arithmetic for a branch.
+pub inline fn barrier(x: anytype) @TypeOf(x) {
+    return asm (""
+        : [out] "=r" (-> @TypeOf(x)),
+        : [_] "0" (x),
+    );
+}
+
 inline fn number(w: [4]u64) u256 {
     return w[0] | @as(u256, w[1]) << 64 | @as(u256, w[2]) << 128 | @as(u256, w[3]) << 192;
 }
@@ -54,8 +63,13 @@ pub inline fn reduce(x: [8]u64) u256 {
     const q: u64 = @truncate(v >> 252);
     const qc = product(1, 2, .{q}, c);
     const r = (v & low252) -% number(qc ++ [1]u64{0});
-    const borrowed = 0 -% @as(u256, @truncate(r >> 255));
-    return r +% (order & borrowed);
+    const borrowed = barrier(0 -% @as(u64, @truncate(r >> 255)));
+    return r +% number(.{
+        limbs(order)[0] & borrowed,
+        limbs(order)[1] & borrowed,
+        0,
+        limbs(order)[3] & borrowed,
+    });
 }
 
 /// (a * b + d) mod L for a and d below 2^255 and any b.

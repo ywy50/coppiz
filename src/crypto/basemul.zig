@@ -21,7 +21,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const limbs = @import("scalar.zig").limbs;
+const invert = @import("invert.zig").invert;
+const scalar = @import("scalar.zig");
 
 const checked = builtin.mode == .debug;
 /// Whether this copy of the file uses the eight-lane route. The self-hosted
@@ -109,28 +110,6 @@ inline fn sq(a: Fe) Fe {
     });
 }
 
-fn sqn(a: Fe, n: usize) Fe {
-    var r = a;
-    for (0..n) |_| r = sq(r);
-    return r;
-}
-
-/// a^(p-2), so 1/a.
-fn invert(a: Fe) Fe {
-    const a2 = sq(a);
-    const a9 = mul(sqn(a2, 2), a);
-    const a11 = mul(a9, a2);
-    const e5 = mul(sq(a11), a9); // a^(2^5 - 1), and so on below
-    const e10 = mul(sqn(e5, 5), e5);
-    const e20 = mul(sqn(e10, 10), e10);
-    const e40 = mul(sqn(e20, 20), e20);
-    const e50 = mul(sqn(e40, 10), e10);
-    const e100 = mul(sqn(e50, 50), e50);
-    const e200 = mul(sqn(e100, 100), e100);
-    const e250 = mul(sqn(e200, 50), e50);
-    return mul(sqn(e250, 5), a11);
-}
-
 /// The encoding below p, as little-endian words, without a branch.
 inline fn pack(a: Fe) [4]u64 {
     @setRuntimeSafety(checked);
@@ -202,7 +181,7 @@ inline fn digits(s: u256) [2 * rows]u8 {
         for (0..2 * rows - 1) |i| all += half << (window * i);
         break :bias all;
     };
-    const w = limbs(s +% bias);
+    const w = scalar.limbs(s +% bias);
     var out: [2 * rows]u8 = undefined;
     inline for (out[0 .. 2 * rows - 1], 0..) |*digit, i| {
         const low = window * i / 64;
@@ -228,14 +207,14 @@ const Affine = struct { minus: Fe, plus: Fe, t2d: Fe };
 inline fn select(row: *const [half]Entry, biased: u8) Affine {
     @setRuntimeSafety(checked);
     const negative = (@as(u64, biased) ^ half) >> (window - 1);
-    const flip = 0 -% negative;
+    const flip = scalar.barrier(0 -% negative);
     const magnitude = ((@as(u64, biased) -% half) ^ flip) +% negative;
 
     const Third = @Vector(4, u64);
     var kept: [3]Third = @splat(@splat(0));
     for (row, 1..) |*e, multiple| {
         // All ones when the numbers match: only then does 0 - 1 borrow.
-        const mask: Third = @splat(0 -% (((magnitude ^ multiple) -% 1) >> 63));
+        const mask: Third = @splat(scalar.barrier(0 -% (((magnitude ^ multiple) -% 1) >> 63)));
         inline for (&kept, 0..) |*k, i| k.* |= mask & @as(Third, e[4 * i ..][0..4].*);
     }
     const e: Entry = @bitCast(kept);
@@ -546,8 +525,8 @@ fn multiplyLanes(table: *align(64) const Table, s: u256) Point {
 // Encodings
 // ---------------------------------------------------------------------------
 
-/// Scalars one call takes. They share one inversion, about half the cost of
-/// a lone multiplication.
+/// Scalars one call takes. They share one inversion, about a third of the
+/// cost of a lone multiplication.
 pub const batch = 64;
 
 /// out[i] = the encoding of [scalars[i]]B. Every scalar is below 2^253.
@@ -563,7 +542,7 @@ pub fn encodeMultiples(table: *align(64) const Table, scalars: []const u256, out
         partial.* = product;
         product = mul(product, p.z);
     }
-    var inverse = invert(product);
+    var inverse = unpack(invert(pack(product)));
     var i = scalars.len;
     while (i > 0) {
         i -= 1;

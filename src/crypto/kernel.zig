@@ -1,11 +1,11 @@
 //! The part of signing that profits from a richer CPU than the baseline.
 //!
-//! build.zig compiles copies of this file and the three it imports with BMI2
+//! build.zig compiles copies of this file and those it imports with BMI2
 //! and with AVX-512 IFMA; `sign.zig` picks a copy at run time. They import
 //! nothing else of the project, and only arrays and slices of plain integers
 //! cross the boundary, since each copy has types of its own.
 //!
-//! Constant time throughout: see `basemul.zig`, `sha512.zig`, `scalar.zig`.
+//! Constant time throughout; each of those files says how.
 
 const std = @import("std");
 const builtin = @import("builtin");

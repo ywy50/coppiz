@@ -78,6 +78,7 @@ test "all public declarations analyze" {
     std.testing.refAllDecls(@import("crypto/hash.zig"));
     std.testing.refAllDecls(@import("crypto/kernel.zig"));
     std.testing.refAllDecls(@import("crypto/basemul.zig"));
+    std.testing.refAllDecls(@import("crypto/invert.zig"));
     std.testing.refAllDecls(@import("crypto/scalar.zig"));
     std.testing.refAllDecls(@import("crypto/sha512.zig"));
     std.testing.refAllDecls(@import("crypto/sign.zig"));
