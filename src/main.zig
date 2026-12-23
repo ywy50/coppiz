@@ -26,6 +26,7 @@
 //!   coppiz admit --dir DIR --member HEXID
 
 const std = @import("std");
+const builtin = @import("builtin");
 const coppiz = @import("coppiz");
 const journal = coppiz.journal;
 const config = coppiz.config;
@@ -36,27 +37,85 @@ const schema = coppiz.schema;
 const settings_fold = coppiz.settings_fold;
 const validate = coppiz.validate;
 
-pub fn main(init: std.process.Init) !void {
-    const gpa = init.gpa;
-    const io = init.io;
+/// `main` attaches both itself once it knows a command will do real work, so
+/// that a discovery probe (`--version`, `--capabilities`) skips the setup.
+pub const std_options: std.Options = .{
+    .enable_segfault_handler = false,
+    .signal_stack_size = null,
+};
 
-    var argv = std.ArrayListUnmanaged([]const u8).empty;
-    defer argv.deinit(gpa);
-    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
+const debug_mode = builtin.mode == .debug;
+var safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+
+// Static, so an untouched buffer costs no page: a stack array would be filled
+// with 0xaa in safe builds.
+var signal_stack: [1 << 18]u8 = undefined;
+
+fn attachCrashHandler() void {
+    if (!std.debug.default_enable_segfault_handler) return;
+    if (std.posix.Sigaction != void) std.posix.sigaltstack(&.{
+        .sp = &signal_stack,
+        .flags = 0,
+        .size = signal_stack.len,
+    }, null) catch {};
+    std.debug.attachSegfaultHandler();
+}
+
+/// Ends a command that succeeded and has flushed its output. The kernel
+/// frees memory, closes files and drops locks faster than the deferred
+/// cleanup does, so only debug builds run it, to keep detecting leaks.
+fn finish() void {
+    if (!debug_mode) std.process.exit(0);
+}
+
+// Takes the minimal form because `std.process.Init` copies the environment
+// and queries the CPU set before `main` can see which command was asked for.
+pub fn main(init: std.process.Init.Minimal) !void {
+    const gpa = safe_allocator.allocator();
+    defer if (debug_mode) {
+        _ = safe_allocator.deinit();
+    };
+    var args = try std.process.Args.Iterator.initAllocator(init.args, gpa);
     defer args.deinit();
-    while (args.next()) |a| try argv.append(gpa, a);
+    _ = args.next();
+    const first = args.next();
+    if (first) |cmd| if (try discover(cmd)) return finish();
 
-    if (argv.items.len < 2) {
+    attachCrashHandler();
+    var threaded: std.Io.Threaded = .init(gpa, .{
+        .argv0 = .init(init.args),
+        .environ = init.environ,
+    });
+    defer if (debug_mode) threaded.deinit();
+    const io = threaded.io();
+
+    const cmd = first orelse {
         var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
         try printUsage(&stderr_writer.interface);
         return error.MissingCommand;
-    }
-    const cmd = argv.items[1];
-    // Discovery must never acquire a journal lock or perform a trial write.
+    };
+    var argv = std.ArrayListUnmanaged([]const u8).empty;
+    defer argv.deinit(gpa);
+    while (args.next()) |a| try argv.append(gpa, a);
+    try dispatch(gpa, io, cmd, argv.items);
+    finish();
+}
+
+/// Answers `--help`, `--version` and `--capabilities`; false for any other
+/// command. Discovery must never acquire a journal lock or perform a trial
+/// write.
+fn discover(cmd: []const u8) !bool {
     const help = std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h") or
         std.mem.eql(u8, cmd, "help");
     const version = std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "version");
     if (help or version or std.mem.eql(u8, cmd, "--capabilities")) {
+        // A closed pipe is a reported write error, not a silent death.
+        if (std.posix.Sigaction != void) std.posix.sigaction(.PIPE, &.{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        }, null);
+        const io = std.Io.Threaded.global_single_threaded.io();
         var buf: [2048]u8 = undefined;
         var out = std.Io.File.stdout().writerStreaming(io, &buf);
         if (help) {
@@ -85,11 +144,20 @@ pub fn main(init: std.process.Init) !void {
             }, .{}, &out.interface);
             try out.interface.writeByte('\n');
         }
-        return out.interface.flush();
+        try out.interface.flush();
+        return true;
     }
-    if (std.mem.eql(u8, cmd, "init")) return cmdInit(gpa, io, argv.items[2..]);
-    if (std.mem.eql(u8, cmd, "serve")) return cmdServe(gpa, io, argv.items[2..]);
-    const args_tail = argv.items[2..];
+    return false;
+}
+
+fn dispatch(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cmd: []const u8,
+    args_tail: []const []const u8,
+) !void {
+    if (std.mem.eql(u8, cmd, "init")) return cmdInit(gpa, io, args_tail);
+    if (std.mem.eql(u8, cmd, "serve")) return cmdServe(gpa, io, args_tail);
     if (std.mem.eql(u8, cmd, "follow")) return cmdRead(gpa, io, args_tail, true);
     if (std.mem.eql(u8, cmd, "read")) return cmdRead(gpa, io, args_tail, false);
     if (std.mem.eql(u8, cmd, "append-batch")) return cmdAppendBatch(gpa, io, args_tail);
@@ -98,12 +166,12 @@ pub fn main(init: std.process.Init) !void {
     const guard = if (getArg(args_tail, "--dir")) |path| try cliLock(io, path) else null;
     defer if (guard) |file| file.close(io);
     if (std.mem.eql(u8, cmd, "mark-stale")) return cmdMarkStale(gpa, io, args_tail);
-    if (std.mem.eql(u8, cmd, "head")) return cmdHead(gpa, io, argv.items[2..]);
-    if (std.mem.eql(u8, cmd, "status")) return cmdStatus(gpa, io, argv.items[2..]);
-    if (std.mem.eql(u8, cmd, "members")) return cmdMembers(gpa, io, argv.items[2..]);
-    if (std.mem.eql(u8, cmd, "doctor")) return cmdDoctor(gpa, io, argv.items[2..]);
-    if (std.mem.eql(u8, cmd, "settings")) return cmdSettings(gpa, io, argv.items[2..]);
-    if (std.mem.eql(u8, cmd, "admit")) return cmdAdmit(gpa, io, argv.items[2..]);
+    if (std.mem.eql(u8, cmd, "head")) return cmdHead(gpa, io, args_tail);
+    if (std.mem.eql(u8, cmd, "status")) return cmdStatus(gpa, io, args_tail);
+    if (std.mem.eql(u8, cmd, "members")) return cmdMembers(gpa, io, args_tail);
+    if (std.mem.eql(u8, cmd, "doctor")) return cmdDoctor(gpa, io, args_tail);
+    if (std.mem.eql(u8, cmd, "settings")) return cmdSettings(gpa, io, args_tail);
+    if (std.mem.eql(u8, cmd, "admit")) return cmdAdmit(gpa, io, args_tail);
     var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
     try printUsage(&stderr_writer.interface);
     return error.UnknownCommand;
@@ -454,6 +522,7 @@ fn cmdAppend(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
     if (ttl != 0 and std.mem.eql(u8, enforce, "off")) return error.TtlDisabled;
     const id = try node.append(jid, payload, ttl);
     try writeAck(io, id);
+    finish();
 }
 
 fn writeAck(io: std.Io, id: entry.Id) !void {
@@ -569,7 +638,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     while (true) {
         var prefix: [4]u8 = undefined;
         const n = try input.interface.readSliceShort(&prefix);
-        if (n == 0) return;
+        if (n == 0) return finish();
         if (n != prefix.len) return error.TruncatedBatchHeader;
         const len = std.mem.readInt(u32, &prefix, .big);
         if (checkpoint and len == 0xfffffffd) {
@@ -1058,6 +1127,7 @@ fn cmdMarkStale(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !v
     defer node.deinit();
     const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
     try node.markStale(jid, target);
+    finish();
 }
 
 fn cmdHead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
@@ -1079,6 +1149,7 @@ fn cmdHead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     var out_writer = std.Io.File.stdout().writerStreaming(io, &stderr_buf);
     try out_writer.interface.writeAll(text);
     try out_writer.interface.flush();
+    finish();
 }
 
 fn headViaWire(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) !void {
@@ -1113,7 +1184,8 @@ fn cmdStatus(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
             const epoch = node.control.epoch orelse return error.NoEpoch;
             var out = std.Io.File.stdout().writerStreaming(io, &stderr_buf);
             try out.interface.print("epoch {d}\nleader {x}\n", .{ epoch.number, epoch.leader });
-            return out.interface.flush();
+            try out.interface.flush();
+            return finish();
         }
     }
     var session = try wireHello(gpa, io, dir);
@@ -1151,6 +1223,7 @@ fn cmdMembers(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !voi
         try printMember(writer, m.id, m.seniority, m.address, leader_id);
     }
     try writer.flush();
+    finish();
 }
 
 fn membersViaWire(
@@ -1305,6 +1378,8 @@ fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
         try doc.warn("listen {s} configured but no node is serving", .{l});
     }
     if (doc.failed) return error.DoctorFailed;
+    stdout_writer.interface.flush() catch {};
+    finish();
 }
 
 /// The `[genesis]` half of `doctor` (PRD 0004 *Bootstrap*): the founder's
@@ -1404,7 +1479,8 @@ fn cmdSettingsSet(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         if (local) |node| {
             defer node.deinit();
             const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
-            return node.changeSettings(jid, &change);
+            try node.changeSettings(jid, &change);
+            return finish();
         }
     }
     const changes_len = settings_fold.changesLen(&change);
@@ -1476,7 +1552,7 @@ fn cmdAdmit(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void 
         );
         // A join authored by any member folds; slotting requires the leader.
         try node.appendControl(.join, payload, &node.control);
-        return;
+        return finish();
     }
     return error.NoPendingAdmissions;
 }
