@@ -274,28 +274,23 @@ pub const Node = struct {
     }
 
     /// Replays `journal_id` into `fold`, stopping after the last slot at or
-    /// before `at`. `Store.scan` has no early exit, so the stop is a sentinel
-    /// error raised from the callback and swallowed here; every other error
-    /// propagates.
+    /// before `at`. Neither replay has an early exit, so the stop is a
+    /// sentinel error swallowed here; every other error propagates.
     fn foldThrough(
         self: *Node,
         fold: *chain.FoldState,
         journal_id: [16]u8,
         at: slot.Position,
     ) !void {
-        const Ctx = struct { node: *Node, fold: *chain.FoldState, at: slot.Position };
-        var ctx = Ctx{ .node = self, .fold = fold, .at = at };
-        self.store.scan(journal_id, &ctx, struct {
+        const Ctx = struct { fold: *chain.FoldState, at: slot.Position };
+        var ctx = Ctx{ .fold = fold, .at = at };
+        const result = if (fold.is_control) self.store.scan(journal_id, &ctx, struct {
             fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-                const pos = slot.Position{ .epoch = sl.epoch, .seq = sl.seq };
-                if (pos.order(c.at) == .gt) return error.ScanPastPosition;
-                const e = en orelse return c.fold.advanceHead(sl);
-                if (c.fold.is_control) return c.fold.applyControl(sl, e);
-                if (c.node.control.epoch == null or
-                    sl.epoch > c.node.control.epoch.?.number) return;
-                try c.fold.applyData(&c.node.control, sl, e);
+                if (sl.position().order(c.at) == .gt) return error.ScanPastPosition;
+                try c.fold.applyControl(sl, en orelse return c.fold.advanceHead(sl));
             }
-        }.cb) catch |err| switch (err) {
+        }.cb) else self.store.replayChunks(fold, &self.control, 1 << 20, at);
+        result catch |err| switch (err) {
             error.ScanPastPosition => {},
             else => return err,
         };
@@ -2487,8 +2482,17 @@ test "a replay in chunks folds and refuses like a scan of whole segments" {
         for ([_]u32{ 8, 500, 3000, 1 << 20 }) |chunk| {
             var fold = try chain.FoldState.init(test_alloc, false, jid);
             defer fold.deinit();
-            const got = node.store.replayChunks(&fold, &node.control, chunk);
+            const got = node.store.replayChunks(&fold, &node.control, chunk, null);
             try std.testing.expectEqual(@as(anyerror!void, want), @as(anyerror!void, got));
+            // Ending early hides what is behind the end, and nothing else.
+            var part = try chain.FoldState.init(test_alloc, false, jid);
+            defer part.deinit();
+            const until = slot.Position{ .epoch = 1, .seq = 3 };
+            const early = node.store.replayChunks(&part, &node.control, chunk, until);
+            if ((serial.fold.head orelse slot.Position{ .epoch = 1, .seq = 0 }).seq > 3) {
+                try std.testing.expectError(error.ScanPastPosition, early);
+                try std.testing.expectEqual(until, part.head);
+            } else try std.testing.expectEqual(@as(anyerror!void, want), @as(anyerror!void, early));
             try std.testing.expectEqual(serial.fold.head, fold.head);
             try std.testing.expectEqual(
                 try serial.fold.hash(test_alloc),

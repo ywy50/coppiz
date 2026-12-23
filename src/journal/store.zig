@@ -458,19 +458,21 @@ pub const Store = struct {
         fold: *chain.FoldState,
         control: *const chain.FoldState,
     ) !void {
-        return self.replayChunks(fold, control, 1 << 20);
+        return self.replayChunks(fold, control, 1 << 20, null);
     }
 
     /// `replayData` with a choice of chunk, which holds at least the length
-    /// prefix of a record.
+    /// prefix of a record, and of an end: see `Replay.until`.
     pub fn replayChunks(
         self: *const Store,
         fold: *chain.FoldState,
         control: *const chain.FoldState,
         chunk: u32,
+        until: ?slot.Position,
     ) !void {
         const jd = self.journals.get(fold.journal_id) orelse return error.UnknownJournal;
-        const count = jd.index.count();
+        const all = jd.index.count();
+        const count: u32 = if (until) |end| @intCast(@min(all, end.seq)) else all;
         try fold.entries.ensureUnusedCapacity(count);
         var own: chain.Workers = .{ .allocator = self.allocator };
         defer own.deinit();
@@ -478,6 +480,7 @@ pub const Store = struct {
         defer for (bufs) |buf| self.allocator.free(buf);
         var replay = try chain.Replay.init(fold, control, .reopen, &own, count);
         defer replay.deinit();
+        replay.until = until;
         var marks: [2]u32 = @splat(replay.fed());
         var turn: usize = 0;
         for (jd.segments.items) |seg| {

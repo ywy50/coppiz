@@ -1594,6 +1594,9 @@ pub const Replay = struct {
     cluster: *const FoldState,
     mode: FoldState.Mode,
     workers: *Workers,
+    /// The first record past this position ends the replay with
+    /// `ScanPastPosition`.
+    until: ?slot.Position = null,
 
     /// `own` serves when the fold shares no workers. `records` may be an
     /// estimate; it only decides how many threads are worth starting.
@@ -1691,6 +1694,9 @@ pub const Replay = struct {
         const grain = w.at(w.folded);
         w.wait(grain);
         for (grain.records, grain.facts[0..grain.records.len]) |*rec, *facts| {
+            if (self.until) |until| {
+                if (rec.slot.position().order(until) == .gt) return error.ScanPastPosition;
+            }
             try self.fold.applyRecord(self.cluster, rec, facts, self.mode);
         }
         if (grain.err) |err| return err;
