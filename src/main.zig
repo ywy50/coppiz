@@ -557,7 +557,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
                 try tail.start(node, resume_file);
                 last = tail.last;
             } else {
-                try node.readRange(jid, null, null, true, true, &records, Records.emit);
+                try node.streamRange(jid, null, true, true, &records, Records.emit);
             }
             // Every read frame contains at least a position, even for an
             // empty payload. Zero unambiguously ends the history.
@@ -1027,7 +1027,7 @@ const Records = struct {
         defer node.deinit();
         self.writer.buffer = &stdout_buf;
         const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
-        try node.readRange(jid, self.next, null, stale, expired, self, emit);
+        try node.streamRange(jid, self.next, stale, expired, self, emit);
     }
 
     /// The longest head of a record: position, id and kind.

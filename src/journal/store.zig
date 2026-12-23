@@ -66,10 +66,7 @@ pub const OpenError = error{
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// A walk reads this much first, then twice as much each time up to its whole
-/// buffer: a host that asks for one record after the other pays for little
-/// more than that record, and a long walk soon reads in large pieces.
-const first_read = 16 * 1024;
+/// The window of `streamFrom`.
 const walk_len = 256 * 1024;
 
 /// Bytes about to be overwritten by a file read. `alloc` would first fill
@@ -455,25 +452,14 @@ pub const Store = struct {
         const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
         const where = jd.index.get(position) orelse return null;
         const seg = jd.segments.items[where.segment];
-        // One read covers any record that fits it. Only a longer record, or
-        // a caller's buffer too short for a length prefix, needs a second.
-        var small: [segment.record_prefix_len]u8 = undefined;
-        const left = segment.header_len + seg.records_len - where.offset;
-        const first = if (buf.len < small.len)
-            small[0..]
-        else
-            buf[0..@intCast(@min(buf.len, first_read, left))];
-        const n = try seg.file.readPositionalAll(self.io, first, where.offset);
-        if (n < segment.record_prefix_len) return error.Truncated;
-        const body_len = std.mem.readInt(u32, first[0..4], .little);
+        var prefix: [segment.record_prefix_len]u8 = undefined;
+        const n = try seg.file.readPositionalAll(self.io, &prefix, where.offset);
+        if (n != prefix.len) return error.Truncated;
+        const body_len = std.mem.readInt(u32, prefix[0..4], .little);
         const total = @as(usize, body_len) + segment.record_prefix_len;
         if (buf.len < total) return error.BufferTooSmall;
-        if (n < total) {
-            const rest = buf[n..total];
-            if (n != first.len or
-                try seg.file.readPositionalAll(self.io, rest, where.offset + n) != rest.len)
-                return error.Truncated;
-        }
+        const m = try seg.file.readPositionalAll(self.io, buf[0..total], where.offset);
+        if (m != total) return error.Truncated;
         // The position is indexed, so the record was intact at open; a
         // record that no longer decodes is corruption, not absence.
         return segment.decodeRecord(buf[0..total]) catch return error.Corrupt;
@@ -503,7 +489,16 @@ pub const Store = struct {
         comptime on_record: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
     ) !void {
         const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
-        for (jd.segments.items) |seg| try self.scanSegment(&seg, 0, ctx, on_record);
+        for (jd.segments.items) |seg| {
+            const records = try self.readRecordRegion(&seg, 0, seg.records_len);
+            defer self.allocator.free(records);
+            var off: usize = 0;
+            while (off < records.len) {
+                const rec = try segment.decodeRecord(records[off..]);
+                try on_record(ctx, &rec.slot, if (rec.entry) |*en| en else null);
+                off += rec.next_offset;
+            }
+        }
     }
 
     /// Iterates from `from` when it names an indexed record. A sync cursor
@@ -524,30 +519,51 @@ pub const Store = struct {
                 start.offset - segment.header_len
             else
                 0;
-            try self.scanSegment(&seg, offset, ctx, on_record);
+            const records = try self.readRecordRegion(&seg, offset, seg.records_len - offset);
+            defer self.allocator.free(records);
+            var off: usize = 0;
+            while (off < records.len) {
+                const rec = try segment.decodeRecord(records[off..]);
+                try on_record(ctx, &rec.slot, if (rec.entry) |*en| en else null);
+                off += rec.next_offset;
+            }
         }
     }
 
-    /// Hands out one segment's records from `offset` through a bounded
-    /// window. A caller that stops early pays for what it saw, not for the
-    /// rest of a 64 MiB segment, and a full walk holds one window, or one
-    /// record when that is larger. The payload a callback sees is valid
-    /// until that callback returns.
-    fn scanSegment(
+    /// `scanFrom` for a caller that is done with a payload when `on_record`
+    /// returns: it holds one bounded window, or one record when that is
+    /// larger, instead of a segment of up to 64 MiB.
+    pub fn streamFrom(
+        self: *const Store,
+        journal_id: [16]u8,
+        from: slot.Position,
+        ctx: anytype,
+        comptime on_record: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
+    ) !void {
+        const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        const start: IndexEntry = jd.index.get(from) orelse
+            .{ .segment = 0, .offset = segment.header_len };
+        for (jd.segments.items[start.segment..], start.segment..) |seg, i| {
+            const offset = if (i == start.segment) start.offset else segment.header_len;
+            try self.streamSegment(&seg, offset, ctx, on_record);
+        }
+    }
+
+    fn streamSegment(
         self: *const Store,
         seg: *const Segment,
         offset: u64,
         ctx: anytype,
         comptime on_record: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
     ) !void {
-        var pos = segment.header_len + offset;
+        var pos = offset;
         const end = segment.header_len + seg.records_len;
         if (pos == end) return;
-        // A file shorter than its index refuses before its first record.
-        if (end - pos > first_read and try seg.file.length(self.io) < end) return error.Truncated;
         var buf = try rawBytes(self.allocator, @min(walk_len, end - pos));
         defer self.allocator.rawFree(buf, .@"1", @returnAddress());
-        var chunk: usize = first_read;
+        // Every byte has to be readable before the first record is handed
+        // out, as when the segment is held whole.
+        if (end - pos > buf.len) try self.readThrough(seg.file, buf, pos, end);
         var off: usize = 0; // buf[off..have] is read but not decoded
         var have: usize = 0;
         while (off != have or pos != end) {
@@ -568,18 +584,33 @@ pub const Store = struct {
                 } else @memmove(buf[0..tail.len], tail);
                 have = tail.len;
                 off = 0;
-                const want = @max(chunk, need - have);
-                const n: usize = @intCast(@min(want, buf.len - have, end - pos));
-                if (try seg.file.readPositionalAll(self.io, buf[have..][0..n], pos) != n)
+                const fresh = buf[have..][0..@intCast(@min(buf.len - have, end - pos))];
+                if (try seg.file.readPositionalAll(self.io, fresh, pos) != fresh.len)
                     return error.Truncated;
-                have += n;
-                pos += n;
-                chunk = @min(walk_len, 2 * chunk);
+                have += fresh.len;
+                pos += fresh.len;
                 continue;
             }
             const rec = try segment.decodeRecord(tail);
             try on_record(ctx, &rec.slot, if (rec.entry) |*en| en else null);
             off += rec.next_offset;
+        }
+    }
+
+    /// Reads a range for nothing but the errors, eight buffers per call that
+    /// are all the same one.
+    fn readThrough(self: *const Store, file: std.Io.File, buf: []u8, from: u64, end: u64) !void {
+        var pos = from;
+        while (pos != end) {
+            var parts: [8][]u8 = undefined;
+            var left = end - pos;
+            for (&parts) |*part| {
+                part.* = buf[0..@intCast(@min(buf.len, left))];
+                left -= part.len;
+            }
+            const n = try file.readPositional(self.io, &parts, pos);
+            if (n == 0) return error.Truncated;
+            pos += n;
         }
     }
 
@@ -1662,7 +1693,7 @@ test "scanFrom starts at an indexed position" {
     try std.testing.expectEqualSlices(u64, &.{ 2, 3 }, seen.items);
 }
 
-test "a windowed walk and a single read return what the segment holds" {
+test "a stream hands out what a scan does" {
     var env = TestEnv.init();
     defer env.deinit();
     const journal_id = "0123456789abcdef".*;
@@ -1675,11 +1706,11 @@ test "a windowed walk and a single read return what the segment holds" {
     // put a record across every kind of boundary.
     const head = segment.record_prefix_len + slot.encoded_len + entry.header_len;
     const sizes = [_]usize{
-        0,                     1,              255,                   256,
-        first_read - head,     8192,           first_read - head + 1, 77_777,
-        walk_len - head,       1,              walk_len - head + 1,   0,
-        5 * walk_len + 12_345, 256,            2 * walk_len,          first_read,
-        walk_len - 1,          3 * first_read, 100_003,               9,
+        0,                     1,             255,                  256,
+        64 * 1024 - head,      8192,          64 * 1024 - head + 1, 77_777,
+        walk_len - head,       1,             walk_len - head + 1,  0,
+        5 * walk_len + 12_345, 256,           2 * walk_len,         64 * 1024,
+        walk_len - 1,          3 * 64 * 1024, 100_003,              9,
     };
     const count = 6 * sizes.len;
     const bytes = try test_alloc.alloc(u8, 6 * walk_len);
@@ -1706,35 +1737,21 @@ test "a windowed walk and a single read return what the segment holds" {
         }
     };
     var all = Walk{ .next = 1, .stop = 0, .bytes = bytes };
-    try store.scan(journal_id, &all, Walk.cb);
+    // {0, 0} names no record: from the start, like `scan`.
+    try store.streamFrom(journal_id, .{ .epoch = 0, .seq = 0 }, &all, Walk.cb);
     try std.testing.expectEqual(count + 1, all.next);
-    const buf = try test_alloc.alloc(u8, 6 * walk_len);
-    defer test_alloc.free(buf);
     for (1..count + 1) |seq| {
         const from = slot.Position{ .epoch = 1, .seq = seq };
         var tail = Walk{ .next = seq, .stop = 0, .bytes = bytes };
-        try store.scanFrom(journal_id, from, &tail, Walk.cb);
+        try store.streamFrom(journal_id, from, &tail, Walk.cb);
         try std.testing.expectEqual(count + 1, tail.next);
         var one = Walk{ .next = seq, .stop = seq + 1, .bytes = bytes };
-        const stopped = store.scanFrom(journal_id, from, &one, Walk.cb);
+        const stopped = store.streamFrom(journal_id, from, &one, Walk.cb);
         if (seq == count) try stopped else try std.testing.expectError(error.Stop, stopped);
-
-        // A buffer of the exact size, a larger one, and ones too short.
-        const size = head + sizes[seq % sizes.len];
-        for ([_]usize{ size, buf.len }) |len| {
-            const rec = (try store.read(journal_id, from, buf[0..len])).?;
-            try std.testing.expectEqual(seq, rec.slot.seq);
-            const want = bytes[seq..][0..sizes[seq % sizes.len]];
-            try std.testing.expect(std.mem.eql(u8, want, rec.entry.?.payload));
-        }
-        for ([_]usize{ 0, 7, 8, size - 1 }) |len| {
-            const short = store.read(journal_id, from, buf[0..len]);
-            try std.testing.expectError(error.BufferTooSmall, short);
-        }
     }
 }
 
-test "a walk of a long segment keeps to its window" {
+test "a stream of a long segment keeps to its window" {
     var env = TestEnv.init();
     defer env.deinit();
     const journal_id = "0123456789abcdef".*;
@@ -1742,7 +1759,7 @@ test "a walk of a long segment keeps to its window" {
     defer store.deinit();
     store.fsync = .never;
     try store.createJournal(journal_id, @as([32]u8, @splat(0)));
-    const payload: [first_read]u8 = @splat('x');
+    const payload: [64 * 1024]u8 = @splat('x');
     var en = testEntry(1, &payload);
     const sl = testSlot(1);
     const count = 70 * walk_len / payload.len;
@@ -1750,7 +1767,7 @@ test "a walk of a long segment keeps to its window" {
     // Room for one window and nothing else.
     const Walk = struct {
         fn cb(c: *usize, _: *const slot.Slot, e: ?*const entry.Entry) anyerror!void {
-            try std.testing.expectEqual(first_read, e.?.payload.len);
+            try std.testing.expectEqual(64 * 1024, e.?.payload.len);
             c.* += 1;
         }
     };
@@ -1760,11 +1777,11 @@ test "a walk of a long segment keeps to its window" {
     store.allocator = fixed.allocator();
     defer store.allocator = test_alloc;
     var seen: usize = 0;
-    try store.scan(journal_id, &seen, Walk.cb);
+    try store.streamFrom(journal_id, .{ .epoch = 0, .seq = 0 }, &seen, Walk.cb);
     try std.testing.expectEqual(count, seen);
 }
 
-test "a walk refuses a shortened segment before its first record" {
+test "a stream refuses a shortened segment before its first record" {
     var env = TestEnv.init();
     defer env.deinit();
     const journal_id = "0123456789abcdef".*;
@@ -1779,6 +1796,7 @@ test "a walk refuses a shortened segment before its first record" {
     }
     const file = store.journals.get(journal_id).?.segments.items[0].file;
     const len = try file.length(tio);
+    const start = slot.Position{ .epoch = 1, .seq = 1 };
     var seen: usize = 0;
     const count = struct {
         fn cb(c: *usize, _: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {
@@ -1787,11 +1805,11 @@ test "a walk refuses a shortened segment before its first record" {
     }.cb;
     // A damaged record is refused at its turn, after the ones before it.
     try file.writePositionalAll(tio, "?", len - 1);
-    try std.testing.expectError(error.BadCrc, store.scan(journal_id, &seen, count));
+    try std.testing.expectError(error.BadCrc, store.streamFrom(journal_id, start, &seen, count));
     try std.testing.expectEqual(19, seen);
     try file.setLength(tio, len - 1);
     seen = 0;
-    try std.testing.expectError(error.Truncated, store.scan(journal_id, &seen, count));
+    try std.testing.expectError(error.Truncated, store.streamFrom(journal_id, start, &seen, count));
     try std.testing.expectEqual(0, seen);
 }
 

@@ -1106,12 +1106,61 @@ pub const Node = struct {
         );
     }
 
+    /// `readRange` for a caller that is done with a payload when `on_entry`
+    /// returns, which spares it a whole segment of memory.
+    pub fn streamRange(
+        self: *Node,
+        journal_id: [16]u8,
+        from: ?slot.Position,
+        include_stale: bool,
+        include_expired: bool,
+        ctx: anytype,
+        comptime on_entry: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
+    ) !void {
+        return self.walk(
+            .streamFrom,
+            journal_id,
+            from,
+            null,
+            .{},
+            include_stale,
+            include_expired,
+            ctx,
+            on_entry,
+        );
+    }
+
     /// The one read walk: slot window, then `filter`, then the fold's
     /// visibility. `readRange`, `readByAuthor` and `readByKind` are all this
     /// with a different `filter`, so there is one place where "what a read
     /// hides" is decided.
     pub fn readWhere(
         self: *Node,
+        journal_id: [16]u8,
+        from: ?slot.Position,
+        to: ?slot.Position,
+        filter: Filter,
+        include_stale: bool,
+        include_expired: bool,
+        ctx: anytype,
+        comptime on_entry: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
+    ) !void {
+        return self.walk(
+            .scanFrom,
+            journal_id,
+            from,
+            to,
+            filter,
+            include_stale,
+            include_expired,
+            ctx,
+            on_entry,
+        );
+    }
+
+    fn walk(
+        self: *Node,
+        comptime source: enum { scanFrom, streamFrom },
         journal_id: [16]u8,
         from: ?slot.Position,
         to: ?slot.Position,
@@ -1176,7 +1225,13 @@ pub const Node = struct {
                 try on_entry(cc.user_ctx, sl, en);
             }
         };
-        self.store.scanFrom(journal_id, start, &c, Dispatch.cb) catch |err| switch (err) {
+        @field(store.Store, @tagName(source))(
+            self.store,
+            journal_id,
+            start,
+            &c,
+            Dispatch.cb,
+        ) catch |err| switch (err) {
             error.EndOfRange => {},
             else => return err,
         };
