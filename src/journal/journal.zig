@@ -1434,12 +1434,7 @@ pub fn init(
     };
     sl.signature = (try slot.sign(keypair, &sl)).toBytes();
 
-    // The header and the start of the genesis record share the file's first
-    // sector and nothing else is written between them, so the record's sync
-    // makes both durable; a crash before it leaves no usable chain either way.
-    st.fsync = .never;
     try st.createJournal(control_id, entry.entryHash(&en));
-    st.fsync = .every;
     try st.append(control_id, &sl, &en);
 
     if (first_journal) |name| {

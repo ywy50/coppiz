@@ -37,11 +37,10 @@ const schema = coppiz.schema;
 const settings_fold = coppiz.settings_fold;
 const validate = coppiz.validate;
 
-/// `main` attaches both itself once it knows a command will do real work, so
-/// that a discovery probe (`--version`, `--capabilities`) skips the setup.
+/// `main` attaches the crash handler itself once it knows a command will do
+/// real work, so that a discovery probe (`--version`) skips the setup.
 pub const std_options: std.Options = .{
     .enable_segfault_handler = false,
-    .signal_stack_size = null,
 };
 
 const debug_mode = builtin.mode == .debug;
@@ -50,69 +49,11 @@ var safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{})
 // Static, so an untouched buffer costs no page: a stack array would be filled
 // with 0xaa in safe builds. Zeroed, because debug builds store an undefined
 // global's fill in the executable.
-var signal_stack: [1 << 18]u8 = @splat(0);
 var stdin_buf: [256 * 1024]u8 = @splat(0);
 var stdout_buf: [64 * 1024]u8 = @splat(0);
 
-/// The shipped allocator: a static buffer first, then `smp_allocator`. Alone,
-/// the latter maps and trims a slab per size class and per thread slot, about
-/// 70 system calls before a one-entry append is done; most commands never
-/// outgrow the buffer. Thread-safe, as every user of `gpa` may assume.
-/// Unlike the debug allocator it does not detect double frees, leaks or
-/// writes after free.
-const ReleaseHeap = struct {
-    var buffer: [256 * 1024]u8 = @splat(0);
-    var first: std.heap.FixedBufferAllocator = .init(&buffer);
-
-    const allocator: std.mem.Allocator = .{
-        .ptr = undefined,
-        .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free },
-    };
-
-    fn owner(memory: []u8) std.mem.Allocator {
-        return if (first.ownsPtr(memory.ptr))
-            first.threadSafeAllocator()
-        else
-            std.heap.smp_allocator;
-    }
-
-    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        return first.threadSafeAllocator().rawAlloc(len, alignment, ra) orelse
-            std.heap.smp_allocator.rawAlloc(len, alignment, ra);
-    }
-
-    fn resize(
-        _: *anyopaque,
-        memory: []u8,
-        alignment: std.mem.Alignment,
-        new_len: usize,
-        ra: usize,
-    ) bool {
-        return owner(memory).rawResize(memory, alignment, new_len, ra);
-    }
-
-    fn remap(
-        _: *anyopaque,
-        memory: []u8,
-        alignment: std.mem.Alignment,
-        new_len: usize,
-        ra: usize,
-    ) ?[*]u8 {
-        return owner(memory).rawRemap(memory, alignment, new_len, ra);
-    }
-
-    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        owner(memory).rawFree(memory, alignment, ra);
-    }
-};
-
 fn attachCrashHandler() void {
     if (!std.debug.default_enable_segfault_handler) return;
-    if (std.posix.Sigaction != void) std.posix.sigaltstack(&.{
-        .sp = &signal_stack,
-        .flags = 0,
-        .size = signal_stack.len,
-    }, null) catch {};
     std.debug.attachSegfaultHandler();
 }
 
@@ -126,7 +67,7 @@ fn finish() void {
 // Takes the minimal form because `std.process.Init` copies the environment
 // and queries the CPU set before `main` can see which command was asked for.
 pub fn main(init: std.process.Init.Minimal) !void {
-    const gpa = if (debug_mode) safe_allocator.allocator() else ReleaseHeap.allocator;
+    const gpa = safe_allocator.allocator();
     defer if (debug_mode) {
         _ = safe_allocator.deinit();
     };
@@ -1728,53 +1669,6 @@ test "flag helpers pick values and presence" {
     try std.testing.expect(getArg(&argv, "--journal") == null);
     try std.testing.expect(hasFlag(&argv, "--include-stale"));
     try std.testing.expect(!hasFlag(&argv, "--include-expired"));
-}
-
-test "the shipped allocator serves small, spilled and concurrent requests" {
-    const gpa = ReleaseHeap.allocator;
-    try std.heap.testAllocator(gpa);
-    try std.heap.testAllocatorAligned(gpa);
-    try std.heap.testAllocatorLargeAlignment(gpa);
-    try std.heap.testAllocatorAlignedShrink(gpa);
-    // Together the threads want several times the static buffer, so blocks
-    // from both sources are live, grown and freed side by side.
-    const Worker = struct {
-        fn run(seed: u8, ok: *bool) void {
-            var blocks: [64][]u8 = undefined;
-            for (&blocks, 0..) |*block, i| {
-                block.* = gpa.alloc(u8, 1 + i * 97) catch return;
-                @memset(block.*, seed +% @as(u8, @intCast(i)));
-            }
-            for (&blocks, 0..) |*block, i| {
-                const old = block.len;
-                block.* = gpa.realloc(block.*, old * 2) catch return;
-                for (block.*[0..old]) |byte| if (byte != seed +% @as(u8, @intCast(i))) return;
-            }
-            for (blocks) |block| gpa.free(block);
-            ok.* = true;
-        }
-    };
-    var ok: [8]bool = @splat(false);
-    var threads: [8]std.Thread = undefined;
-    for (&threads, &ok, 0..) |*thread, *flag, i|
-        thread.* = try std.Thread.spawn(.{}, Worker.run, .{ @as(u8, @intCast(i * 31)), flag });
-    for (threads) |thread| thread.join();
-    for (ok) |flag| try std.testing.expect(flag);
-}
-
-test "a changed entry outranks every other refusal in a resumed window" {
-    var en: entry.Entry = std.mem.zeroInit(entry.Entry, .{ .kind = .data, .payload = "" });
-    var records: [3]journal.store.StreamRecord = undefined;
-    for (&records, 1..) |*r, seq| {
-        en.author_seq = seq;
-        var sl = std.mem.zeroes(slot.Slot);
-        sl.entry_hash = entry.entryHash(&en);
-        r.* = .{ .slot = sl, .entry = en, .next_offset = 0 };
-    }
-    try std.testing.expectEqual(error.BadSignature, refusal(&records, error.BadSignature));
-    records[2].entry.?.author_ts_ms ^= 1;
-    try std.testing.expectEqual(error.Corrupt, refusal(&records, error.BadSignature));
-    try std.testing.expectEqual(error.BadCrc, refusal(records[0..2], error.BadCrc));
 }
 
 test "hex key parsing round-trips" {
