@@ -544,6 +544,32 @@ pub const FoldState = struct {
         try self.applyDataChecked(cluster, sl, en, .accepted, &Facts.of(sl, en));
     }
 
+    /// Sets ok[i] where both signatures and the payload hash of records[i]
+    /// hold, as `applyData` would find them under this control chain. The
+    /// others stay as they are.
+    pub fn verifyAhead(
+        cluster: *const FoldState,
+        records: []const segment.Record,
+        ok: []bool,
+    ) void {
+        verifyRange(cluster, records, ok);
+    }
+
+    /// `applyData`, or `applyAccepted` for a record the leader took before,
+    /// after `verifyAhead` accepted the record under the same control chain.
+    pub fn applyDataVerified(
+        self: *FoldState,
+        cluster: *const FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        from: enum { me, leader },
+    ) ApplyError!void {
+        var facts = Facts.of(sl, en);
+        facts.verified = true;
+        const origin: Origin = if (from == .me) .live else .accepted;
+        try self.applyDataChecked(cluster, sl, en, origin, &facts);
+    }
+
     /// Where a record comes from: just authored, accepted before, or slotted
     /// again after a merge.
     const Origin = enum { live, accepted, reslotted };
@@ -628,18 +654,18 @@ pub const FoldState = struct {
             for (records[at..][0..n], payloads[0..n]) |*rec, *payload|
                 payload.* = if (rec.entry) |*en| en.payload else "";
             sha256Many(payloads[0..n], hashes[0..n]);
-            verifyHashed(cluster, records[at..][0..n], hashes[0..n], ok[at..][0..n]);
+            verifyHashed(chunk, cluster, records[at..][0..n], hashes[0..n], ok[at..][0..n]);
         }
     }
 
     /// `verifyRange` given the SHA-256 of every payload.
     fn verifyHashed(
+        comptime chunk: usize,
         cluster: *const FoldState,
         records: []const segment.Record,
         payload_hashes: []const [32]u8,
         ok: []bool,
     ) void {
-        const chunk = 128;
         var keys: [chunk][2][32]u8 = undefined;
         var slots: [chunk][slot.encoded_len]u8 = undefined;
         var headers: [chunk][entry.header_len]u8 = undefined;
@@ -1702,7 +1728,17 @@ const Grain = struct {
     /// Reads only the grain and the cluster's epoch and members, which do
     /// not change while a data journal folds.
     fn check(self: *Grain, cluster: *const FoldState) void {
-        var decoded: [len]segment.Record = undefined;
+        // Safe builds fill a buffer before its first use, so a command that
+        // checks a record or two would touch 200 KiB of stack for them. One
+        // place more than records fit is for what is left of a cut one.
+        const most = @max(self.given.len, self.bytes.len / segment.slotOnlyRecordSize());
+        if (most < few) self.checkUpTo(few, cluster) else self.checkUpTo(len, cluster);
+    }
+
+    const few = 4;
+
+    noinline fn checkUpTo(self: *Grain, comptime cap: usize, cluster: *const FoldState) void {
+        var decoded: [cap]segment.Record = undefined;
         var records = self.given;
         if (self.bytes.len != 0) {
             var n: usize = 0;
@@ -1721,10 +1757,10 @@ const Grain = struct {
         const n = records.len;
         // Every digest of the grain in one call, which hashes two at a time.
         // A record without an entry hashes nothing in the entry's place.
-        var slots: [len][slot.encoded_len]u8 = undefined;
-        var headers: [len][entry.header_len]u8 = undefined;
-        var messages: [3 * len][]const u8 = undefined;
-        var digests: [3 * len][32]u8 = undefined;
+        var slots: [cap][slot.encoded_len]u8 = undefined;
+        var headers: [cap][entry.header_len]u8 = undefined;
+        var messages: [3 * cap][]const u8 = undefined;
+        var digests: [3 * cap][32]u8 = undefined;
         for (records, 0..) |*rec, i| {
             slot.encode(&rec.slot, &slots[i]);
             messages[i] = &slots[i];
@@ -1736,10 +1772,10 @@ const Grain = struct {
             messages[2 * n + i] = en.payload;
         }
         sha256Many(messages[0 .. 3 * n], digests[0 .. 3 * n]);
-        var ok: [len]bool = @splat(false);
+        var ok: [cap]bool = @splat(false);
         // Without an epoch every record is skipped or refused unchecked.
         if (cluster.epoch != null)
-            FoldState.verifyHashed(cluster, records, digests[2 * n ..][0..n], ok[0..n]);
+            FoldState.verifyHashed(cap, cluster, records, digests[2 * n ..][0..n], ok[0..n]);
         for (self.facts[0..n], ok[0..n], 0..) |*facts, valid, i| facts.* = .{
             .verified = valid,
             .entry_hash = digests[n + i],

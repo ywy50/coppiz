@@ -19,6 +19,7 @@ pub const entry = @import("entry.zig");
 pub const slot = @import("slot.zig");
 pub const store = @import("store.zig");
 const chain = @import("chain.zig");
+const membership = @import("../cluster/membership.zig");
 pub const signing = @import("../crypto/sign.zig");
 const queue = @import("queue.zig");
 const segment = @import("segment.zig");
@@ -107,6 +108,15 @@ pub const Node = struct {
     /// Data journal folds, keyed by journal id.
     journals: std.AutoHashMap([16]u8, *JournalState),
     followers: std.ArrayListUnmanaged(Follower),
+    /// `applyReplicated` leaves the queue alone: the caller syncs the store
+    /// later and removes the entry after that.
+    keep_queued: bool = false,
+    /// The data record `applyReplicated` is given has passed
+    /// `chain.FoldState.verifyAhead` under the control chain as it is now.
+    checked: bool = false,
+    /// The record `applyReplicated` is given is one this member slots as the
+    /// leader, not one the leader took before.
+    slotting: bool = false,
 
     // -- open/close ---------------------------------------------------------
 
@@ -872,7 +882,14 @@ pub const Node = struct {
             const js = self.journals.get(journal_id) orelse return error.UnknownJournal;
             if (reslotted) {
                 try js.fold.applyDataReslotted(&self.control, sl, en);
-            } else if (record != null) {
+            } else if (self.checked) {
+                try js.fold.applyDataVerified(
+                    &self.control,
+                    sl,
+                    en,
+                    if (self.slotting) .me else .leader,
+                );
+            } else if (record != null and !self.slotting) {
                 // Bytes from the wire: the leader took this record before.
                 try js.fold.applyAccepted(&self.control, sl, en);
             } else {
@@ -906,7 +923,7 @@ pub const Node = struct {
         } else {
             try self.store.append(journal_id, sl, en);
         }
-        if (std.mem.eql(u8, &en.author, &self.member_id)) {
+        if (!self.keep_queued and std.mem.eql(u8, &en.author, &self.member_id)) {
             self.queue.remove(journal_id, en.id()) catch {};
         }
         self.notifyFollowers(journal_id, sl, en);
@@ -2415,6 +2432,52 @@ test "a hole that a power loss left in an unsynced group is filled from the queu
             try outage.expectAll();
         }
     }
+}
+
+test "repairing a hole does not make the open miss the other journals" {
+    var outage = try Outage.init(4, 700);
+    defer outage.deinit();
+    var ids: [12][16]u8 = undefined;
+    {
+        const node = try openNode(&outage.env);
+        defer node.deinit();
+        for (&ids, 0..) |*id, i| {
+            var name: [8]u8 = undefined;
+            id.* = try node.createJournal(try std.fmt.bufPrint(&name, "more{d}", .{i}), &.{});
+        }
+    }
+    try outage.put(&.{.{ outage.start + 512, outage.start + 1024 }});
+    const node = try openNode(&outage.env);
+    defer node.deinit();
+    for (ids) |id| try std.testing.expect(node.journals.contains(id));
+    try std.testing.expectEqual(@as(usize, 13), node.journals.count());
+}
+
+test "a hole is not repaired in a journal that another member may hold" {
+    // Slotting the queue again signs new slots. A second member, even one
+    // that has left, may have the old ones for the same positions.
+    var outage = try Outage.init(4, 700);
+    defer outage.deinit();
+    const holes = [_][2]usize{.{ outage.start + 512, outage.start + 1024 }};
+    {
+        const node = try openNode(&outage.env);
+        defer node.deinit();
+        const pair = try crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
+        const payload = membership.JoinPayload{
+            .member_id = chain.deriveMemberId(pair.public_key.toBytes()),
+            .public_key = pair.public_key.toBytes(),
+            .address = "127.0.0.1:1",
+        };
+        var buf: [128]u8 = undefined;
+        const bytes = buf[0..membership.joinPayloadLen(payload)];
+        membership.encodeJoinPayload(payload, bytes);
+        try node.appendControl(.join, bytes, &node.control);
+    }
+    try outage.put(&holes);
+    try std.testing.expectError(error.Corrupt, openNode(&outage.env));
+    // Nothing was cut: with the page back, every record is there.
+    try outage.put(&.{});
+    try outage.expectAll();
 }
 
 test "damage to an acknowledged record is refused whatever the queue holds" {

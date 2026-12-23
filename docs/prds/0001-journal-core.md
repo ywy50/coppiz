@@ -421,6 +421,13 @@ default is `every` on every member
 ([open question 14](../research/0003-fsync-default-measurement.md)). `batched` for
 followers was the plan. The code makes no such difference.
 
+Under `every`, a serving node syncs each slot before it writes the next one:
+several records under one sync could survive a power loss with a hole in front
+of them, which the open refuses as damage. Only the queue takes entries that
+arrive together as one: the grown file is written beside the old one, synced,
+renamed over it, and the directory is synced before any of them is slotted or
+forwarded.
+
 **Multiple journals per cluster.** A cluster holds many journals; each has its
 own id, name, chain, and PRD 0002 settings ("schema"). Membership and
 leadership are cluster-level (one leader sequences all journals) in v1, to

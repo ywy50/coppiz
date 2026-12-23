@@ -3,7 +3,7 @@
 //! as one event-processing task per member over the wire (src/net).
 //!
 //! The loop owns every mutation of the member's state and consumes only
-//! events: frames from connection reader tasks, ticks from a timer task,
+//! events: frames from connection reader tasks, ticks from its own sleep,
 //! accepted/dialed connections, and `stop`. Sockets never touch the fold —
 //! the reader tasks post frames, the loop decides — which is the OQ 27
 //! shape: the same loop is drivable by a deterministic transport.
@@ -30,6 +30,7 @@ const chain = @import("../journal/chain.zig");
 const entry = @import("../journal/entry.zig");
 const slot = @import("../journal/slot.zig");
 const segment = @import("../journal/segment.zig");
+const queue = @import("../journal/queue.zig");
 const store = @import("../journal/store.zig");
 const schema = @import("../settings/schema.zig");
 const settings_fold = @import("../settings/fold.zig");
@@ -59,6 +60,11 @@ pub const max_redial_backoff_ms: u64 = 8000;
 /// 2026-08-30-sync-in-flight-stuck). A page round trip within a cluster is
 /// milliseconds; this is generous for a busy leader.
 pub const sync_response_timeout_ms: u64 = 5000;
+
+/// How many waiting writes are handled as one group, and up to how many bytes
+/// of entries. A tick, or anything else that is not a write, ends a group too.
+const max_group = 64;
+const max_group_bytes = 256 * 1024;
 
 // ---------------------------------------------------------------------------
 // Mailbox
@@ -172,31 +178,125 @@ const Frame = struct {
     body: []u8,
 };
 
+/// Many posters, one taker (the loop). The loop takes everything that is
+/// waiting under one lock, and a poster makes a system call only when the
+/// loop sleeps.
 const Mailbox = struct {
     allocator: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
-    sem: std.Io.Semaphore = .{},
+    /// Set after every post; the loop sleeps on it.
+    posted: std.Io.Event = .unset,
+    /// Posted, not yet taken. Guarded by `mutex`.
     events: std.ArrayListUnmanaged(Event) = .empty,
+    /// Taken by the loop; `taken.items[next..]` is still to be handled. Only
+    /// the loop touches these while it runs.
+    taken: std.ArrayListUnmanaged(Event) = .empty,
+    next: usize = 0,
+    /// Counts the batches taken.
+    batch: u64 = 0,
+    /// When the next `.tick` is due on the monotonic clock, `never` while
+    /// the loop is not running. Guarded by `mutex`. A tick takes the place
+    /// in the queue that a timer thread posting at that instant would have
+    /// given it: whoever posts first after that instant queues it before its
+    /// own event, and the loop's own sleep ends then when nobody posts.
+    tick_at: u64 = never,
+    /// The first tick passed over since the last one; see `skipTicksUntil`.
+    skipped_from: u64 = never,
+    /// The distance between two ticks; the loop recomputes it from settings.
+    tick_ms: *const std.atomic.Value(u32),
+
+    const never = std.math.maxInt(u64);
 
     /// False when the event could not be queued (the caller still owns any
     /// memory or connection the event carried).
     fn post(self: *Mailbox, io: std.Io, ev: Event) bool {
-        self.mutex.lockUncancelable(io);
-        self.events.append(self.allocator, ev) catch {
-            self.mutex.unlock(io);
-            return false;
-        };
-        self.mutex.unlock(io);
-        self.sem.post(io);
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.tick_at != never) self.tickIfDue(monotonicMs(io));
+            self.events.append(self.allocator, ev) catch return false;
+        }
+        self.posted.set(io);
         return true;
     }
 
-    fn wait(self: *Mailbox, io: std.Io) error{Canceled}!Event {
-        try self.sem.wait(io);
+    fn tickIfDue(self: *Mailbox, now: u64) void {
+        while (now >= self.tick_at) {
+            self.tick_at += self.tick_ms.load(.acquire);
+            self.skipped_from = never;
+            self.events.append(self.allocator, .tick) catch {};
+        }
+    }
+
+    /// The next taken event, or null when the loop has to `take` again.
+    fn pop(self: *Mailbox) ?Event {
+        if (self.next == self.taken.items.len) return null;
+        defer self.next += 1;
+        return self.taken.items[self.next];
+    }
+
+    /// Moves everything posted into `taken`; false when nothing was.
+    fn take(self: *Mailbox, io: std.Io) bool {
+        std.debug.assert(self.next == self.taken.items.len);
+        self.taken.clearRetainingCapacity();
+        self.next = 0;
+        self.batch += 1;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        std.debug.assert(self.events.items.len > 0);
-        return self.events.orderedRemove(0);
+        if (self.tick_at != never) self.tickIfDue(monotonicMs(io));
+        std.mem.swap(std.ArrayListUnmanaged(Event), &self.events, &self.taken);
+        return self.taken.items.len != 0;
+    }
+
+    fn setTick(self: *Mailbox, io: std.Io, at: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.tick_at = at;
+    }
+
+    /// Passes over the ticks before `due`, keeping the later ones where they
+    /// were. The first one passed over is kept in `skipped_from`.
+    fn skipTicksUntil(self: *Mailbox, io: std.Io, due: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (due <= self.tick_at) return;
+        self.skipped_from = @min(self.skipped_from, self.tick_at);
+        self.tick_at = if (due == never) never else self.gridAt(due);
+    }
+
+    /// Takes back what `skipTicksUntil` passed over and has not come yet.
+    fn resumeTicks(self: *Mailbox, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.skipped_from == never) return;
+        self.tick_at = @min(self.tick_at, self.gridAt(monotonicMs(io)));
+        self.skipped_from = never;
+    }
+
+    /// The first tick at or after `at`, had none been passed over.
+    fn gridAt(self: *Mailbox, at: u64) u64 {
+        const tick = self.tick_ms.load(.acquire);
+        const late = at -| self.skipped_from;
+        return self.skipped_from +| (late / tick + @intFromBool(late % tick != 0)) *| tick;
+    }
+
+    /// Sleeps until something is posted or the next tick is due.
+    fn wait(self: *Mailbox, io: std.Io) error{Canceled}!Event {
+        while (true) {
+            if (self.pop()) |ev| return ev;
+            // Before the look, so a post after the look ends the sleep.
+            self.posted.reset();
+            if (self.take(io)) continue;
+            // Only the loop moves `tick_at` while `events` is empty.
+            const until: std.Io.Timeout = if (self.tick_at == never) .none else .{ .deadline = .{
+                .raw = .fromNanoseconds(@as(i96, self.tick_at) * std.time.ns_per_ms),
+                .clock = .awake,
+            } };
+            self.posted.waitTimeout(io, until) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => |e| return e,
+            };
+        }
     }
 };
 
@@ -250,6 +350,38 @@ const ConnState = struct {
     closing: bool = false,
 };
 
+/// Who is told once an entry is durable, or that it is not.
+const Origin = union(enum) {
+    /// A wire client's append: the connection gets the ack.
+    client: u64,
+    /// An embedded host's append.
+    local: *LocalCompletion,
+    /// A follower's forward; the broadcast is its answer.
+    forward: u64,
+};
+
+/// Signature checks done ahead of the fold, for data records that arrived
+/// together: a batch of signatures costs far less than as many single ones.
+/// A record the batch did not accept is checked again at its turn, which is
+/// what names the refusal, and its precedence over the fold's other rules.
+const Ahead = struct {
+    const max = 64;
+
+    ok: [max]bool = @splat(false),
+    /// What `ok` speaks of: the events from `first` up to `end` of one batch
+    /// taken from the mailbox.
+    batch: u64 = 0,
+    first: usize = 0,
+    end: usize = 0,
+    /// The control chain it was found under. Membership can change with the
+    /// chain, and with it whose signatures count.
+    control: [32]u8 = @splat(0),
+};
+
+/// A write that waits for the ones behind it. One of mine has its number but
+/// no signature yet.
+const Write = struct { en: entry.Entry, origin: Origin };
+
 // ---------------------------------------------------------------------------
 // ClusterNode
 // ---------------------------------------------------------------------------
@@ -276,6 +408,10 @@ pub const ElapsedClock = struct {
 
 /// The default elapsed-time source: the real monotonic clock.
 fn monotonicElapsedMs(_: *anyopaque, io: std.Io) u64 {
+    return monotonicMs(io);
+}
+
+fn monotonicMs(io: std.Io) u64 {
     return @intCast(std.Io.Timestamp.now(io, .awake).toMilliseconds());
 }
 
@@ -339,6 +475,11 @@ pub const ClusterNode = struct {
     /// requestSync is a silent no-op while the flag is set (bug
     /// 2026-08-30-sync-in-flight-stuck).
     sync_started_at_ms: u64 = 0,
+    /// Where the last page came from and what it was of, when it was full and
+    /// brought something: more lies behind it, and the loop asks for that at
+    /// once. The first and the last request of a journal's backfill still wait
+    /// for a tick.
+    more_behind: ?struct { conn_id: u64, journal_id: [16]u8 } = null,
     /// Whether this member is backfilling (never leader-eligible). Atomic
     /// because the suite's waits observe it from the test thread while the
     /// node loop writes it, and a plain `bool` made that a data race - UB,
@@ -358,7 +499,7 @@ pub const ClusterNode = struct {
     /// merge ends and the branch no longer exists.
     branch_start: ?slot.Position = null,
     common_tail: ?slot.Position = null,
-    /// The tick interval, recomputed from settings; read by the timer task.
+    /// The tick interval, recomputed from settings; read by whoever posts.
     tick_ms: std.atomic.Value(u32) = std.atomic.Value(u32).init(100),
     /// Set by `stop`; the loop exits on the next event once it is set.
     stopped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -367,8 +508,12 @@ pub const ClusterNode = struct {
     /// never land while the loop is mid-event (it runs the store and the
     /// fold), or an in-flight compaction would abort with the journal's
     /// segments half-swapped. The loop drains the `.stop` event first, then
-    /// the remaining tasks (timer, accept, readers, dials) are cancelled.
+    /// the remaining tasks (accept, readers, dials) are cancelled.
     loop_exited: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set right after `loop_exited`, for `waitForStop` to sleep on.
+    exited: std.Io.Event = .unset,
+    /// Set once every task has started.
+    running: std.Io.Event = .unset,
 
     /// My own next author_seq per journal, counting entries I built but
     /// that have not slotted yet (the fold only advances when they do).
@@ -406,6 +551,32 @@ pub const ClusterNode = struct {
     next_checkpoint_ms: std.AutoHashMapUnmanaged([16]u8, u64) = .empty,
     last_scan_head: std.AutoHashMapUnmanaged([16]u8, slot.Position) = .empty,
 
+    /// What the chains looked like when the fold refused all that is left in
+    /// the queue (`slotQueuedEntries`).
+    refused_at: ?u64 = null,
+    /// Whether anything has happened since the last tick that a tick could
+    /// act on, other than time passing (`nextTick`).
+    stirred: bool = true,
+    /// Set by the running loop, which ends every group it opens. Whoever
+    /// drives the handlers directly gets each write handled on its own.
+    grouping: bool = false,
+    /// Data entries that this leader has to slot, or this follower to queue
+    /// and forward, in the order they arrived: all for one journal, and all
+    /// mine or all forwarded to me. Nothing about them has left this member,
+    /// and nothing that arrived after them has been handled (`commit`).
+    writes: std.ArrayListUnmanaged(Write) = .empty,
+    writes_bytes: u64 = 0,
+    /// Entries of mine that are slotted here and answered, but that the queue
+    /// file still holds.
+    trims: std.ArrayListUnmanaged(entry.ScopedId) = .empty,
+    /// Holds what `writes` points to. Emptied when that is, by the commit that
+    /// no other commit is waiting on.
+    staging: std.heap.ArenaAllocator,
+    committing: bool = false,
+    ahead: Ahead = .{},
+    /// Whether `ahead` vouches for the broadcast being handled.
+    slot_checked: bool = false,
+
     // -- lifecycle -----------------------------------------------------------
 
     pub fn init(
@@ -420,7 +591,8 @@ pub const ClusterNode = struct {
             .io = io,
             .node = node,
             .options = options,
-            .mailbox = .{ .allocator = allocator },
+            .mailbox = .{ .allocator = allocator, .tick_ms = &self.tick_ms },
+            .staging = .init(allocator),
         };
         // `deinit` is the only thing that frees the maps these two build
         // (the members table with its duped addresses, `my_seq`, and the
@@ -457,18 +629,25 @@ pub const ClusterNode = struct {
         var sit = self.seed_retry.keyIterator();
         while (sit.next()) |addr| self.allocator.free(addr.*);
         self.seed_retry.deinit(self.allocator);
+        self.writes.deinit(self.allocator);
+        self.trims.deinit(self.allocator);
+        self.staging.deinit();
         self.next_checkpoint_ms.deinit(self.allocator);
         self.last_scan_head.deinit(self.allocator);
         // Events the loop never processed (it exited on stop while readers
         // and dials were still posting) own their payloads: frame bodies,
         // accepted connections, and dial-failure addresses.
-        for (self.mailbox.events.items) |ev| switch (ev) {
-            .frame => |f| self.allocator.free(f.body),
-            .conn_ready => |ready| ready.conn.close(self.io),
-            .dial_failed => |address| self.allocator.free(address),
-            else => {},
-        };
-        self.mailbox.events.deinit(self.allocator);
+        const mb = &self.mailbox;
+        for ([_][]const Event{ mb.taken.items[mb.next..], mb.events.items }) |left| {
+            for (left) |ev| switch (ev) {
+                .frame => |f| self.allocator.free(f.body),
+                .conn_ready => |ready| ready.conn.close(self.io),
+                .dial_failed => |address| self.allocator.free(address),
+                else => {},
+            };
+        }
+        mb.taken.deinit(self.allocator);
+        mb.events.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -486,19 +665,28 @@ pub const ClusterNode = struct {
             self.stopped.store(true, .release);
             self.group.cancel(self.io);
             self.releaseLocalWaiters();
-            self.loop_exited.store(true, .release);
+            self.noteExited();
         }
-        try self.group.concurrent(self.io, timerMain, .{self});
+        // Starting has always taken a worker besides the loop and the accept
+        // side, and has refused on an `Io` with none to spare. It still does,
+        // but nothing keeps that worker: it goes back to the pool, where the
+        // first connection's reader finds it.
+        try self.group.concurrent(self.io, spareMain, .{self});
         if (self.options.listener) |*l| {
             try self.group.concurrent(self.io, acceptMain, .{ self, l });
         }
         try self.group.concurrent(self.io, loopMain, .{self});
+        self.running.set(self.io);
+    }
+
+    fn spareMain(self: *ClusterNode) error{Canceled}!void {
+        try self.running.wait(self.io);
     }
 
     // -- the simulator seam (OQ 27's second half) ----------------------------
     //
     // `sim.LoopWorld` drives this loop deterministically: no `start()`, so
-    // no loop task, no timer task, no reader task and no sockets. It owns
+    // no loop task, no reader task and no sockets. It owns
     // the wire, connectivity and liveness, and needs exactly these eight
     // entry points to do it. They are `pub` only because the simulator is
     // another module; each is a thin call onto the same handler the running
@@ -574,6 +762,15 @@ pub const ClusterNode = struct {
         try self.onSettings(conn_id, .{ .journal = "__cluster__", .changes = changes });
     }
 
+    /// What the running loop does around a burst of events: handle writes in
+    /// groups from here on, and end the open one. `on` is false for the end
+    /// alone.
+    pub fn simGroup(self: *ClusterNode, on: bool) void {
+        if (on) self.grouping = true;
+        self.commit();
+        self.trim();
+    }
+
     /// Backdates the last heartbeat heard from `member_id`, which is what a
     /// severed link does. It reaches the suspect branch on the next tick
     /// whatever the clock says, so a scenario that only needs a member gone
@@ -591,21 +788,20 @@ pub const ClusterNode = struct {
     }
 
     /// Blocks until the loop has exited, then cancels the remaining tasks
-    /// (timer, accept, readers, dials). Must be called from a task that is
+    /// (accept, readers, dials). Must be called from a task that is
     /// not part of the node's group — the CLI's main, a test.
     pub fn waitForStop(self: *ClusterNode) void {
-        while (!self.loop_exited.load(.acquire)) {
-            std.Io.sleep(
-                self.io,
-                std.Io.Duration.fromMilliseconds(10),
-                .awake,
-            ) catch return;
-        }
+        self.exited.wait(self.io) catch return;
         self.group.cancel(self.io);
         self.group.await(self.io) catch {};
     }
 
-    /// Cancels every task (the loop, readers, timers, dials).
+    fn noteExited(self: *ClusterNode) void {
+        self.loop_exited.store(true, .release);
+        self.exited.set(self.io);
+    }
+
+    /// Cancels every task (the loop, readers, dials).
     pub fn cancel(self: *ClusterNode) void {
         self.group.cancel(self.io);
     }
@@ -769,6 +965,13 @@ pub const ClusterNode = struct {
                 try c.pending.append(c.self.allocator, copy);
             }
         }.cb);
+        // As the leader every entry is slotted here, so the queue is dropped
+        // as a whole at the end instead of being rewritten for each. A crash
+        // before that finds slotted entries in it, which are skipped.
+        const leads = self.isLeader();
+        self.node.keep_queued = leads;
+        defer self.node.keep_queued = false;
+        var refused = false;
         for (pending.items) |en| {
             if (self.entryKnown(en.journal, en.id())) {
                 // The slot landed while this member was backfilling or
@@ -776,31 +979,33 @@ pub const ClusterNode = struct {
                 // on this entry is resolved here, before the queue drops it
                 // (bug 2026-08-28-localappend-completion-lost).
                 self.completePendingFor(&en);
-                self.node.queue.remove(en.journal, en.id()) catch {};
+                if (!leads) self.node.queue.remove(en.journal, en.id()) catch {};
                 continue;
             }
-            if (self.isLeader()) {
+            if (leads) {
                 _ = self.slotAndBroadcast(&en, false) catch |err| {
+                    refused = true;
                     // The embedded host's completion and the wire client's
                     // ack are resolved on both outcomes, with the refusal on
                     // the error path — otherwise the host hangs (bug
                     // 2026-08-29-reforward-queue-loses-local-completion).
-                    if (self.pending_clients.fetchRemove(en.scopedId())) |kv| {
-                        self.ackClient(kv.value, en.scopedId(), clientRefusalName(err)) catch {};
-                    }
-                    if (self.pending_locals.fetchRemove(en.scopedId())) |kv| {
-                        completeLocal(kv.value, self.io, undefined, clientRefusalName(err));
-                    }
+                    self.refusePending(en.scopedId(), clientRefusalName(err));
                     continue;
                 };
                 self.completePendingFor(&en);
-                if (self.pending_clients.fetchRemove(en.scopedId())) |kv| {
-                    self.ackClient(kv.value, en.scopedId(), "") catch {};
-                }
             } else {
                 self.sendForward(&en) catch continue;
             }
         }
+        if (!leads) return;
+        if (!refused) return self.node.queue.clear();
+        var slotted = std.ArrayListUnmanaged(entry.ScopedId).empty;
+        defer slotted.deinit(self.allocator);
+        for (pending.items) |en| {
+            if (!self.entryKnown(en.journal, en.id())) continue;
+            try slotted.append(self.allocator, en.scopedId());
+        }
+        self.node.queue.exchange(slotted.items, &.{}) catch {};
     }
 
     fn foldFor(self: *ClusterNode, journal_id: [16]u8) ?*chain.FoldState {
@@ -830,14 +1035,38 @@ pub const ClusterNode = struct {
         // Order matters: release the parked hosts *before* `waitForStop`
         // can return, so a caller that has been told the loop is down knows
         // no host thread is still waiting on it.
-        defer self.loop_exited.store(true, .release);
+        defer self.noteExited();
         defer self.releaseLocalWaiters();
+        self.mailbox.setTick(self.io, monotonicMs(self.io) + self.tick_ms.load(.acquire));
         self.bootstrapDial();
+        self.grouping = true;
+        var skipping = false;
         while (true) {
-            const ev = self.mailbox.wait(self.io) catch return;
+            if (skipping and self.stirred) {
+                skipping = false;
+                self.mailbox.resumeTicks(self.io);
+            }
+            const ev = self.mailbox.pop() orelse ev: {
+                if (self.mailbox.take(self.io)) continue;
+                // Nobody else is waiting to join the group.
+                self.commit();
+                self.trim();
+                break :ev self.mailbox.wait(self.io) catch return;
+            };
+            if (!staysInGroup(ev)) {
+                self.commit();
+                self.trim();
+            }
             switch (ev) {
                 .stop => return,
-                .tick => self.onTick() catch self.fatal(),
+                .tick => {
+                    self.onTick() catch self.fatal();
+                    // A harness's clock says nothing about when to wake up.
+                    skipping = self.options.elapsed_clock.read_fn == monotonicElapsedMs;
+                    if (skipping) if (self.nextTick()) |due| {
+                        self.mailbox.skipTicksUntil(self.io, due);
+                    };
+                },
                 .local_append => |a| self.onLocalAppend(a),
                 .local_read => |r| self.onLocalRead(r),
                 .conn_ready => |ready| self.onConnReady(
@@ -846,9 +1075,15 @@ pub const ClusterNode = struct {
                 ) catch self.fatal(),
                 .frame => |f| {
                     defer self.allocator.free(f.body);
+                    self.slot_checked = self.checkedAhead(f);
+                    defer self.slot_checked = false;
                     // Operator refusals are acked inside the handler. Anything
                     // that still errors here isolates the peer, not the loop.
                     self.onFrame(f.conn_id, f.body) catch self.closeConn(f.conn_id);
+                    if (self.more_behind) |more| {
+                        self.more_behind = null;
+                        self.askForMore(more.conn_id, more.journal_id);
+                    }
                 },
                 .peer_gone => |conn_id| self.onPeerGone(conn_id),
                 .dial_failed => |address| {
@@ -857,6 +1092,65 @@ pub const ClusterNode = struct {
                 },
             }
         }
+    }
+
+    /// Whether the signatures of a broadcast are known to hold. Checks those
+    /// of the ones waiting behind it as well.
+    fn checkedAhead(self: *ClusterNode, f: Frame) bool {
+        if (f.body.len < 2 or f.body[1] != @backingInt(message.Kind.slot)) return false;
+        const mb = &self.mailbox;
+        const at = mb.next - 1; // `f` is what `pop` returned last
+        const a = &self.ahead;
+        const control = &self.node.control.head_slot_hash;
+        if (a.batch != mb.batch or at >= a.end or !std.mem.eql(u8, &a.control, control)) {
+            a.* = .{ .batch = mb.batch, .first = at, .control = control.* };
+            a.end = @min(at + Ahead.max, mb.taken.items.len);
+            if (a.end - at < 2) return false; // one alone is no batch
+            var records: [Ahead.max]segment.Record = undefined;
+            var index: [Ahead.max]usize = undefined;
+            var n: usize = 0;
+            for (mb.taken.items[at..a.end], 0..) |ev, i| {
+                if (ev != .frame) continue;
+                records[n] = self.aheadRecord(ev.frame) orelse continue;
+                index[n] = i;
+                n += 1;
+            }
+            if (n < 2) return false;
+            var ok: [Ahead.max]bool = @splat(false);
+            chain.FoldState.verifyAhead(&self.node.control, records[0..n], ok[0..n]);
+            for (index[0..n], ok[0..n]) |i, good| a.ok[i] = good;
+        }
+        return a.ok[at - a.first];
+    }
+
+    /// The record in a member's broadcast that a data journal would fold.
+    fn aheadRecord(self: *ClusterNode, f: Frame) ?segment.Record {
+        if (f.body.len < slot_record_at) return null;
+        if (f.body[1] != @backingInt(message.Kind.slot)) return null;
+        if (f.body[2] != 0) return null; // re-slotted
+        const cs = self.conns.getPtr(f.conn_id) orelse return null;
+        if (cs.role != .member) return null;
+        const bytes = f.body[slot_record_at..];
+        const rec = segment.decodeRecord(bytes) catch return null;
+        const en = if (rec.entry) |*e| e else return null;
+        return if (rec.next_offset == bytes.len and en.kind == .data) rec else null;
+    }
+
+    /// Whether handling `ev` may leave a group open. Everything else reads or
+    /// changes state that a group must not be pending under.
+    fn staysInGroup(ev: Event) bool {
+        return switch (ev) {
+            .local_append => true,
+            .frame => |f| f.body.len > 1 and switch (f.body[1]) {
+                @backingInt(message.Kind.append),
+                @backingInt(message.Kind.checked_append),
+                @backingInt(message.Kind.forward),
+                @backingInt(message.Kind.slot),
+                => true,
+                else => false,
+            },
+            else => false,
+        };
     }
 
     /// Fatal errors stop the loop; `waitForStop` (the CLI's serve) only
@@ -895,22 +1189,27 @@ pub const ClusterNode = struct {
         }
         self.pending_locals.clearRetainingCapacity();
 
-        self.mailbox.mutex.lockUncancelable(self.io);
-        defer self.mailbox.mutex.unlock(self.io);
-        var i: usize = 0;
-        while (i < self.mailbox.events.items.len) {
-            switch (self.mailbox.events.items[i]) {
+        const mb = &self.mailbox;
+        mb.mutex.lockUncancelable(self.io);
+        defer mb.mutex.unlock(self.io);
+        mb.tick_at = Mailbox.never;
+        for ([_]*std.ArrayListUnmanaged(Event){ &mb.taken, &mb.events }) |list| {
+            const from = if (list == &mb.taken) mb.next else 0;
+            var kept = from;
+            for (list.items[from..]) |ev| switch (ev) {
                 .local_append => |a| {
                     completeLocal(a.completion, self.io, undefined, shutdown_refusal);
-                    _ = self.mailbox.events.orderedRemove(i);
                 },
                 .local_read => |r| {
                     r.completion.err = error.Canceled;
                     r.completion.sem.post(self.io);
-                    _ = self.mailbox.events.orderedRemove(i);
                 },
-                else => i += 1,
-            }
+                else => {
+                    list.items[kept] = ev;
+                    kept += 1;
+                },
+            };
+            list.shrinkRetainingCapacity(kept);
         }
     }
 
@@ -962,18 +1261,6 @@ pub const ClusterNode = struct {
                 self.allocator.free(address);
             }
         };
-    }
-
-    fn timerMain(self: *ClusterNode) error{Canceled}!void {
-        while (true) {
-            const tick = self.tick_ms.load(.acquire);
-            std.Io.sleep(
-                self.io,
-                std.Io.Duration.fromMilliseconds(tick),
-                .awake,
-            ) catch return;
-            _ = self.mailbox.post(self.io, .tick);
-        }
     }
 
     fn acceptMain(self: *ClusterNode, listener: *net.transport.Listener) error{Canceled}!void {
@@ -1042,6 +1329,7 @@ pub const ClusterNode = struct {
     // -- events --------------------------------------------------------------
 
     fn onConnReady(self: *ClusterNode, conn: net.transport.Conn, outbound: bool) !void {
+        self.stirred = true;
         const conn_id = self.next_conn_id;
         self.next_conn_id += 1;
         errdefer conn.close(self.io);
@@ -1054,6 +1342,7 @@ pub const ClusterNode = struct {
     }
 
     fn onPeerGone(self: *ClusterNode, conn_id: u64) void {
+        self.stirred = true;
         // A dead conn can strand an in-flight sync or a merge; release both.
         self.sync_in_flight = false;
         if (self.merging_to == conn_id) self.merging_to = null;
@@ -1085,6 +1374,7 @@ pub const ClusterNode = struct {
     }
 
     fn onDialFailed(self: *ClusterNode, address: []const u8) void {
+        self.stirred = true;
         var mit = self.members.valueIterator();
         while (mit.next()) |ms| {
             if (std.mem.eql(u8, ms.address, address)) {
@@ -1135,6 +1425,11 @@ pub const ClusterNode = struct {
             return;
         }
         switch (msg) {
+            // `onHeartbeat` decides for itself.
+            .heartbeat, .read_req, .members_req => {},
+            else => self.stirred = true,
+        }
+        switch (msg) {
             .hello => |h| try self.onHello(conn_id, h),
             .hello_ack => |a| try self.onHelloAck(conn_id, a),
             .append => |a| try self.onAppend(conn_id, a),
@@ -1171,7 +1466,50 @@ pub const ClusterNode = struct {
         };
     }
 
+    /// When the next tick can do anything, given that nothing happens before
+    /// it: a tick only compares the time with what the last one and the
+    /// events since then left behind. Null when it has to be the next one,
+    /// because work is under way that ticks drive or retry. `Mailbox.never`
+    /// when only an event can give it something to do.
+    ///
+    /// Every reading of the clock in `onTick` has its line here.
+    pub fn nextTick(self: *ClusterNode) ?u64 {
+        if (self.stirred or self.isSyncing() or self.sync_in_flight) return null;
+        var due: u64 = Mailbox.never;
+        const suspect_after = self.settingU64("cluster.suspect_after_ms", 5000);
+        // The leader's tick reads its queue, and stops the node when the file
+        // is damaged; and the checkpoint cadence is on the wall clock, which
+        // can step.
+        if (self.isLeader()) return null;
+        var mit = self.members.iterator();
+        while (mit.next()) |kv| {
+            const ms = kv.value_ptr;
+            if (ms.state != .lost and ms.last_heard_ms != 0) {
+                due = @min(due, ms.last_heard_ms +| suspect_after);
+            }
+            if (ms.conn_id != null) {
+                due = @min(due, ms.next_heartbeat_ms);
+            } else if (ms.dial_at_ms != 0) {
+                due = @min(due, ms.dial_at_ms);
+            }
+        }
+        var sit = self.seed_retry.iterator();
+        while (sit.next()) |seed| {
+            if (!self.connectedTo(seed.key_ptr.*)) due = @min(due, seed.value_ptr.*);
+        }
+        return due;
+    }
+
+    fn connectedTo(self: *ClusterNode, address: []const u8) bool {
+        var it = self.members.valueIterator();
+        while (it.next()) |ms| {
+            if (ms.conn_id != null and std.mem.eql(u8, ms.address, address)) return true;
+        }
+        return false;
+    }
+
     fn onTick(self: *ClusterNode) !void {
+        self.stirred = false;
         const now = self.elapsedMs();
         self.updateTick();
         const heartbeat_ms = self.settingU64("cluster.heartbeat_ms", 1000);
@@ -1190,6 +1528,7 @@ pub const ClusterNode = struct {
 
         // Reconcile membership (joins folded), heartbeats, failure detection.
         try self.syncMembersFromFold();
+        var beat: ?[2 + message.heartbeat_len]u8 = null;
         var mit = self.members.keyIterator();
         while (mit.next()) |id| {
             const ms = self.members.getPtr(id.*) orelse continue;
@@ -1230,7 +1569,10 @@ pub const ClusterNode = struct {
                 // live lowering of the interval had the same lag.
                 const waiting = ms.next_heartbeat_ms -| now;
                 if (now >= ms.next_heartbeat_ms or waiting > heartbeat_ms) {
-                    self.sendHeartbeat(ms) catch {};
+                    if (beat == null) beat = self.heartbeatFrame();
+                    if (self.conns.getPtr(ms.conn_id.?)) |cs| {
+                        cs.conn.send(self.io, &beat.?) catch {};
+                    }
                     ms.next_heartbeat_ms = now + heartbeat_ms;
                 }
             } else if (ms.dial_at_ms != 0 and now >= ms.dial_at_ms) {
@@ -1246,7 +1588,7 @@ pub const ClusterNode = struct {
             defer targets.deinit(self.allocator);
             var kit = self.members.keyIterator();
             while (kit.next()) |id| {
-                const ms = self.members.get(id.*) orelse continue;
+                const ms = self.members.getPtr(id.*) orelse continue;
                 if (ms.state == .lost and ms.last_heard_ms != 0 and
                     now -| ms.last_heard_ms >= evict_after)
                 {
@@ -1278,15 +1620,7 @@ pub const ClusterNode = struct {
         var sit = self.seed_retry.iterator();
         while (sit.next()) |seed_entry| {
             if (now < seed_entry.value_ptr.*) continue;
-            var connected = false;
-            var cmit = self.members.valueIterator();
-            while (cmit.next()) |ms| {
-                if (ms.conn_id != null and std.mem.eql(u8, ms.address, seed_entry.key_ptr.*)) {
-                    connected = true;
-                    break;
-                }
-            }
-            if (connected) continue;
+            if (self.connectedTo(seed_entry.key_ptr.*)) continue;
             self.spawnDial(self.allocator.dupe(u8, seed_entry.key_ptr.*) catch continue);
             seed_entry.value_ptr.* = now + 2000;
         }
@@ -1295,6 +1629,12 @@ pub const ClusterNode = struct {
     /// A `leave` by the leader evicting a member (PRD 0003 *Leave and
     /// seniority*).
     fn evictMember(self: *ClusterNode, member_id: [16]u8) !void {
+        // One that has left already is refused without looking at the
+        // signatures. The refused entry still uses up its number.
+        if (self.node.control.memberById(member_id) == null) {
+            const jid = self.node.control.journal_id;
+            return self.noteBuilt(jid, self.nextAuthorSeq(jid));
+        }
         var buf: [16]u8 = undefined;
         membership.encodeLeavePayload(.{ .member_id = member_id }, &buf);
         _ = try self.authorControl(.leave, &buf);
@@ -1363,8 +1703,14 @@ pub const ClusterNode = struct {
     fn slotQueuedEntries(self: *ClusterNode) !void {
         const Ctx = struct {
             self: *ClusterNode,
+            /// No chain has moved since the fold refused all that is left, so
+            /// it would refuse it again, for the price of the signatures.
+            refused: bool,
+            /// Something other than a verdict of the fold stopped an entry.
+            again: bool = false,
         };
-        var ctx = Ctx{ .self = self };
+        const refused = if (self.refused_at) |at| at == self.chainStamp() else false;
+        var ctx = Ctx{ .self = self, .refused = refused };
         try self.node.queue.scan(&ctx, struct {
             fn cb(c: *Ctx, en: *const entry.Entry) anyerror!void {
                 if (!std.mem.eql(u8, &en.author, &c.self.node.member_id)) return;
@@ -1375,6 +1721,7 @@ pub const ClusterNode = struct {
                     c.self.completePendingFor(en);
                     return;
                 }
+                if (c.refused) return;
                 _ = c.self.slotAndBroadcast(en, false) catch |err| {
                     // A refusal is this entry's, not the node's: a bare
                     // `try` here left the queue scan and reached `onTick`'s
@@ -1384,12 +1731,8 @@ pub const ClusterNode = struct {
                     // `reforwardQueue`'s branch acks the waiters and moves
                     // on; both queue-drain paths now do (bug
                     // 2026-08-28-sweep3-slotqueued-refusal-fatal).
-                    if (c.self.pending_clients.fetchRemove(en.scopedId())) |kv| {
-                        c.self.ackClient(kv.value, en.scopedId(), clientRefusalName(err)) catch {};
-                    }
-                    if (c.self.pending_locals.fetchRemove(en.scopedId())) |kv| {
-                        completeLocal(kv.value, c.self.io, undefined, clientRefusalName(err));
-                    }
+                    if (chain.refusalName(err) == null) c.again = true;
+                    c.self.refusePending(en.scopedId(), clientRefusalName(err));
                     return;
                 };
                 if (c.self.pending_clients.fetchRemove(en.scopedId())) |kv| {
@@ -1400,6 +1743,17 @@ pub const ClusterNode = struct {
                 }
             }
         }.cb);
+        if (!refused) self.refused_at = if (ctx.again) null else self.chainStamp();
+    }
+
+    /// Changes whenever any chain does: each only grows, except in a merge,
+    /// which moves the control chain.
+    fn chainStamp(self: *ClusterNode) u64 {
+        var hash = std.hash.Wyhash.init(self.node.queue.queued_bytes);
+        hash.update(&self.node.control.head_slot_hash);
+        var it = self.node.journals.valueIterator();
+        while (it.next()) |js| hash.update(&js.*.fold.head_slot_hash);
+        return hash.final();
     }
 
     /// The leader's checkpoint cadence (PRD 0002 phase 4): emits a
@@ -1496,9 +1850,13 @@ pub const ClusterNode = struct {
     }
 
     fn sendMessage(self: *ClusterNode, conn_id: u64, m: message.Message) !void {
+        self.commit();
         const cs = self.conns.get(conn_id) orelse return error.NoConn;
-        const body = try self.allocator.alloc(u8, message.encodedLen(m));
-        defer self.allocator.free(body);
+        const len = message.encodedLen(m);
+        // Room for any ack, request or hello; only pages are larger.
+        var small: [512]u8 = undefined;
+        const body = if (len <= small.len) small[0..len] else try self.allocator.alloc(u8, len);
+        defer if (len > small.len) self.allocator.free(body);
         message.encode(m, body);
         try cs.conn.send(self.io, body);
     }
@@ -1516,30 +1874,94 @@ pub const ClusterNode = struct {
     ) error{ StopServing, OutOfMemory }!void {
         const size = segment.recordSize(sl, en);
         if (bytes.* > 0 and bytes.* + size > @as(usize, max_bytes)) return error.StopServing;
-        const buf = try self.allocator.alloc(u8, size);
-        defer self.allocator.free(buf);
-        segment.encodeRecord(sl, en, buf);
-        try records.appendSlice(self.allocator, buf);
+        // A few steps to a full page rather than one per half again; never more
+        // room than the page may use, unless this one record needs it.
+        const need = records.items.len + size;
+        if (need > records.capacity) try records.ensureTotalCapacityPrecise(
+            self.allocator,
+            @max(need, @min(records.capacity *| 16, max_bytes)),
+        );
+        segment.encodeRecord(sl, en, records.addManyAsSliceAssumeCapacity(size));
         bytes.* += size;
+    }
+
+    /// A page of records under construction, already the body of the frame
+    /// that will carry it: `head_len` bytes for the caller to fill in, then
+    /// the records.
+    const Page = struct {
+        self: *ClusterNode,
+        body: std.ArrayListUnmanaged(u8) = .empty,
+        /// Of records, in `body`.
+        bytes: usize = 0,
+        max_bytes: u32,
+        /// Just past the last record on the page.
+        next: slot.Position,
+
+        fn init(self: *ClusterNode, head_len: usize, max_bytes: u32, next: slot.Position) !Page {
+            const max = @min(max_bytes, net.framing.max_body_bytes);
+            var page = Page{ .self = self, .max_bytes = max, .next = next };
+            try page.body.ensureTotalCapacityPrecise(self.allocator, head_len + 2);
+            page.body.items.len = head_len;
+            return page;
+        }
+
+        /// A `retain = none` compacted record has no entry, but its slot is
+        /// still a link in the chain: the next full record chains to this
+        /// slot's hash. Dropping it from a sync page left the requester
+        /// unable to chain that record to its own head, so `onSyncPage`
+        /// treated it as a divergence and never advanced the cursor - the
+        /// same window was re-requested on every tick and the backfill never
+        /// terminated (bug 2026-08-28-sweep3-backfill-compacted-chain-loop).
+        /// The wire read serves the same marker, so it matches the local
+        /// read's (removed) row (bug 2026-08-29-wire-read-drops-compacted-slots).
+        fn add(page: *Page, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+            if (en) |e| {
+                try page.self.encodeRecordIntoPage(
+                    &page.body,
+                    sl,
+                    e,
+                    &page.bytes,
+                    page.max_bytes,
+                );
+            } else {
+                const size = segment.slotOnlyRecordSize();
+                if (page.bytes > 0 and page.bytes + size > @as(usize, page.max_bytes))
+                    return error.StopServing;
+                const out = try page.body.addManyAsSlice(page.self.allocator, size);
+                segment.encodeSlotOnlyRecord(sl, out);
+                page.bytes += size;
+            }
+            page.next = sl.position().next();
+        }
+    };
+
+    /// Sends a page whose frame has been completed.
+    fn sendPage(self: *ClusterNode, conn_id: u64, page: *const Page) !void {
+        self.commit();
+        const cs = self.conns.get(conn_id) orelse return error.NoConn;
+        try cs.conn.send(self.io, page.body.items);
     }
 
     fn broadcastToMembers(self: *ClusterNode, m: message.Message) void {
         const body = self.allocator.alloc(u8, message.encodedLen(m)) catch return;
         defer self.allocator.free(body);
         message.encode(m, body);
+        self.broadcast(&.{body});
+    }
+
+    /// Sends encoded frames, in order, to every connected member.
+    fn broadcast(self: *ClusterNode, bodies: []const []const u8) void {
         var it = self.conns.valueIterator();
         while (it.next()) |cs| {
             if (cs.member_id == null) continue;
-            cs.conn.send(self.io, body) catch {};
+            cs.conn.sendAll(self.io, bodies) catch {};
         }
     }
 
-    fn sendHeartbeat(self: *ClusterNode, ms: *MemberState) !void {
-        const conn_id = ms.conn_id orelse return;
-        const cs = self.conns.get(conn_id) orelse return error.NoConn;
-        // The heartbeat body is fixed-size; a stack buffer avoids a heap
-        // allocation per member per heartbeat interval (the most frequent
-        // steady-state message in a cluster).
+    /// The heartbeat of one round, the same for every member. Its body is
+    /// fixed-size; returning it by value avoids a heap allocation for the
+    /// most frequent steady-state message in a cluster.
+    fn heartbeatFrame(self: *ClusterNode) [2 + message.heartbeat_len]u8 {
         var body: [2 + message.heartbeat_len]u8 = undefined;
         message.encode(.{ .heartbeat = .{
             .member_id = self.node.member_id,
@@ -1547,7 +1969,7 @@ pub const ClusterNode = struct {
             .head = self.node.control.head orelse .{ .epoch = 0, .seq = 0 },
             .last_ack = self.node.control.head orelse .{ .epoch = 0, .seq = 0 },
         } }, &body);
-        try cs.conn.send(self.io, &body);
+        return body;
     }
 
     /// Closes a connection, marking its member lost and scheduling a redial.
@@ -1555,6 +1977,8 @@ pub const ClusterNode = struct {
     /// with EOF), and the reader's peer-gone notice destroys it — the loop
     /// never frees a conn its reader may still be using.
     fn closeConn(self: *ClusterNode, conn_id: u64) void {
+        self.commit();
+        self.stirred = true;
         const cs = self.conns.getPtr(conn_id) orelse return;
         if (cs.closing) return;
         cs.closing = true;
@@ -1663,8 +2087,11 @@ pub const ClusterNode = struct {
         if (self.node.control.epoch == null) return false;
         if (self.isSyncing()) return false;
         const inputs = self.electionInputs();
-        const views = try self.viewsFor();
-        defer self.allocator.free(views);
+        // Asked once per write: most clusters fit on the stack.
+        var buffer: [16 * @sizeOf(election.View)]u8 align(@alignOf(election.View)) = undefined;
+        var first: std.heap.BufferFirstAllocator = .init(&buffer, self.allocator);
+        const views = try self.viewsIn(first.allocator());
+        defer first.allocator().free(views);
         return election.leader(inputs, views) == null;
     }
 
@@ -1945,6 +2372,7 @@ pub const ClusterNode = struct {
     /// durably, then slot as leader or forward. The completion is posted
     /// exactly once on every path — a refusal or the slotted entry id.
     fn onLocalAppend(self: *ClusterNode, a: LocalAppend) void {
+        self.stirred = true;
         const refuse = struct {
             fn go(c: *ClusterNode, completion: *LocalCompletion, refusal: []const u8) void {
                 completeLocal(completion, c.io, undefined, refusal);
@@ -1974,30 +2402,334 @@ pub const ClusterNode = struct {
             refuse(self, a.completion, no_leader_refusal);
             return;
         }
-        const en = self.signedEntry(.data, jid, a.payload, a.ttl_ms) catch |err| {
+        self.writeOwn(jid, a.payload, a.ttl_ms, .{ .local = a.completion }) catch |err|
             refuse(self, a.completion, clientRefusalName(err));
-            return;
+    }
+
+    /// This member's own append, for a wire client and an embedded host
+    /// alike: sign it, make it durable, then slot it or forward it. An error
+    /// is the refusal its caller hands back; without one, `origin` hears of
+    /// the entry once it is slotted and durable.
+    fn writeOwn(
+        self: *ClusterNode,
+        jid: [16]u8,
+        payload: []const u8,
+        ttl_ms: u64,
+        origin: Origin,
+    ) !void {
+        const q = self.node.queue;
+        var en = self.unsignedEntry(jid, payload, ttl_ms);
+        const size = queueSize(&en);
+        try self.makeRoom(jid, size, true);
+        // What a group before this one leaves in the queue is gone by now.
+        if (q.queued_bytes + size > q.max_bytes) return error.QueueFull;
+        errdefer self.emptyStaging();
+        // A host's own bytes stay where they are until it is answered.
+        if (origin != .local) en.payload = try self.staging.allocator().dupe(u8, payload);
+        try self.noteBuilt(jid, en.author_seq);
+        self.writes.appendAssumeCapacity(.{ .en = en, .origin = origin });
+        self.writes_bytes += size;
+        if (!self.grouping) self.commit();
+    }
+
+    /// Takes a follower's entry to be slotted in its turn.
+    fn writeForwarded(self: *ClusterNode, en: *const entry.Entry, conn_id: u64) !void {
+        const size = queueSize(en);
+        try self.makeRoom(en.journal, size, false);
+        var copy = en.*;
+        copy.payload = try self.staging.allocator().dupe(u8, en.payload);
+        self.writes.appendAssumeCapacity(.{ .en = copy, .origin = .{ .forward = conn_id } });
+        self.writes_bytes += size;
+        if (!self.grouping) self.commit();
+    }
+
+    fn unsignedEntry(
+        self: *ClusterNode,
+        journal_id: [16]u8,
+        payload: []const u8,
+        ttl_ms: u64,
+    ) entry.Entry {
+        return .{
+            .kind = .data,
+            .journal = journal_id,
+            .author = self.node.member_id,
+            .author_seq = self.nextAuthorSeq(journal_id),
+            .author_ts_ms = self.nowMs(),
+            .ttl_ms = ttl_ms,
+            .payload_hash = undefined, // both by `entry.sealMany`
+            .signature = undefined,
+            .payload_len = @intCast(payload.len),
+            .payload_omitted = false,
+            .payload = payload,
         };
-        self.node.queue.append(&en) catch |err| {
-            refuse(self, a.completion, clientRefusalName(err));
-            return;
+    }
+
+    fn queueSize(en: *const entry.Entry) u64 {
+        return queue.record_prefix_len + entry.header_len + en.payload.len;
+    }
+
+    /// Ends the group in `writes` unless another write can join it.
+    fn makeRoom(self: *ClusterNode, journal_id: [16]u8, size: u64, mine: bool) !void {
+        const q = self.node.queue;
+        if (self.writes.items.len != 0) {
+            const first = &self.writes.items[0];
+            const joins = self.writes.items.len < max_group and
+                self.writes_bytes + size <= max_group_bytes and
+                mine == (first.origin != .forward) and
+                std.mem.eql(u8, &journal_id, &first.en.journal);
+            if (!joins) self.commit();
+        }
+        // Nothing is refused for the room that others only take for now.
+        if (mine and q.queued_bytes + self.writes_bytes + size > q.max_bytes) {
+            self.commit();
+            self.trim();
+        }
+        try self.writes.ensureUnusedCapacity(self.allocator, 1);
+    }
+
+    // -- group commit --------------------------------------------------------
+
+    /// Handles the writes that wait, and says so to whoever waits for them.
+    /// Afterwards nothing is open: all that this member has said it holds is
+    /// as durable as `storage.fsync` makes it.
+    fn commit(self: *ClusterNode) void {
+        if (self.writes.items.len == 0) return;
+        const outermost = !self.committing;
+        self.committing = true;
+        const group = self.writes;
+        self.writes = .empty;
+        self.writes_bytes = 0;
+        if (group.items[0].origin == .forward)
+            _ = self.slotAll(group.items)
+        else
+            self.commitMine(group.items);
+        // One written again on its own has started a list of its own.
+        self.writes.deinit(self.allocator);
+        self.writes = group;
+        self.writes.clearRetainingCapacity();
+        if (outermost) self.committing = false;
+        self.emptyStaging();
+    }
+
+    /// Drops the entries in `trims` from the queue file, which is rewritten
+    /// once for all of them. Until then a crash leaves entries there that are
+    /// slotted, as one could before; they are recognised and skipped.
+    fn trim(self: *ClusterNode) void {
+        if (self.trims.items.len == 0) return;
+        self.node.queue.exchange(self.trims.items, &.{}) catch {};
+        self.trims.clearRetainingCapacity();
+    }
+
+    fn emptyStaging(self: *ClusterNode) void {
+        if (self.committing or self.writes.items.len != 0) return;
+        _ = self.staging.reset(.{ .retain_with_limit = 64 * 1024 });
+    }
+
+    /// My own writes: sign them, make them durable in the queue, then slot
+    /// them as the leader, or forward them to it.
+    fn commitMine(self: *ClusterNode, group: []Write) void {
+        const queued, const failure = self.queueAll(group);
+        if (!self.isLeader()) self.forwardAll(group[0..queued]);
+        const done = if (self.isLeader()) self.slotAll(group[0..queued]) else queued;
+        if (done < queued) {
+            // The disk failed the one before. Alone, the rest would not even
+            // be in the queue yet.
+            var bytes: u64 = 0;
+            for (group[done..queued]) |*w| bytes += queueSize(&w.en);
+            self.node.queue.cut(bytes) catch {};
+            return self.writeSingly(group[done..]);
+        }
+        const err = failure orelse return;
+        // The first one that is not in the queue is refused, and its number is
+        // not used up.
+        const failed = &group[queued];
+        self.my_seq.putAssumeCapacity(failed.en.journal, failed.en.author_seq);
+        self.refuseWrite(failed.origin, clientRefusalName(err));
+        self.writeSingly(group[queued + 1 ..]);
+    }
+
+    /// Starts over with writes of mine after the disk has failed one of their
+    /// group, as if they only arrived now and nothing waited behind them.
+    fn writeSingly(self: *ClusterNode, group: []const Write) void {
+        const grouping = self.grouping;
+        self.grouping = false;
+        defer self.grouping = grouping;
+        for (group, 0..) |*w, i| {
+            // Whoever comes next takes over the number of one that failed.
+            if (i == 0) self.my_seq.putAssumeCapacity(
+                w.en.journal,
+                @min(w.en.author_seq, self.my_seq.get(w.en.journal).?),
+            );
+            self.writeOwn(w.en.journal, w.en.payload, w.en.ttl_ms, w.origin) catch |err|
+                self.refuseWrite(w.origin, clientRefusalName(err));
+        }
+    }
+
+    /// Signs a group and makes it durable in the queue. Returns how many are,
+    /// and why the next one is not.
+    fn queueAll(self: *ClusterNode, group: []Write) struct { usize, ?anyerror } {
+        const q = self.node.queue;
+        var entries: [max_group]entry.Entry = undefined;
+        const all = entries[0..group.len];
+        for (all, group) |*en, *w| en.* = w.en;
+        const key = self.node.key() catch |err| return .{ 0, err };
+        entry.sealMany(key, all) catch |err| return .{ 0, err };
+        for (all, group) |*en, *w| w.en = en.*;
+        // Several records written before one sync may survive a power loss
+        // with a hole in front of them, and the queue then refuses to open. So
+        // each has a sync of its own - or all go into a new file that takes
+        // the old one's place whole, which costs two however many there are.
+        if (q.fsync != .never and all.len > 2 and q.queued_bytes <= 64 * 1024) {
+            if (q.exchange(self.trims.items, all)) {
+                self.trims.clearRetainingCapacity();
+                return .{ all.len, null };
+            } else |err| if (err == error.NotDurable) {
+                // A sync that fails refuses the first write that meets it,
+                // and leaves that one in the file.
+                const policy = q.fsync;
+                q.fsync = .never;
+                defer q.fsync = policy;
+                q.append(&all[0]) catch |e| return .{ 0, e };
+                return .{ 0, err };
+            }
+            // Otherwise it was only this way of writing them that failed.
+        }
+        for (all, 0..) |*en, i| q.append(en) catch |err| return .{ i, err };
+        return .{ all.len, null };
+    }
+
+    /// Forwards entries that are durable in the queue. With no leader
+    /// reachable, or a send that fails, they stay there; `reforwardQueue`
+    /// sends them once a leader exists.
+    fn forwardAll(self: *ClusterNode, group: []const Write) void {
+        if (self.leaderConnId()) |lid| if (self.conns.get(lid)) |cs| {
+            var bodies: [max_group][]const u8 = undefined;
+            const arena = self.staging.allocator();
+            const n = for (group, 0..) |*w, i| {
+                bodies[i] = forwardFrame(arena, &w.en) catch break i;
+            } else group.len;
+            if (n != 0) cs.conn.sendAll(self.io, bodies[0..n]) catch {};
         };
-        self.noteBuilt(jid, en.author_seq) catch |err| {
-            refuse(self, a.completion, clientRefusalName(err));
-            return;
-        };
-        if (self.isLeader()) {
-            _ = self.slotAndBroadcast(&en, false) catch |err| {
-                refuse(self, a.completion, clientRefusalName(err));
-                return;
+        for (group) |*w| {
+            const id = w.en.scopedId();
+            switch (w.origin) {
+                .client => |conn_id| self.pending_clients.put(self.allocator, id, conn_id) catch
+                    self.closeConn(conn_id),
+                .local => |completion| self.pending_locals.put(
+                    self.allocator,
+                    id,
+                    completion,
+                ) catch completeLocal(completion, self.io, undefined, "internal"),
+                .forward => unreachable, // `commit` slots those
+            }
+        }
+    }
+
+    /// Slots entries as the leader, in the order they arrived. The slots are
+    /// made and every signature is checked for all of them first, a batch
+    /// costing far less than as many single checks. What a batch does not
+    /// accept is checked again at its turn, and so is refused as it always
+    /// was; after a refusal the rest get slots that chain on without it.
+    ///
+    /// Each has its slot synced before the next one is written. Several under
+    /// one sync could survive a power loss with a hole in front of them, which
+    /// the open refuses as damage. The queue would have the entries of this
+    /// member, but not say whether anyone has been told of their slots.
+    ///
+    /// Returns how many it got to: all, unless the disk failed one of mine.
+    fn slotAll(self: *ClusterNode, group: []const Write) usize {
+        if (group.len == 0) return 0;
+        var records: [max_group]segment.Record = undefined;
+        var ok: [max_group]bool = @splat(false);
+        const ready = group.len > 1 and self.slotAhead(group, records[0..group.len], &ok);
+        for (group, 0..) |*w, i| {
+            const made = if (ready) &records[i].slot else null;
+            self.slotOne(&w.en, w.origin, made, ok[i], group.len > 1) catch |err| {
+                // One of mine that is refused stays in the queue.
+                self.refuseWrite(w.origin, clientRefusalName(err));
+                if (chain.refusalName(err) == null and w.origin != .forward) return i + 1;
             };
-            completeLocal(a.completion, self.io, en.id(), "");
-        } else {
-            self.sendForward(&en) catch {};
-            self.pending_locals.put(self.allocator, en.scopedId(), a.completion) catch {
-                refuse(self, a.completion, "internal");
-                return;
-            };
+        }
+        return group.len;
+    }
+
+    /// Fills in the slots a group gets if none of it is refused, and checks
+    /// them.
+    fn slotAhead(
+        self: *ClusterNode,
+        group: []const Write,
+        records: []segment.Record,
+        ok: []bool,
+    ) bool {
+        const fold = self.foldFor(group[0].en.journal) orelse return false;
+        const number = self.epochNumber();
+        var last_ts = fold.last_slot_ts_ms;
+        var prev_hash = fold.head_slot_hash;
+        var seq: u64 = if (fold.head) |h| if (h.epoch == number) h.seq + 1 else 1 else 1;
+        for (group, records) |*w, *rec| {
+            const sl = self.reslot(&w.en, prev_hash, seq, last_ts) catch return false;
+            rec.* = .{ .slot = sl, .entry = w.en, .next_offset = 0 };
+            prev_hash = slot.slotHash(&sl);
+            last_ts = sl.slot_ts_ms;
+            seq += 1;
+        }
+        chain.FoldState.verifyAhead(&self.node.control, records, ok[0..records.len]);
+        return true;
+    }
+
+    /// Slots one entry, broadcasts it and answers `origin`. An error means it
+    /// was not slotted. With `more` to come from the queue, `commit` drops
+    /// them from it together: each on its own would rewrite the file.
+    fn slotOne(
+        self: *ClusterNode,
+        en: *const entry.Entry,
+        origin: Origin,
+        made: ?*const slot.Slot,
+        checked: bool,
+        more: bool,
+    ) !void {
+        const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
+        try self.trims.ensureUnusedCapacity(self.allocator, 1);
+        // A slot made ahead is this entry's as long as the one before it was
+        // not refused.
+        const ready = made != null and
+            std.mem.eql(u8, &made.?.prev_slot_hash, &fold.head_slot_hash);
+        const sl = if (ready) made.?.* else try self.node.slotFor(fold, en);
+        const body = try slotFrame(self.staging.allocator(), &sl, en, false);
+        const later = more and std.mem.eql(u8, &en.author, &self.node.member_id);
+        {
+            self.node.keep_queued = later;
+            self.node.checked = ready and checked;
+            self.node.slotting = true;
+            defer {
+                self.node.keep_queued = false;
+                self.node.checked = false;
+                self.node.slotting = false;
+            }
+            try self.node.applyReplicated(en.journal, &sl, en, false, body[slot_record_at..]);
+        }
+        if (later) self.trims.appendAssumeCapacity(en.scopedId());
+        self.broadcast(&.{body});
+        self.answer(origin, en.scopedId());
+    }
+
+    /// Tells whoever wrote an entry why it was not slotted.
+    fn refuseWrite(self: *ClusterNode, origin: Origin, refusal: []const u8) void {
+        switch (origin) {
+            .client => |conn_id| self.ackClient(conn_id, null, refusal) catch
+                self.closeConn(conn_id),
+            .local => |completion| completeLocal(completion, self.io, undefined, refusal),
+            .forward => |conn_id| self.closeConn(conn_id),
+        }
+    }
+
+    /// Tells whoever wrote an entry that it is slotted and durable. A
+    /// follower's forward is answered by the broadcast.
+    fn answer(self: *ClusterNode, origin: Origin, id: entry.ScopedId) void {
+        switch (origin) {
+            .client => |conn_id| self.ackClient(conn_id, id, "") catch self.closeConn(conn_id),
+            .local => |completion| completeLocal(completion, self.io, id.id, ""),
+            .forward => {},
         }
     }
 
@@ -2095,30 +2827,8 @@ pub const ClusterNode = struct {
             try self.ackClient(conn_id, null, no_leader_refusal);
             return;
         }
-        const en = self.signedEntry(.data, jid, a.payload, a.ttl_ms) catch |err| {
+        self.writeOwn(jid, a.payload, a.ttl_ms, .{ .client = conn_id }) catch |err|
             try self.ackClient(conn_id, null, clientRefusalName(err));
-            return;
-        };
-        self.node.queue.append(&en) catch |err| {
-            try self.ackClient(conn_id, null, clientRefusalName(err));
-            return;
-        };
-        self.noteBuilt(jid, en.author_seq) catch |err| {
-            try self.ackClient(conn_id, null, clientRefusalName(err));
-            return;
-        };
-        if (self.isLeader()) {
-            _ = self.slotAndBroadcast(&en, false) catch |err| {
-                try self.ackClient(conn_id, null, clientRefusalName(err));
-                return;
-            };
-            try self.ackClient(conn_id, en.scopedId(), "");
-        } else {
-            // Keep the client waiting on the durable queue; a send miss is
-            // retried when a leader is reachable (reforwardQueue).
-            self.sendForward(&en) catch {};
-            try self.pending_clients.put(self.allocator, en.scopedId(), conn_id);
-        }
     }
 
     fn onForward(self: *ClusterNode, conn_id: u64, f: message.Forward) !void {
@@ -2190,7 +2900,18 @@ pub const ClusterNode = struct {
                 return;
             }
             if (self.entryKnown(en.journal, en.id())) return; // already slotted
-            _ = try self.slotAndBroadcast(&en, false);
+            // One that is still waiting for its turn may be this very entry,
+            // and one of mine may take the number of one that is.
+            const waits = for (self.writes.items) |*w| {
+                if (std.meta.eql(w.en.scopedId(), en.scopedId())) break true;
+            } else false;
+            const mine = std.mem.eql(u8, &en.author, &self.node.member_id);
+            if (waits or mine) {
+                self.commit();
+                if (self.entryKnown(en.journal, en.id())) return;
+            }
+            try self.writeForwarded(&en, conn_id);
+            if (mine) self.commit();
         } else if (self.leaderConnId()) |lid| {
             try self.sendMessage(lid, .{ .forward = f });
         }
@@ -2258,6 +2979,7 @@ pub const ClusterNode = struct {
         en: *const entry.Entry,
         reslotted: bool,
     ) !slot.Slot {
+        self.commit();
         const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
         const sl = try self.node.slotFor(fold, en);
         // Branch facts use the pre-apply epoch number: the fold's epoch
@@ -2265,10 +2987,12 @@ pub const ClusterNode = struct {
         // (bug 2026-08-30-three-member-merge-strands-the-losing-follower).
         const prev_head = self.node.control.head;
         const prev_epoch_number = if (self.node.control.epoch) |ep| ep.number else 0;
-        const record = try self.allocator.alloc(u8, segment.recordSize(&sl, en));
-        defer self.allocator.free(record);
-        segment.encodeRecord(&sl, en, record);
-        try self.node.applyReplicated(en.journal, &sl, en, reslotted, record);
+        const body = try slotFrame(self.allocator, &sl, en, reslotted);
+        defer self.allocator.free(body);
+        self.node.slotting = true;
+        defer self.node.slotting = false;
+        try self.node.applyReplicated(en.journal, &sl, en, reslotted, body[slot_record_at..]);
+        self.stirred = true;
         if (en.kind == .epoch) {
             if (self.node.control.epoch) |ep| {
                 if (ep.number > prev_epoch_number and prev_head != null) {
@@ -2277,13 +3001,27 @@ pub const ClusterNode = struct {
                 }
             }
         }
-        self.broadcastToMembers(.{ .slot = .{
-            .reslotted = reslotted,
-            .record = record,
-            .sl = sl,
-            .en = en.*,
-        } });
+        self.broadcast(&.{body});
         return sl;
+    }
+
+    /// Where the record starts in a `slot` frame's body: after the version,
+    /// the kind, the re-slot flag and the record's length.
+    const slot_record_at = 2 + 1 + 4;
+
+    /// The broadcast of a slot, encoded once: the store writes the record out
+    /// of the frame, and every member gets the same bytes.
+    fn slotFrame(
+        allocator: std.mem.Allocator,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        reslotted: bool,
+    ) ![]u8 {
+        const body = try allocator.alloc(u8, slot_record_at + segment.recordSize(sl, en));
+        body[0] = message.version;
+        body[1] = @backingInt(message.Kind.slot);
+        message.encodeSlot(reslotted, sl, en, body[2..]);
+        return body;
     }
 
     /// The leader's control-entry step for the control journal (join, merge,
@@ -2324,6 +3062,7 @@ pub const ClusterNode = struct {
     /// else. `appendEpoch` is the first shape; a mode change is the second
     /// (PRD 0003 *Live reconfiguration*).
     fn appendEpochFor(self: *ClusterNode, reason: epoch.Reason, new_leader: [16]u8) !void {
+        self.stirred = true;
         const fold = &self.node.control;
         const number = fold.epoch.?.number + 1;
         var payload: [epoch.epoch_payload_len]u8 = undefined;
@@ -2346,18 +3085,15 @@ pub const ClusterNode = struct {
         const prev_head = self.node.control.head;
         // Encode once for the store write and the broadcast, as in
         // `slotAndBroadcast`.
-        const record = try self.allocator.alloc(u8, segment.recordSize(&sl, &en));
-        defer self.allocator.free(record);
-        segment.encodeRecord(&sl, &en, record);
+        const body = try slotFrame(self.allocator, &sl, &en, false);
+        defer self.allocator.free(body);
+        const record = body[slot_record_at..];
+        self.node.slotting = true;
+        defer self.node.slotting = false;
         try self.node.applyReplicated(fold.journal_id, &sl, &en, false, record);
         self.branch_start = sl.position();
         self.common_tail = prev_head;
-        self.broadcastToMembers(.{ .slot = .{
-            .reslotted = false,
-            .record = record,
-            .sl = sl,
-            .en = en,
-        } });
+        self.broadcast(&.{body});
         // Queued writes from the previous term: this member is now the
         // leader, so slot them rather than waiting for a forward target.
         try self.reforwardQueue();
@@ -2371,17 +3107,22 @@ pub const ClusterNode = struct {
             return;
         };
         const cs = self.conns.get(lid) orelse return error.NoConn;
-        // One allocation for the whole frame body (version | kind | u32 len |
-        // entry) instead of an entry buffer copied into a second message
-        // buffer.
-        const entry_len = entry.header_len + en.payload.len;
-        const body = try self.allocator.alloc(u8, 2 + 4 + entry_len);
+        const body = try forwardFrame(self.allocator, en);
         defer self.allocator.free(body);
+        try cs.conn.send(self.io, body);
+    }
+
+    /// One allocation for the whole frame body (version | kind | u32 len |
+    /// entry) instead of an entry buffer copied into a second message buffer.
+    fn forwardFrame(allocator: std.mem.Allocator, en: *const entry.Entry) ![]u8 {
+        const entry_len = entry.header_len + en.payload.len;
+        const body = try allocator.alloc(u8, 2 + 4 + entry_len);
+        errdefer allocator.free(body);
         body[0] = message.version;
         body[1] = @backingInt(message.Kind.forward);
         std.mem.writeInt(u32, body[2..6], @intCast(entry_len), .little);
         try entry.encode(en, body[6..]);
-        try cs.conn.send(self.io, body);
+        return body;
     }
 
     fn leaderConnId(self: *ClusterNode) ?u64 {
@@ -2490,7 +3231,21 @@ pub const ClusterNode = struct {
             if (self.node.control.epoch) |ep| prev_epoch_number = ep.number;
         }
 
-        self.node.applyReplicated(jid, &m.sl, &en, m.reslotted, m.record) catch |err| switch (err) {
+        // What this member still has to slot arrived first.
+        if (self.writes.items.len != 0 and self.isLeader()) self.commit();
+        const applied = applied: {
+            const live = en.kind == .data and !m.reslotted;
+            self.node.checked = live and self.slot_checked;
+            // Rewriting the queue for each entry of mine costs a sync of its
+            // own; `commit` drops the ones of a burst together.
+            self.node.keep_queued = live and self.grouping;
+            defer {
+                self.node.checked = false;
+                self.node.keep_queued = false;
+            }
+            break :applied self.node.applyReplicated(jid, &m.sl, &en, m.reslotted, m.record);
+        };
+        applied catch |err| switch (err) {
             error.BadPrevHash => {
                 // The peer's chain does not chain to mine: a healed
                 // partition, or a missed broadcast. From my own current
@@ -2536,6 +3291,12 @@ pub const ClusterNode = struct {
                 return e;
             },
         };
+        if (self.grouping and en.kind == .data and !m.reslotted and
+            std.mem.eql(u8, &en.author, &self.node.member_id))
+        {
+            self.trims.append(self.allocator, en.scopedId()) catch
+                self.node.queue.remove(jid, en.id()) catch {};
+        }
         // Branch facts only move for a *live* epoch (a new term); a
         // re-slotted epoch from a merge broadcast must not move them (the
         // re-slot carries the current epoch number, so it never advances the
@@ -2562,12 +3323,25 @@ pub const ClusterNode = struct {
     /// dropped by onSlot's sync guard and the host's write blocks forever
     /// (bug 2026-08-28-localappend-completion-lost).
     fn completePendingFor(self: *ClusterNode, en: *const entry.Entry) void {
-        if (!std.mem.eql(u8, &en.author, &self.node.member_id)) return;
-        if (self.pending_clients.fetchRemove(en.scopedId())) |kv| {
-            self.ackClient(kv.value, en.scopedId(), "") catch {};
+        self.completePending(en.scopedId());
+    }
+
+    fn refusePending(self: *ClusterNode, id: entry.ScopedId, refusal: []const u8) void {
+        if (self.pending_clients.fetchRemove(id)) |kv| {
+            self.ackClient(kv.value, id, refusal) catch {};
         }
-        if (self.pending_locals.fetchRemove(en.scopedId())) |kv| {
-            completeLocal(kv.value, self.io, en.id(), "");
+        if (self.pending_locals.fetchRemove(id)) |kv| {
+            completeLocal(kv.value, self.io, undefined, refusal);
+        }
+    }
+
+    fn completePending(self: *ClusterNode, id: entry.ScopedId) void {
+        if (!std.mem.eql(u8, &id.id.author, &self.node.member_id)) return;
+        if (self.pending_clients.fetchRemove(id)) |kv| {
+            self.ackClient(kv.value, id, "") catch {};
+        }
+        if (self.pending_locals.fetchRemove(id)) |kv| {
+            completeLocal(kv.value, self.io, id.id, "");
         }
     }
 
@@ -2588,10 +3362,15 @@ pub const ClusterNode = struct {
         const expected = cs.member_id orelse return;
         if (!std.mem.eql(u8, &hb.member_id, &expected)) return;
         const ms = self.members.getPtr(hb.member_id) orelse return;
+        const before = ms.*;
         ms.last_heard_ms = self.elapsedMs();
         ms.head = hb.head;
         const my_head = self.node.control.head orelse slot.Position{ .epoch = 0, .seq = 0 };
         ms.state = if (slot.Position.order(hb.head, my_head) != .lt) .member else .syncing;
+        // One that only says its sender is still there puts off the time by
+        // which it must be heard from, and changes nothing else a tick reads.
+        if (before.state != ms.state or before.last_heard_ms == 0 or
+            slot.Position.order(before.head, hb.head) != .eq) self.stirred = true;
         // Gap catch-up: the peer is ahead of me.
         if (slot.Position.order(hb.head, my_head) == .gt) {
             const conn = ms.conn_id orelse return;
@@ -2678,63 +3457,40 @@ pub const ClusterNode = struct {
             } });
             return;
         }
-        var records = std.ArrayListUnmanaged(u8).empty;
-        defer records.deinit(self.allocator);
-        const Ctx = struct {
-            self: *ClusterNode,
-            from: slot.Position,
-            records: *std.ArrayListUnmanaged(u8),
-            next: slot.Position,
-            bytes: usize,
-            max_bytes: u32,
-        };
-        var ctx = Ctx{
-            .self = self,
-            .from = r.from,
-            .records = &records,
-            .next = r.from,
-            .bytes = 0,
-            .max_bytes = @min(r.max_bytes, net.framing.max_body_bytes),
-        };
+        const head_len = 2 + 16 + 16 + 4;
+        var page = try Page.init(self, head_len, r.max_bytes, r.from);
+        defer page.body.deinit(self.allocator);
+        const Ctx = struct { page: *Page, from: slot.Position };
+        var ctx = Ctx{ .page = &page, .from = r.from };
         self.node.store.scanFrom(journal_id, r.from, &ctx, struct {
             fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
                 if (slot.Position.order(sl.position(), c.from) == .lt) return;
-                const e = en orelse {
-                    // A `retain = none` compacted record has no entry, but
-                    // its slot is still a link in the chain: the next full
-                    // record chains to this slot's hash. Dropping it from
-                    // the page left the requester unable to chain that
-                    // record to its own head, so `onSyncPage` treated it as
-                    // a divergence and never advanced the cursor - the same
-                    // window was re-requested on every tick and the
-                    // backfill never terminated (bug
-                    // 2026-08-28-sweep3-backfill-compacted-chain-loop).
-                    // The wire read serves the same marker for the same
-                    // reason (bug 2026-08-29-wire-read-drops-compacted-slots).
-                    const size = segment.slotOnlyRecordSize();
-                    if (c.bytes > 0 and c.bytes + size > @as(usize, c.max_bytes)) {
-                        return error.StopServing;
-                    }
-                    const buf = try c.self.allocator.alloc(u8, size);
-                    defer c.self.allocator.free(buf);
-                    segment.encodeSlotOnlyRecord(sl, buf);
-                    try c.records.appendSlice(c.self.allocator, buf);
-                    c.bytes += size;
-                    c.next = sl.position().next();
-                    return;
-                };
-                try c.self.encodeRecordIntoPage(c.records, sl, e, &c.bytes, c.max_bytes);
-                c.next = sl.position().next();
+                try c.page.add(sl, en);
             }
         }.cb) catch |err| switch (err) {
             error.StopServing => {},
             else => return err,
         };
-        try self.sendMessage(conn_id, .{ .sync_page = .{
-            .journal_id = journal_id,
-            .next = ctx.next,
-            .records = records.items,
-        } });
+        const body = page.body.items;
+        message.encode(.{
+            .sync_page = .{
+                .journal_id = journal_id,
+                .next = page.next,
+                .records = &.{}, // already in place; their length goes last
+            },
+        }, body[0..head_len]);
+        std.mem.writeInt(u32, body[head_len - 4 ..][0..4], @intCast(page.bytes), .little);
+        try self.sendPage(conn_id, &page);
+    }
+
+    /// Fetches what lies behind a full page. A member that is not backfilling
+    /// used to get one page per later broadcast, so one that had missed more
+    /// than a page stayed behind until enough had been written after it.
+    fn askForMore(self: *ClusterNode, conn_id: u64, journal_id: [16]u8) void {
+        if (self.isSyncing()) return self.driveBackfill() catch self.fatal();
+        if (self.merging_from != null) return;
+        const from = self.headFor(journal_id).next();
+        _ = self.requestSync(conn_id, journal_id, from) catch {};
     }
 
     fn onSyncPage(self: *ClusterNode, conn_id: u64, p: message.SyncPage) !void {
@@ -2745,8 +3501,19 @@ pub const ClusterNode = struct {
             if (conn_id != mconn) return; // drop other peers' pages while merging
             return self.mergePage(p, conn_id);
         }
+        const before = self.headFor(p.journal_id);
         var off: usize = 0;
-        while (off < p.records.len) {
+        // The control chain is still while a data journal's page is folded.
+        const is_data = !std.mem.eql(u8, &p.journal_id, &self.node.control.journal_id);
+        var ok: [Ahead.max]bool = undefined;
+        var ahead: usize = Ahead.max;
+        while (off < p.records.len) : (ahead += 1) {
+            if (is_data and ahead == Ahead.max) {
+                ahead = 0;
+                ok = @splat(false);
+                self.checkRecords(p.records[off..], &ok);
+            }
+            const checked = is_data and ok[ahead];
             const rec = segment.decodeRecord(p.records[off..]) catch {
                 self.closeConn(conn_id);
                 return;
@@ -2818,6 +3585,8 @@ pub const ClusterNode = struct {
             const raw = p.records[off .. off + rec.next_offset];
             const prev_control_head = self.node.control.head;
             const prev_epoch_number = if (self.node.control.epoch) |ep| ep.number else 0;
+            self.node.checked = checked and e.kind == .data;
+            defer self.node.checked = false;
             self.node.applyReplicated(p.journal_id, &rec.slot, &e, false, raw) catch {
                 self.closeConn(conn_id);
                 return;
@@ -2838,7 +3607,14 @@ pub const ClusterNode = struct {
             self.completePendingFor(&e);
             off += rec.next_offset;
         }
-        if (self.isSyncing()) {
+        const full = p.records.len >= provisional_page_bytes / 2;
+        if (!self.isSyncing()) {
+            const after = self.headFor(p.journal_id);
+            if (full and slot.Position.order(after, before) == .gt) self.more_behind = .{
+                .conn_id = conn_id,
+                .journal_id = p.journal_id,
+            };
+        } else {
             // Advance the cursor; a page that served nothing marks the
             // journal done.
             if (p.records.len > 0) {
@@ -2859,6 +3635,10 @@ pub const ClusterNode = struct {
                     }
                 }
                 try self.sync_cursors.put(self.allocator, p.journal_id, p.next);
+                if (full) self.more_behind = .{
+                    .conn_id = conn_id,
+                    .journal_id = p.journal_id,
+                };
             } else {
                 _ = self.sync_cursors.remove(p.journal_id);
                 // The control chain is done: the fold now knows the data
@@ -2880,6 +3660,18 @@ pub const ClusterNode = struct {
         }
     }
 
+    /// `Ahead` for the next records of a page.
+    fn checkRecords(self: *ClusterNode, bytes: []const u8, ok: *[Ahead.max]bool) void {
+        var records: [Ahead.max]segment.Record = undefined;
+        var n: usize = 0;
+        var off: usize = 0;
+        while (n < records.len and off < bytes.len) : (n += 1) {
+            records[n] = segment.decodeRecord(bytes[off..]) catch break;
+            off += records[n].next_offset;
+        }
+        if (n > 1) chain.FoldState.verifyAhead(&self.node.control, records[0..n], ok[0..n]);
+    }
+
     /// Folds a slot-only (`retain = none` compacted) record from a sync
     /// page: the fold head moves over it (`chain.advanceHead`) and the bytes
     /// are stored verbatim, so the record that chains to this slot is
@@ -2895,6 +3687,7 @@ pub const ClusterNode = struct {
         sl: *const slot.Slot,
         record: []const u8,
     ) !bool {
+        self.commit();
         const fold = self.foldFor(journal_id) orelse return error.UnknownJournal;
         if (slot.Position.order(sl.position(), self.headFor(journal_id)) != .gt) return true;
         if (!std.mem.eql(u8, &sl.prev_slot_hash, &self.headHashFor(journal_id))) return false;
@@ -3459,63 +4252,32 @@ pub const ClusterNode = struct {
             } });
             return;
         };
-        var records = std.ArrayListUnmanaged(u8).empty;
-        defer records.deinit(self.allocator);
+        const head_len = 2 + 16 + 4;
+        const tail_len = 2; // an empty refusal
+        const end: slot.Position = .{ .epoch = 0, .seq = 0 };
+        var page = try Page.init(self, head_len, r.max_bytes, end);
+        defer page.body.deinit(self.allocator);
         const from: ?slot.Position = if (r.from.epoch == 0 and r.from.seq == 0) null else r.from;
-        const Ctx = struct {
-            self: *ClusterNode,
-            records: *std.ArrayListUnmanaged(u8),
-            next: slot.Position,
-            bytes: usize,
-            stopped: bool,
-            max_bytes: u32,
-        };
-        var ctx = Ctx{
-            .self = self,
-            .records = &records,
-            .next = .{ .epoch = 0, .seq = 0 },
-            .bytes = 0,
-            .stopped = false,
-            .max_bytes = @min(r.max_bytes, net.framing.max_body_bytes),
-        };
-        self.node.readRange(jid, from, null, r.include_stale, r.include_expired, &ctx, struct {
-            fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-                const e = en orelse {
-                    // A retain=none compacted slot has no entry: emit the
-                    // slot-only marker so the wire read matches the local
-                    // read's (removed) row instead of silently dropping the
-                    // position (bug 2026-08-29-wire-read-drops-compacted-slots).
-                    const size = segment.slotOnlyRecordSize();
-                    if (c.bytes > 0 and c.bytes + size > @as(usize, c.max_bytes)) {
-                        c.stopped = true;
-                        return;
-                    }
-                    const buf = try c.self.allocator.alloc(u8, size);
-                    defer c.self.allocator.free(buf);
-                    segment.encodeSlotOnlyRecord(sl, buf);
-                    try c.records.appendSlice(c.self.allocator, buf);
-                    c.bytes += size;
-                    c.next = sl.position().next();
-                    return;
-                };
-                c.self.encodeRecordIntoPage(c.records, sl, e, &c.bytes, c.max_bytes) catch |err| {
-                    if (err == error.StopServing) c.stopped = true;
-                    return err;
-                };
-                c.next = sl.position().next();
-            }
-        }.cb) catch |err| switch (err) {
-            error.StopServing => {},
+        var stopped = false;
+        self.node.readRange(
+            jid,
+            from,
+            null,
+            r.include_stale,
+            r.include_expired,
+            &page,
+            Page.add,
+        ) catch |err| switch (err) {
+            error.StopServing => stopped = true,
             else => return err,
         };
-        const next: slot.Position = if (ctx.stopped)
-            ctx.next
-        else
-            .{ .epoch = 0, .seq = 0 };
-        try self.sendMessage(conn_id, .{ .read_page = .{
-            .next = next,
-            .records = records.items,
-        } });
+        var empty: [head_len + tail_len]u8 = undefined;
+        const next = if (stopped) page.next else end;
+        message.encode(.{ .read_page = .{ .next = next, .records = &.{} } }, &empty);
+        std.mem.writeInt(u32, empty[head_len - 4 ..][0..4], @intCast(page.bytes), .little);
+        page.body.items[0..head_len].* = empty[0..head_len].*;
+        try page.body.appendSlice(self.allocator, empty[head_len..]);
+        try self.sendPage(conn_id, &page);
     }
 
     /// The member listing (`coppiz members` over the wire): the control
@@ -3697,9 +4459,12 @@ pub const ClusterNode = struct {
     }
 
     fn viewsFor(self: *ClusterNode) ![]election.View {
+        return self.viewsIn(self.allocator);
+    }
+
+    fn viewsIn(self: *ClusterNode, allocator: std.mem.Allocator) ![]election.View {
         const fold = &self.node.control;
-        const views = try self.allocator.alloc(election.View, fold.members.items.len);
-        errdefer self.allocator.free(views);
+        const views = try allocator.alloc(election.View, fold.members.items.len);
         for (fold.members.items, 0..) |member, i| {
             const is_me = std.mem.eql(u8, &member.id, &self.node.member_id);
             const state: election.State = if (is_me)
@@ -7747,4 +8512,1040 @@ test "two journals' appends by one author do not share a pending-completion key"
     try std.testing.expect(cn.node.control.entries.contains(
         .{ .author = node.member_id, .author_seq = 1 },
     ));
+}
+
+// -- group commit, pages and ticks ------------------------------------------
+
+/// `tio`, watching what the segment and queue files hold that is not synced.
+const SyncIo = struct {
+    var vtable: std.Io.VTable = undefined;
+    /// The bytes of each file written since its last sync.
+    var unsynced: std.AutoArrayHashMapUnmanaged(std.Io.File.Handle, [2]u64) = .empty;
+    var syncs: usize = 0;
+    /// Called before each sync of a file that has unsynced bytes.
+    var before_sync: ?*const fn (std.Io.File, [2]u64) anyerror!void = null;
+    /// How many more syncs succeed, and how many fail after them.
+    var passing: usize = std.math.maxInt(usize);
+    var failing: usize = std.math.maxInt(usize);
+    /// Something was written behind bytes that no sync covers yet. A power
+    /// loss could then keep the later one and lose the earlier.
+    var stacked = false;
+    /// A frame left while something it may speak of was not synced.
+    var early = false;
+
+    fn init() std.Io {
+        vtable = tio.vtable.*;
+        vtable.fileWritePositional = write;
+        vtable.fileSync = sync;
+        vtable.fileSetLength = setLength;
+        unsynced = .empty;
+        syncs = 0;
+        passing = std.math.maxInt(usize);
+        failing = std.math.maxInt(usize);
+        early = false;
+        stacked = false;
+        return .{ .userdata = tio.userdata, .vtable = &vtable };
+    }
+
+    fn deinit() void {
+        unsynced.deinit(test_alloc);
+        unsynced = .empty;
+        before_sync = null;
+    }
+
+    fn send(ctx: *anyopaque, io: std.Io, body: []const u8) net.transport.SendError!void {
+        if (unsynced.count() != 0) early = true;
+        return FrameCapture.send(ctx, io, body);
+    }
+
+    fn write(
+        ctx: ?*anyopaque,
+        file: std.Io.File,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+        offset: u64,
+    ) std.Io.File.WritePositionalError!usize {
+        const n = try tio.vtable.fileWritePositional(ctx, file, header, data, splat, offset);
+        const at = unsynced.getOrPut(test_alloc, file.handle) catch @panic("OOM");
+        if (at.found_existing) stacked = true else at.value_ptr.* = .{ offset, offset };
+        at.value_ptr.*[0] = @min(at.value_ptr.*[0], offset);
+        at.value_ptr.*[1] = @max(at.value_ptr.*[1], offset + n);
+        return n;
+    }
+
+    fn sync(_: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+        if (passing == 0 and failing != 0) {
+            failing -= 1;
+            return error.InputOutput;
+        }
+        passing -|= 1;
+        if (before_sync) |f| if (unsynced.get(file.handle)) |range|
+            f(file, range) catch @panic("cannot take the state before a sync");
+        syncs += 1;
+        // Not passed on: no test here takes the power away for real.
+        _ = unsynced.swapRemove(file.handle);
+    }
+
+    fn setLength(
+        ctx: ?*anyopaque,
+        file: std.Io.File,
+        len: u64,
+    ) std.Io.File.SetLengthError!void {
+        return tio.vtable.fileSetLength(ctx, file, len);
+    }
+};
+
+/// One member that leads itself, on a copy of a given data directory, with
+/// two clients and a member connected.
+const Leader = struct {
+    tmp: std.testing.TmpDir,
+    node: *journal.Node,
+    cn: *ClusterNode,
+    jid: [16]u8,
+    wires: [3]FrameCapture = @splat(.{}),
+
+    const member = 0;
+
+    fn init(self: *Leader, from: std.Io.Dir, io: std.Io) !void {
+        self.* = .{
+            .tmp = std.testing.tmpDir(.{}),
+            .node = undefined,
+            .cn = undefined,
+            .jid = undefined,
+        };
+        try self.tmp.dir.createDir(tio, "data", .default_dir);
+        var walk = try from.walk(test_alloc);
+        defer walk.deinit();
+        const data = try self.tmp.dir.openDir(tio, "data", .{ .iterate = true });
+        while (try walk.next(tio)) |item| switch (item.kind) {
+            .directory => try data.createDir(tio, item.path, .default_dir),
+            .file => {
+                const bytes = try from.readFileAlloc(tio, item.path, test_alloc, .unlimited);
+                defer test_alloc.free(bytes);
+                try data.writeFile(tio, .{ .sub_path = item.path, .data = bytes });
+            },
+            else => {},
+        };
+        self.node = try journal.Node.open(test_alloc, io, data, .{ .now = &ckptFakeClock });
+        self.jid = self.node.journalIdByName("main").?;
+        self.cn = try ClusterNode.init(test_alloc, io, self.node, .{
+            .transport = undefined,
+            .address = "leader",
+        });
+        for (&self.wires, 0..) |*wire, i| {
+            var conn = wire.conn();
+            conn.send_frame = SyncIo.send;
+            try self.cn.conns.put(test_alloc, i, .{
+                .conn = conn,
+                .role = if (i == member) .member else .operator,
+                .member_id = if (i == member) @as([16]u8, @splat(7)) else null,
+            });
+        }
+        // Opening leaves a fresh queue's header to the next sync.
+        SyncIo.unsynced.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *Leader) void {
+        self.cn.deinit();
+        self.node.deinit();
+        for (&self.wires) |*wire| wire.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn template() !std.testing.TmpDir {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        test_ckpt_now = 1_700_000_000_000;
+        const data = try tmp.dir.openDir(tio, ".", .{ .iterate = true });
+        try journal.init(test_alloc, tio, data, &.{}, "main", &ckptFakeClock);
+        return tmp;
+    }
+
+    fn segment1(self: *Leader) ![]u8 {
+        var buf: [80]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "data/{x}/seg-00000001", .{self.jid});
+        return self.tmp.dir.readFileAlloc(tio, path, test_alloc, .unlimited);
+    }
+};
+
+test "a group of writes leaves what the same writes leave one at a time" {
+    // The same writes, through a node that groups and one that does not: the
+    // segment and every connection must get the same bytes in the same order,
+    // and nothing may leave while a write it could speak of is not synced.
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+
+    var nodes: [2]Leader = undefined;
+    var live: usize = 0;
+    defer for (nodes[0..live]) |*n| n.deinit();
+    var syncs: [2]usize = undefined;
+    for (&nodes, &syncs, 0..) |*n, *count, grouped| {
+        try n.init(template.dir, io);
+        live += 1;
+        n.cn.grouping = grouped == 1;
+        SyncIo.syncs = 0;
+        var prng = std.Random.DefaultPrng.init(42);
+        const random = prng.random();
+        var payload: [9000]u8 = undefined;
+        for (0..200) |i| {
+            const client = 1 + i % 2;
+            const len = if (i % 17 == 0) random.uintLessThan(usize, 9000) else i % 90;
+            random.bytes(payload[0..len]);
+            var sent: usize = 0;
+            for (&n.wires) |*wire| sent += wire.frames.items.len;
+            // A refusal in between must not overtake the acks before it.
+            const name = if (i % 23 == 5) "nowhere" else "main";
+            try n.cn.onAppend(client, .{
+                .journal = name,
+                .payload = payload[0..len],
+                .ttl_ms = 0,
+            });
+            for (&n.wires) |*wire| sent -%= wire.frames.items.len;
+            // Whatever left just now left after a sync of what came before.
+            if (sent != 0) try std.testing.expect(n.cn.writes.items.len <= 1);
+            if (n.cn.writes.items.len == 0) try std.testing.expectEqual(0, SyncIo.unsynced.count());
+            // The loop ends a group whenever nobody else is waiting.
+            if (random.uintLessThan(u8, 12) == 0) {
+                n.cn.commit();
+                n.cn.trim();
+            }
+        }
+        n.cn.commit();
+        n.cn.trim();
+        try std.testing.expect(!SyncIo.early and !SyncIo.stacked);
+        try std.testing.expectEqual(0, SyncIo.unsynced.count());
+        try std.testing.expectEqual(0, n.node.queue.queued_bytes);
+        count.* = SyncIo.syncs;
+    }
+
+    const alone = try nodes[0].segment1();
+    defer test_alloc.free(alone);
+    const grouped = try nodes[1].segment1();
+    defer test_alloc.free(grouped);
+    try std.testing.expectEqualSlices(u8, alone, grouped);
+    for (&nodes[0].wires, &nodes[1].wires) |*a, *b| {
+        try std.testing.expectEqual(a.frames.items.len, b.frames.items.len);
+        for (a.frames.items, b.frames.items) |x, y| try std.testing.expectEqualSlices(u8, x, y);
+    }
+    try std.testing.expect(syncs[1] < syncs[0]);
+}
+
+test "a group whose sync fails acks nothing and broadcasts nothing" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+    var n: Leader = undefined;
+    try n.init(template.dir, io);
+    defer n.deinit();
+    n.cn.grouping = true;
+    // The queue's sync, then with that one passing the segment's.
+    for ([_]usize{ 0, 1 }) |passing| {
+        for (0..3) |_| {
+            try n.cn.onAppend(1, .{ .journal = "main", .payload = "x", .ttl_ms = 0 });
+        }
+        try std.testing.expectEqual(3, n.cn.writes.items.len);
+        SyncIo.passing = passing;
+        n.cn.commit();
+        SyncIo.passing = std.math.maxInt(usize);
+        // None is lost either: the queue still has them, as it had the one.
+        try std.testing.expect(n.node.queue.queued_bytes != 0);
+    }
+    try std.testing.expectEqual(0, n.wires[Leader.member].frames.items.len);
+    try std.testing.expectEqual(6, n.wires[1].frames.items.len);
+    for (n.wires[1].frames.items) |frame| {
+        var msg = try message.decode(test_alloc, frame);
+        defer msg.deinit(test_alloc);
+        try std.testing.expectEqualStrings("failed", msg.ack.refusal);
+    }
+}
+
+/// Flips a bit of the slot's or the entry's signature in an encoded record,
+/// under a CRC that is right again. The entry's is part of the hash that the
+/// slot holds; for the slot's, only its check stands between it and the fold.
+fn forgeRecord(record: []u8, in_slot: bool) void {
+    const rec = segment.decodeRecord(record) catch unreachable;
+    const signature = if (in_slot) &rec.slot.signature else &rec.entry.?.signature;
+    record[std.mem.find(u8, record, signature).? + 40] ^= 1;
+    const crc = std.hash.Crc32.hash(record[segment.record_prefix_len..]);
+    std.mem.writeInt(u32, record[4..8], crc, .little);
+}
+
+/// Puts the entry of `other` under the slot of `record`: both signatures hold,
+/// and only the hash in the slot says that the two do not belong together.
+fn swapEntry(record: []const u8, other: []const u8) ![]u8 {
+    const sl = (try segment.decodeRecord(record)).slot;
+    const en = (try segment.decodeRecord(other)).entry.?;
+    const body = try test_alloc.alloc(u8, segment.recordSize(&sl, &en));
+    segment.encodeRecord(&sl, &en, body);
+    return body;
+}
+
+test "an entry under another one's slot is refused though both signatures hold" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var a: Leader = undefined;
+    try a.init(template.dir, tio);
+    defer a.deinit();
+    for (0..6) |i| {
+        const payload: [40]u8 = @splat(@intCast(i));
+        try a.cn.onAppend(1, .{ .journal = "main", .payload = &payload, .ttl_ms = 0 });
+    }
+    const broadcasts = a.wires[Leader.member].frames.items;
+    const at = ClusterNode.slot_record_at;
+    for ([_]bool{ true, false }) |live| {
+        var b: Leader = undefined;
+        try b.init(template.dir, tio);
+        defer b.deinit();
+        var page = std.ArrayListUnmanaged(u8).empty;
+        defer page.deinit(test_alloc);
+        for (broadcasts, 0..) |frame, i| {
+            const record = if (i == 3)
+                try swapEntry(frame[at..], broadcasts[4][at..])
+            else
+                try test_alloc.dupe(u8, frame[at..]);
+            defer test_alloc.free(record);
+            try page.appendSlice(test_alloc, record);
+            const body = try test_alloc.alloc(u8, at + record.len);
+            @memcpy(body[0..at], frame[0..at]);
+            std.mem.writeInt(u32, body[at - 4 ..][0..4], @intCast(record.len), .little);
+            @memcpy(body[at..], record);
+            if (!live) test_alloc.free(body) else try std.testing.expect(
+                b.cn.mailbox.post(tio, .{ .frame = .{
+                    .conn_id = Leader.member,
+                    .body = body,
+                } }),
+            );
+        }
+        if (live) {
+            try std.testing.expect(b.cn.mailbox.post(tio, .stop));
+            try b.cn.loopMain();
+        } else try b.cn.onSyncPage(Leader.member, .{
+            .journal_id = a.jid,
+            .next = .{ .epoch = 1, .seq = 7 },
+            .records = page.items,
+        });
+        try std.testing.expectEqual(3, b.node.head(b.jid).?.seq);
+    }
+}
+
+test "records checked in a batch fold like records checked alone, and a forged one does not" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+    var a: Leader = undefined;
+    try a.init(template.dir, io);
+    defer a.deinit();
+    const count = 150;
+    for (0..count) |i| {
+        const payload: [300]u8 = @splat(@truncate(i));
+        try a.cn.onAppend(1, .{ .journal = "main", .payload = payload[i..], .ttl_ms = 0 });
+    }
+    const broadcasts = a.wires[Leader.member].frames.items;
+    try std.testing.expectEqual(count, broadcasts.len);
+    try a.cn.onSyncReq(1, .{
+        .journal_id = a.jid,
+        .from = .{ .epoch = 1, .seq = 1 },
+        .max_bytes = 1 << 20,
+    });
+    const frames = a.wires[1].frames.items;
+    var sync = try message.decode(test_alloc, frames[frames.len - 1]);
+    defer sync.deinit(test_alloc);
+
+    // As a burst of broadcasts through the loop, and as a backfill page;
+    // whole, and with one forged record at each kind of place in a batch.
+    for ([_]bool{ true, false }) |live| {
+        for ([_]?usize{ null, 0, 1, 63, 64, 100, count - 1 }) |forged| {
+            var b: Leader = undefined;
+            try b.init(template.dir, io);
+            defer b.deinit();
+            SyncIo.syncs = 0;
+            if (live) {
+                for (broadcasts, 0..) |frame, i| {
+                    const body = try test_alloc.dupe(u8, frame);
+                    if (i == forged) forgeRecord(body[ClusterNode.slot_record_at..], i % 2 == 0);
+                    const f = Frame{ .conn_id = Leader.member, .body = body };
+                    try std.testing.expect(b.cn.mailbox.post(io, .{ .frame = f }));
+                }
+                try std.testing.expect(b.cn.mailbox.post(io, .stop));
+                try b.cn.loopMain();
+            } else {
+                b.cn.grouping = true;
+                const records = try test_alloc.dupe(u8, sync.sync_page.records);
+                defer test_alloc.free(records);
+                var off: usize = 0;
+                for (0..count) |i| {
+                    const len = (try segment.decodeRecord(records[off..])).next_offset;
+                    if (i == forged) forgeRecord(records[off..][0..len], i % 2 == 0);
+                    off += len;
+                }
+                try b.cn.onSyncPage(Leader.member, .{
+                    .journal_id = a.jid,
+                    .next = sync.sync_page.next,
+                    .records = records,
+                });
+                try std.testing.expectEqual(forged != null, b.cn.simConnClosing(Leader.member));
+            }
+            const kept = forged orelse count;
+            const head: slot.Position = .{ .epoch = 1, .seq = kept };
+            try std.testing.expectEqual(if (kept == 0) null else head, b.node.head(b.jid));
+            const want = try a.segment1();
+            defer test_alloc.free(want);
+            const got = try b.segment1();
+            defer test_alloc.free(got);
+            try std.testing.expect(std.mem.startsWith(u8, want, got));
+            if (forged == null) try std.testing.expectEqual(want.len, got.len);
+            // Nothing but this member's own queue could fill a hole.
+            try std.testing.expectEqual(kept, SyncIo.syncs);
+            try std.testing.expect(!SyncIo.early and !SyncIo.stacked);
+        }
+    }
+}
+
+test "a leader's burst through the loop leaves what its events leave one at a time" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+
+    var nodes: [2]Leader = undefined;
+    var live: usize = 0;
+    defer for (nodes[0..live]) |*n| n.deinit();
+    var syncs: [2]usize = undefined;
+    var completions: [2][20]LocalCompletion = @splat(@splat(.{}));
+    for (&nodes, &completions, &syncs, 0..) |*n, *locals, *count, burst| {
+        try n.init(template.dir, io);
+        live += 1;
+        SyncIo.syncs = 0;
+        var frames = std.ArrayListUnmanaged(Event).empty;
+        defer frames.deinit(test_alloc);
+        var prng = std.Random.DefaultPrng.init(11);
+        const random = prng.random();
+        const bytes: [5000]u8 = @splat(0x33);
+        for (0..200) |i| {
+            const len = if (i % 19 == 0) random.uintLessThan(usize, 5000) else i % 70;
+            if (i % 10 == 7) {
+                try frames.append(test_alloc, .{ .local_append = .{
+                    .journal = "main",
+                    .payload = bytes[0..len],
+                    .ttl_ms = 0,
+                    .completion = &locals[i / 10],
+                } });
+                continue;
+            }
+            // Now and then a forward: a good one that uses up numbers this
+            // member was about to give its own entries, the same one again, or
+            // one whose signature is wrong.
+            const forward = i % 13 == 4;
+            var en = try n.cn.signedEntry(.data, n.jid, bytes[0..len], 0);
+            en.author_seq = i * 3;
+            en.signature = (try entry.sign(n.node.keypair, &en)).toBytes();
+            if (i % 5 == 3) en.signature[3] ^= 4;
+            const body = if (forward) try ClusterNode.forwardFrame(test_alloc, &en) else body: {
+                const m = message.Message{ .append = .{
+                    .journal = if (i % 23 == 5) "nowhere" else "main",
+                    .payload = bytes[0..len],
+                    .ttl_ms = i % 3,
+                } };
+                const body = try test_alloc.alloc(u8, message.encodedLen(m));
+                message.encode(m, body);
+                break :body body;
+            };
+            const conn_id = if (forward) Leader.member else 1 + i % 2;
+            for (0..if (i % 26 == 4) 2 else 1) |k| try frames.append(test_alloc, .{ .frame = .{
+                .conn_id = conn_id,
+                .body = if (k == 0) body else try test_alloc.dupe(u8, body),
+            } });
+        }
+        if (burst == 1) {
+            for (frames.items) |ev| try std.testing.expect(n.cn.mailbox.post(io, ev));
+            try std.testing.expect(n.cn.mailbox.post(io, .stop));
+            try n.cn.loopMain();
+        } else for (frames.items) |ev| switch (ev) {
+            .local_append => |a| n.cn.onLocalAppend(a),
+            .frame => |f| {
+                defer test_alloc.free(f.body);
+                n.cn.onFrame(f.conn_id, f.body) catch n.cn.closeConn(f.conn_id);
+            },
+            else => unreachable,
+        };
+        count.* = SyncIo.syncs;
+    }
+    try std.testing.expect(syncs[1] < syncs[0]);
+    try std.testing.expect(!SyncIo.early and !SyncIo.stacked);
+    const alone = try nodes[0].segment1();
+    defer test_alloc.free(alone);
+    const together = try nodes[1].segment1();
+    defer test_alloc.free(together);
+    try std.testing.expectEqualSlices(u8, alone, together);
+    for (&nodes[0].wires, &nodes[1].wires) |*a, *b| {
+        try std.testing.expectEqual(a.frames.items.len, b.frames.items.len);
+        for (a.frames.items, b.frames.items) |x, y| try std.testing.expectEqualSlices(u8, x, y);
+    }
+    for (completions[0], completions[1]) |a, b| {
+        try std.testing.expectEqualStrings(a.refusal, b.refusal);
+        try std.testing.expectEqual(a.sem.permits, b.sem.permits);
+        if (a.sem.permits == 1 and a.refusal.len == 0) try std.testing.expectEqual(a.id, b.id);
+    }
+    try std.testing.expectEqual(1, completions[0][0].sem.permits);
+}
+
+test "a refused write of the leader stays queued, as it did when all of them were queued" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var n: Leader = undefined;
+    try n.init(template.dir, tio);
+    defer n.deinit();
+    const frozen = schema.keyIndex("journal.allow_append").?;
+    try n.node.changeSettings(n.jid, &.{.{ .key = frozen, .value = .{ .boolean = false } }});
+    try n.cn.onAppend(1, .{ .journal = "main", .payload = "later", .ttl_ms = 0 });
+    var msg = try message.decode(test_alloc, n.wires[1].frames.items[0]);
+    defer msg.deinit(test_alloc);
+    try std.testing.expectEqualStrings("journal_frozen", msg.ack.refusal);
+    try std.testing.expect(n.node.queue.queued_bytes != 0);
+    // Every tick reads it again, but it is not signed for again until a chain
+    // has moved.
+    try n.cn.onTick();
+    try std.testing.expect(n.node.queue.queued_bytes != 0);
+    try std.testing.expectEqual(n.cn.chainStamp(), n.cn.refused_at.?);
+    try n.node.changeSettings(n.jid, &.{.{ .key = frozen, .value = .{ .boolean = true } }});
+    try std.testing.expect(n.cn.chainStamp() != n.cn.refused_at.?);
+    try n.cn.onTick();
+    try std.testing.expectEqual(n.cn.chainStamp(), n.cn.refused_at.?);
+    // The bound still refuses, though    try std.testing.expectEqual(0, n.cn.writes.items.len);
+    // The bound counts it.
+    n.node.queue.max_bytes = n.node.queue.queued_bytes + 100;
+    try n.cn.onAppend(1, .{ .journal = "main", .payload = "full", .ttl_ms = 0 });
+    var full = try message.decode(test_alloc, n.wires[1].frames.items[1]);
+    defer full.deinit(test_alloc);
+    try std.testing.expectEqualStrings("queue_full", full.ack.refusal);
+    const held = n.cn.staging.queryCapacity();
+    for (0..50) |_| {
+        const large: [3000]u8 = @splat(1);
+        try n.cn.onAppend(1, .{ .journal = "main", .payload = &large, .ttl_ms = 0 });
+    }
+    try std.testing.expect(n.cn.staging.queryCapacity() <= held + 64 * 1024);
+    // And damage to the file stops the node on the next tick.
+    try n.node.queue.file.writePositionalAll(tio, "?", queue.header_len + 60);
+    try std.testing.expectError(error.BadCrc, n.cn.onTick());
+}
+
+test "a leader's tick notices a queue file that grew behind its back" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var n: Leader = undefined;
+    try n.init(template.dir, tio);
+    defer n.deinit();
+    try n.cn.onTick();
+    try std.testing.expectEqual(null, n.cn.nextTick()); // so none is skipped
+    try n.node.queue.file.writePositionalAll(tio, "garbage", queue.header_len);
+    try std.testing.expectError(error.Truncated, n.cn.onTick());
+}
+
+test "a served page holds what a scan of the journal finds from its cursor" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var n: Leader = undefined;
+    try n.init(template.dir, tio);
+    defer n.deinit();
+    // Epochs 1, 2 and 4 hold 3, 2 and 1 entries; epoch 3 holds none.
+    for ([_]usize{ 3, 2, 0, 1 }) |entries| {
+        for (0..entries) |_| {
+            try n.cn.onAppend(1, .{ .journal = "main", .payload = "some payload", .ttl_ms = 0 });
+        }
+        try n.cn.appendEpoch(.leader_lost);
+    }
+    for (0..7) |e| for (0..6) |seq| for ([_]u32{ 1, 700, 1 << 20 }) |max| {
+        const from: slot.Position = .{ .epoch = e, .seq = seq };
+        const Ctx = struct {
+            from: slot.Position,
+            max: u32,
+            page: *std.ArrayListUnmanaged(u8),
+            next: slot.Position,
+        };
+        var want = std.ArrayListUnmanaged(u8).empty;
+        defer want.deinit(test_alloc);
+        var ctx = Ctx{ .from = from, .max = max, .page = &want, .next = from };
+        n.node.store.scan(n.jid, &ctx, struct {
+            fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                if (slot.Position.order(sl.position(), c.from) == .lt) return;
+                const size = segment.recordSize(sl, en.?);
+                if (c.page.items.len > 0 and c.page.items.len + size > c.max) return error.Full;
+                segment.encodeRecord(sl, en.?, try c.page.addManyAsSlice(test_alloc, size));
+                c.next = sl.position().next();
+            }
+        }.cb) catch |err| try std.testing.expectEqual(error.Full, err);
+        const more = ctx.next;
+
+        const wire = &n.wires[1];
+        const seen = wire.frames.items.len;
+        try n.cn.onSyncReq(1, .{ .journal_id = n.jid, .from = from, .max_bytes = max });
+        var sync = try message.decode(test_alloc, wire.frames.items[seen]);
+        defer sync.deinit(test_alloc);
+        try std.testing.expectEqualSlices(u8, want.items, sync.sync_page.records);
+        try std.testing.expectEqual(more, sync.sync_page.next);
+
+        if (e == 0 and seq == 0) continue; // the wire read's "from the start"
+        try n.cn.onReadReq(1, .{
+            .journal = "main",
+            .from = from,
+            .include_stale = false,
+            .include_expired = false,
+            .max_bytes = max,
+        });
+        var read = try message.decode(test_alloc, wire.frames.items[seen + 1]);
+        defer read.deinit(test_alloc);
+        try std.testing.expectEqualSlices(u8, want.items, read.read_page.records);
+        const last = slot.Position.order(more, .{ .epoch = 4, .seq = 1 }) == .gt;
+        const end: slot.Position = .{ .epoch = 0, .seq = 0 };
+        try std.testing.expectEqual(if (last) end else more, read.read_page.next);
+    };
+}
+
+test "the mailbox keeps every poster's order and puts a tick where it fell due" {
+    var tick_ms = std.atomic.Value(u32).init(1);
+    var mb = Mailbox{ .allocator = test_alloc, .tick_ms = &tick_ms };
+    defer mb.events.deinit(test_alloc);
+    defer mb.taken.deinit(test_alloc);
+
+    // Due before the post: the tick goes first. Not due: there is none.
+    tick_ms.store(60_000, .release);
+    mb.tick_at = monotonicMs(tio);
+    try std.testing.expect(mb.post(tio, .{ .peer_gone = 1 }));
+    tick_ms.store(1, .release);
+    try std.testing.expect(mb.post(tio, .{ .peer_gone = 2 }));
+    try std.testing.expect(try mb.wait(tio) == .tick);
+    try std.testing.expectEqual(1, (try mb.wait(tio)).peer_gone);
+    try std.testing.expectEqual(2, (try mb.wait(tio)).peer_gone);
+
+    // Several posters against a reader that sleeps in between, ticks and all.
+    mb.setTick(tio, monotonicMs(tio));
+    const Poster = struct {
+        fn run(box: *Mailbox, who: u64) error{Canceled}!void {
+            for (0..2000) |i| {
+                while (!box.post(tio, .{ .peer_gone = who * 10_000 + i })) {}
+                if (i % 256 == 0) try std.Io.sleep(tio, .fromMilliseconds(1), .awake);
+            }
+        }
+    };
+    var group: std.Io.Group = .init;
+    defer group.cancel(tio);
+    for (0..4) |who| try group.concurrent(tio, Poster.run, .{ &mb, who });
+    var next: [4]u64 = @splat(0);
+    var left: usize = 4 * 2000;
+    var ticks: usize = 0;
+    while (left != 0) switch (try mb.wait(tio)) {
+        .tick => ticks += 1,
+        .peer_gone => |id| {
+            try std.testing.expectEqual(next[id / 10_000], id % 10_000);
+            next[id / 10_000] += 1;
+            left -= 1;
+        },
+        else => unreachable,
+    };
+    try std.testing.expect(ticks > 0);
+}
+
+test "skipped ticks come back at the times they would have had" {
+    var tick_ms = std.atomic.Value(u32).init(250);
+    var mb = Mailbox{ .allocator = test_alloc, .tick_ms = &tick_ms };
+    const base = monotonicMs(tio) + 100_000;
+    mb.tick_at = base;
+    mb.skipTicksUntil(tio, base - 1); // the next one is needed
+    try std.testing.expectEqual(base, mb.tick_at);
+    mb.skipTicksUntil(tio, base + 1);
+    try std.testing.expectEqual(base + 250, mb.tick_at);
+    mb.skipTicksUntil(tio, base + 1000);
+    try std.testing.expectEqual(base + 1000, mb.tick_at);
+    mb.skipTicksUntil(tio, Mailbox.never - 1);
+    mb.skipTicksUntil(tio, Mailbox.never);
+    try std.testing.expectEqual(Mailbox.never, mb.tick_at);
+    // Nothing has come due yet, so the very first one is still ahead.
+    mb.resumeTicks(tio);
+    try std.testing.expectEqual(base, mb.tick_at);
+    // Some would have passed: the next one of the same series.
+    mb.tick_at = Mailbox.never;
+    mb.skipped_from = base - 100_600;
+    mb.resumeTicks(tio);
+    try std.testing.expectEqual(0, (mb.tick_at - (base - 100_600)) % 250);
+    try std.testing.expect(mb.tick_at + 250 > monotonicMs(tio));
+    try std.testing.expect(mb.tick_at <= monotonicMs(tio) + 250);
+}
+
+test "the next tick is due when the first thing that waits for one is" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var n: Leader = undefined;
+    try n.init(template.dir, tio);
+    defer n.deinit();
+    // Only a member that does not lead skips any.
+    n.cn.stirred = false;
+    try std.testing.expectEqual(null, n.cn.nextTick());
+    n.cn.node.control.epoch.?.leader = @splat(3);
+    n.cn.stirred = true;
+    try std.testing.expectEqual(null, n.cn.nextTick()); // none has seen this
+    n.cn.stirred = false;
+    try std.testing.expectEqual(Mailbox.never, n.cn.nextTick().?);
+
+    const id: [16]u8 = @splat(9);
+    try n.cn.members.put(test_alloc, id, .{
+        .address = try test_alloc.dupe(u8, "peer"),
+        .state = .member,
+        .last_heard_ms = 1_000,
+        .dial_at_ms = 90_000,
+    });
+    const ms = n.cn.members.getPtr(id).?;
+    // Without a connection: suspected after 5 s, unless dialed before.
+    try std.testing.expectEqual(6_000, n.cn.nextTick().?);
+    ms.dial_at_ms = 2_000;
+    try std.testing.expectEqual(2_000, n.cn.nextTick().?);
+    // With one: the next heartbeat, or the suspicion.
+    ms.conn_id = Leader.member;
+    ms.next_heartbeat_ms = 3_000;
+    try std.testing.expectEqual(3_000, n.cn.nextTick().?);
+    ms.next_heartbeat_ms = 7_000;
+    try std.testing.expectEqual(6_000, n.cn.nextTick().?);
+    // A seed is retried for as long as nobody at its address is connected.
+    try n.cn.seed_retry.put(test_alloc, try test_alloc.dupe(u8, "peer"), 10);
+    try std.testing.expectEqual(6_000, n.cn.nextTick().?);
+    try n.cn.seed_retry.put(test_alloc, try test_alloc.dupe(u8, "elsewhere"), 4_000);
+    try std.testing.expectEqual(4_000, n.cn.nextTick().?);
+    // Work that ticks drive takes the very next one.
+    n.cn.sync_in_flight = true;
+    try std.testing.expectEqual(null, n.cn.nextTick());
+    n.cn.sync_in_flight = false;
+    n.cn.setSyncing(true);
+    try std.testing.expectEqual(null, n.cn.nextTick());
+}
+
+test "a follower's group reaches the queue whole, and in order" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+    var n: Leader = undefined;
+    try n.init(template.dir, io);
+    defer n.deinit();
+    // Some other member leads and cannot be reached, so the queue only grows.
+    n.cn.node.control.epoch.?.leader = @splat(0x5A);
+    n.cn.grouping = true;
+    SyncIo.syncs = 0;
+    for (0..100) |i| {
+        const payload: [100]u8 = @splat(0x44);
+        const len = if (i % 7 == 0) i else i % 9;
+        try n.cn.onAppend(1, .{ .journal = "main", .payload = payload[0..len], .ttl_ms = 0 });
+        if (i % 40 == 39) n.cn.commit();
+    }
+    n.cn.commit();
+    try std.testing.expect(!SyncIo.early and !SyncIo.stacked);
+    try std.testing.expectEqual(6, SyncIo.syncs); // the file and its name, three times
+    try std.testing.expectEqual(100, n.cn.pending_clients.count());
+    // Every one of them is in the file, in order.
+    var next: u64 = 1;
+    try n.node.queue.scan(&next, struct {
+        fn cb(seq: *u64, en: *const entry.Entry) anyerror!void {
+            try std.testing.expectEqual(seq.*, en.author_seq);
+            seq.* += 1;
+        }
+    }.cb);
+    try std.testing.expectEqual(101, next);
+}
+
+test "a disk that fails some syncs refuses the same writes whether or not they share one" {
+    // From one sync on the disk fails, for good or for the first write that
+    // meets it: the same acks, numbers and files must come of it.
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+    //
+    // Alone, a write syncs the queue and then the segment. A group syncs the
+    // new queue file and its name, and then the segment for each write.
+    const Point = struct { leads: bool, alone: usize, group: usize };
+    for ([_]Point{
+        .{ .leads = true, .alone = 0, .group = 0 },
+        .{ .leads = true, .alone = 0, .group = 1 },
+        .{ .leads = true, .alone = 1, .group = 2 },
+        .{ .leads = false, .alone = 0, .group = 0 },
+        .{ .leads = false, .alone = 0, .group = 1 },
+    }) |point| for ([_]usize{ 1, 1000 }) |failing| {
+        const leads = point.leads;
+        var nodes: [2]Leader = undefined;
+        var live: usize = 0;
+        defer for (nodes[0..live]) |*n| n.deinit();
+        for (&nodes, 0..) |*n, grouped| {
+            try n.init(template.dir, io);
+            live += 1;
+            if (!leads) n.cn.node.control.epoch.?.leader = @splat(0x5A);
+            n.cn.grouping = grouped == 1;
+            // Some writes that work, each with syncs of its own.
+            for (0..2) |_| {
+                try n.cn.onAppend(1, .{ .journal = "main", .payload = "before", .ttl_ms = 0 });
+                n.cn.commit();
+            }
+            SyncIo.passing = if (grouped == 1) point.group else point.alone;
+            SyncIo.failing = failing;
+            for (0..5) |i| {
+                const payload: [5]u8 = @splat(@intCast(i));
+                const client = 1 + i % 2;
+                try n.cn.onAppend(client, .{ .journal = "main", .payload = &payload, .ttl_ms = 7 });
+            }
+            n.cn.commit();
+            n.cn.trim();
+            SyncIo.passing = std.math.maxInt(usize);
+            SyncIo.failing = std.math.maxInt(usize);
+            try n.cn.onAppend(1, .{ .journal = "main", .payload = "after", .ttl_ms = 0 });
+            n.cn.commit();
+        }
+        for (&nodes[0].wires, &nodes[1].wires) |*a, *b| {
+            try std.testing.expectEqual(a.frames.items.len, b.frames.items.len);
+            for (a.frames.items, b.frames.items) |x, y|
+                try std.testing.expectEqualSlices(u8, x, y);
+        }
+        var files: [2][]u8 = undefined;
+        var segments: [2][]u8 = undefined;
+        for (&nodes, &files, &segments) |*n, *file, *seg| {
+            const path = "data/unslotted.queue";
+            file.* = try n.tmp.dir.readFileAlloc(tio, path, test_alloc, .unlimited);
+            seg.* = try n.segment1();
+        }
+        defer for (files ++ segments) |bytes| test_alloc.free(bytes);
+        try std.testing.expectEqualSlices(u8, files[0], files[1]);
+        try std.testing.expectEqualSlices(u8, segments[0], segments[1]);
+        try std.testing.expectEqual(
+            nodes[0].cn.pending_clients.count(),
+            nodes[1].cn.pending_clients.count(),
+        );
+    };
+}
+
+test "a write whose sync fails stays queued though the ones behind it are done" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+    var n: Leader = undefined;
+    try n.init(template.dir, io);
+    defer n.deinit();
+    n.cn.grouping = true;
+    for ([_][]const u8{ "first", "second", "third" }, 0..) |payload, i| {
+        try n.cn.onAppend(1 + i % 2, .{ .journal = "main", .payload = payload, .ttl_ms = 0 });
+    }
+    SyncIo.passing = 2; // the new queue file and its name
+    SyncIo.failing = 1; // the segment, for the first
+    n.cn.commit();
+    n.cn.trim();
+    for ([_]usize{ 1, 1, 2 }, [_]usize{ 0, 1, 0 }, [_][]const u8{ "failed", "", "" }) |
+        client,
+        at,
+        refusal,
+    | {
+        var msg = try message.decode(test_alloc, n.wires[client].frames.items[at]);
+        defer msg.deinit(test_alloc);
+        try std.testing.expectEqualStrings(refusal, msg.ack.refusal);
+    }
+    try std.testing.expectEqual(2, n.wires[Leader.member].frames.items.len);
+    var seen: usize = 0;
+    try n.node.queue.scan(&seen, struct {
+        fn cb(c: *usize, left: *const entry.Entry) anyerror!void {
+            try std.testing.expectEqualStrings("first", left.payload);
+            c.* += 1;
+        }
+    }.cb);
+    try std.testing.expectEqual(1, seen);
+}
+
+test "a member that missed more than a page asks on until it has caught up" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var a: Leader = undefined;
+    try a.init(template.dir, tio);
+    defer a.deinit();
+    const payload: [900]u8 = @splat(0x61);
+    for (0..100) |_| {
+        try a.cn.onAppend(1, .{ .journal = "main", .payload = &payload, .ttl_ms = 0 });
+    }
+    var b: Leader = undefined;
+    try b.init(template.dir, tio);
+    defer b.deinit();
+    // One request, as a gap makes it; `a` answers whatever `b` asks.
+    try std.testing.expect(try b.cn.requestSync(Leader.member, b.jid, .{ .epoch = 1, .seq = 1 }));
+    const asked = &b.wires[Leader.member].frames;
+    const answered = &a.wires[1].frames;
+    var rounds: usize = 0;
+    while (rounds < asked.items.len) : (rounds += 1) {
+        var req = try message.decode(test_alloc, asked.items[rounds]);
+        defer req.deinit(test_alloc);
+        const n = answered.items.len;
+        try a.cn.onSyncReq(1, req.sync_req);
+        const f = Frame{
+            .conn_id = Leader.member,
+            .body = try test_alloc.dupe(u8, answered.items[n]),
+        };
+        try std.testing.expect(b.cn.mailbox.post(tio, .{ .frame = f }));
+        try std.testing.expect(b.cn.mailbox.post(tio, .stop));
+        try b.cn.loopMain();
+        try std.testing.expect(rounds < 10);
+    }
+    // 100 KB in pages of 64: the second is more than half full, so a third
+    // is asked for, and brings nothing.
+    try std.testing.expectEqual(a.node.head(a.jid), b.node.head(b.jid));
+    try std.testing.expect(rounds == 2 or rounds == 3);
+}
+
+/// What a member's directory holds when the power fails, for every sync it
+/// was about to make: all files as written, and which bytes of which file the
+/// disk may or may not have.
+const Outages = struct {
+    const State = struct {
+        names: [8][80]u8 = undefined,
+        lens: [8]usize = undefined,
+        files: [8][]u8 = undefined,
+        count: usize = 0,
+        unsynced: usize = 0,
+        range: [2]u64,
+        acks: [3]usize,
+    };
+    var states: std.ArrayListUnmanaged(State) = .empty;
+    var member: *Leader = undefined;
+
+    fn take(file: std.Io.File, range: [2]u64) anyerror!void {
+        var state = State{ .range = range, .acks = undefined };
+        for (&member.wires, &state.acks) |*wire, *n| n.* = wire.frames.items.len;
+        const inode = (try file.stat(tio)).inode;
+        var data = try member.tmp.dir.openDir(tio, "data", .{ .iterate = true });
+        defer data.close(tio);
+        var walk = try data.walk(test_alloc);
+        defer walk.deinit();
+        while (try walk.next(tio)) |item| {
+            if (item.kind != .file) continue;
+            const i = state.count;
+            state.lens[i] = item.path.len;
+            @memcpy(state.names[i][0..item.path.len], item.path);
+            state.files[i] = try data.readFileAlloc(tio, item.path, test_alloc, .unlimited);
+            const stat = try data.statFile(tio, item.path, .{});
+            if (stat.inode == inode) state.unsynced = i;
+            state.count += 1;
+        }
+        try states.append(test_alloc, state);
+    }
+
+    fn deinit() void {
+        for (states.items) |*state| for (state.files[0..state.count]) |f| test_alloc.free(f);
+        states.deinit(test_alloc);
+        states = .empty;
+    }
+
+    /// Opens the directory with `holes` in the unsynced bytes, as `serve`
+    /// does, and returns how many entries of the journal are there.
+    fn open(state: *const State, holes: []const [2]usize, jid: [16]u8) !usize {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        for (state.files[0..state.count], 0..) |bytes, i| {
+            const name = state.names[i][0..state.lens[i]];
+            if (std.fs.path.dirname(name)) |dir| tmp.dir.createDir(tio, dir, .default_dir) catch {};
+            const copy = try test_alloc.dupe(u8, bytes);
+            defer test_alloc.free(copy);
+            if (i == state.unsynced) for (holes) |hole| @memset(copy[hole[0]..hole[1]], 0);
+            try tmp.dir.writeFile(tio, .{ .sub_path = name, .data = copy });
+        }
+        const dir = try tmp.dir.openDir(tio, ".", .{ .iterate = true });
+        const node = try journal.Node.open(test_alloc, tio, dir, .{
+            .now = &ckptFakeClock,
+            .fsync = .never,
+            .replay_forward = true,
+        });
+        defer node.deinit();
+        var cn = try ClusterNode.init(test_alloc, tio, node, .{ .transport = undefined });
+        defer cn.deinit();
+        try std.testing.expectEqual(0, node.queue.queued_bytes);
+        return node.journals.get(jid).?.fold.entries.count();
+    }
+
+    /// Every hole of a sector, and every pair of them.
+    fn expectNoLoss(jid: [16]u8, floor: *const fn (*const State) anyerror!usize) !void {
+        for (states.items) |*state| {
+            const least = try floor(state);
+            const from: usize = @intCast(state.range[0]);
+            const to: usize = @intCast(state.range[1]);
+            const first = from / 512;
+            const last = (to + 511) / 512;
+            for (first..last) |a| for (a..last) |b| {
+                var holes: [2][2]usize = undefined;
+                for (&holes, [_]usize{ a, b }) |*hole, i|
+                    hole.* = .{ @max(from, i * 512), @min(to, (i + 1) * 512) };
+                try std.testing.expect(try open(state, &holes, jid) >= least);
+            };
+            // And nothing missing at all.
+            try std.testing.expect(try open(state, &.{}, jid) >= least);
+        }
+    }
+};
+
+test "a power loss before any sync loses nothing acknowledged and leaves a journal that opens" {
+    // Whatever part of the unsynced bytes the disk has, down to a sector: a
+    // record that landed behind a hole would make the open refuse the file.
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+    var a: Leader = undefined;
+    try a.init(template.dir, io);
+    defer a.deinit();
+    a.cn.grouping = true;
+    Outages.member = &a;
+    defer Outages.deinit();
+    const text: [1500]u8 = @splat(0x6f);
+    // A leader's group, of small and larger writes.
+    SyncIo.before_sync = &Outages.take;
+    for ([_]usize{ 10, 1200, 0, 300 }, 0..) |len, i| {
+        const client = 1 + i % 2;
+        try a.cn.onAppend(client, .{ .journal = "main", .payload = text[0..len], .ttl_ms = 0 });
+    }
+    a.cn.commit();
+    a.cn.trim();
+    try std.testing.expect(Outages.states.items.len >= 5);
+    try Outages.expectNoLoss(a.jid, &struct {
+        fn acked(state: *const Outages.State) anyerror!usize {
+            return state.acks[1] + state.acks[2];
+        }
+    }.acked);
+    SyncIo.before_sync = null;
+    Outages.deinit();
+
+    // The same entries as another member receives them: broadcast in a burst,
+    // and on a page. Here each is there once its sync has returned.
+    const broadcasts = a.wires[Leader.member].frames.items;
+    try a.cn.onSyncReq(1, .{
+        .journal_id = a.jid,
+        .from = .{ .epoch = 1, .seq = 1 },
+        .max_bytes = 1 << 20,
+    });
+    const frames = a.wires[1].frames.items;
+    for ([_][]const []const u8{ broadcasts, frames[frames.len - 1 ..] }) |burst| {
+        var b: Leader = undefined;
+        try b.init(template.dir, io);
+        defer b.deinit();
+        Outages.member = &b;
+        defer Outages.deinit();
+        SyncIo.before_sync = &Outages.take;
+        for (burst) |frame| try std.testing.expect(b.cn.mailbox.post(io, .{ .frame = .{
+            .conn_id = Leader.member,
+            .body = try test_alloc.dupe(u8, frame),
+        } }));
+        try std.testing.expect(b.cn.mailbox.post(io, .stop));
+        try b.cn.loopMain();
+        SyncIo.before_sync = null;
+        try std.testing.expectEqual(4, Outages.states.items.len);
+        try Outages.expectNoLoss(b.jid, &struct {
+            fn synced(state: *const Outages.State) anyerror!usize {
+                return (@intFromPtr(state) - @intFromPtr(Outages.states.items.ptr)) /
+                    @sizeOf(Outages.State);
+            }
+        }.synced);
+    }
 }

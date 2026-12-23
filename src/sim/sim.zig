@@ -1327,6 +1327,8 @@ pub const LoopWorld = struct {
     /// which is every pre-existing scenario's behaviour: no cadence comes
     /// due on its own.
     tick_advance_ms: u64 = 0,
+    /// How many ticks a running loop would have slept through.
+    skipped_ticks: usize = 0,
 
     /// A real node has been up for a while by the time anything cuts a
     /// link, and the loop's windows are subtractions against `now`. Starting
@@ -1561,9 +1563,30 @@ pub const LoopWorld = struct {
     pub fn tick(self: *LoopWorld) !void {
         self.advance(self.tick_advance_ms);
         for (self.nodes.items) |*n| n.cn.simClearRedials();
-        for (self.nodes.items) |*n| try n.cn.simTick();
+        for (self.nodes.items, 0..) |*n, i| {
+            // The running loop sleeps through a tick that `nextTick` says has
+            // nothing to do. Here every tick runs, so that is checked: such a
+            // tick must send nothing and leave the state alone.
+            const due = n.cn.nextTick();
+            const skipped = due != null and due.? > self.elapsed_ms;
+            const sent = self.framesFrom(i);
+            const before = if (skipped) try n.cn.node.control.hash(self.allocator) else undefined;
+            try n.cn.simTick();
+            if (!skipped) continue;
+            const after = try n.cn.node.control.hash(self.allocator);
+            try std.testing.expectEqualSlices(u8, &before, &after);
+            try std.testing.expectEqual(sent, self.framesFrom(i));
+            try std.testing.expectEqual(due, n.cn.nextTick());
+            self.skipped_ticks += 1;
+        }
         try self.pump();
         self.reapClosedConns();
+    }
+
+    fn framesFrom(self: *LoopWorld, from: usize) usize {
+        var n: usize = 0;
+        for (0..self.size) |to| n += self.wires.items[self.wireIndex(from, to)].frames.items.len;
+        return n;
     }
 
     /// A connection the loop shut down is destroyed by its reader's
@@ -1656,6 +1679,35 @@ pub const LoopWorld = struct {
         try self.pump();
     }
 
+    /// Hands node `to` the oldest frame waiting on the link from `from`.
+    fn deliverNext(self: *LoopWorld, from: usize, to: usize) !bool {
+        const wire = &self.wires.items[self.wireIndex(from, to)];
+        if (wire.frames.items.len == 0) return false;
+        const conn_id = self.conn_ids.items[self.wireIndex(to, from)] orelse return error.NoConn;
+        const body = wire.frames.orderedRemove(0);
+        defer self.allocator.free(body);
+        self.nodes.items[to].cn.simDeliver(conn_id, body);
+        return true;
+    }
+
+    /// A client of node `i` writes, now and then to a journal nobody has.
+    fn deliverAppend(self: *LoopWorld, i: usize, round: usize, k: usize, text: []const u8) !void {
+        try self.deliverOwn(i, .{ .append = .{
+            .journal = if (k == 4) "nowhere" else "main",
+            .payload = text[0 .. (round * 37 + k * 101) % text.len],
+            .ttl_ms = 0,
+        } });
+    }
+
+    /// Hands node `i` a frame from its operator connection.
+    pub fn deliverOwn(self: *LoopWorld, i: usize, m: net.message.Message) !void {
+        const body = try self.allocator.alloc(u8, net.message.encodedLen(m));
+        defer self.allocator.free(body);
+        net.message.encode(m, body);
+        const conn_id = self.conn_ids.items[self.wireIndex(i, i)] orelse return error.NoConn;
+        self.nodes.items[i].cn.simDeliver(conn_id, body);
+    }
+
     pub fn memberId(self: *LoopWorld, i: usize) [16]u8 {
         return self.nodes.items[i].node.member_id;
     }
@@ -1702,6 +1754,8 @@ test "LoopWorld: three members join and replicate over the real loop" {
         );
     }
     try world.assertConverged();
+    // A running loop would have slept through part of this (`tick`).
+    try std.testing.expect(world.skipped_ticks > 0);
 }
 
 test "LoopWorld: a three-member partition elects a second leader and heals" {
@@ -1961,4 +2015,136 @@ test "LoopWorld: a joiner adopts the cluster's heartbeat cadence before it is su
     try std.testing.expectEqual(@as(usize, 2), world.memberCount(0));
     try std.testing.expectEqual(@as(usize, 2), world.memberCount(1));
     try world.assertConverged();
+}
+
+test "LoopWorld: bursts handled in groups replicate and ack as single writes do" {
+    const text: [500]u8 = @splat(0x70);
+    // Clients of the leader and of both followers write in bursts. One world
+    // handles every write alone, the other the way the running loop does. The
+    // entries, their positions and every client's acks must be the same.
+    const Outcome = struct {
+        acks: [3]std.ArrayListUnmanaged(net.message.Ack) = @splat(.empty),
+        chain: std.ArrayListUnmanaged(entry.Id) = .empty,
+        closed: [12]bool = @splat(false),
+        queued: [3]u64 = @splat(0),
+    };
+    var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .limited(8) });
+    defer owned.deinit();
+    const oio = owned.io();
+    const admission = schema.keyIndex("cluster.admission").?;
+    const genesis = [_]validate.Change{.{
+        .key = admission,
+        .value = .{ .enum_value = schema.enumValue(admission, "open").? },
+    }};
+    var outcomes: [2]Outcome = @splat(.{});
+    defer for (&outcomes) |*o| {
+        for (&o.acks) |*list| list.deinit(test_alloc);
+        o.chain.deinit(test_alloc);
+    };
+    for (&outcomes, 0..) |*outcome, grouped| {
+        var world = try LoopWorld.init(test_alloc, oio, 3, &genesis);
+        defer world.deinit();
+        try world.connect(1, 0);
+        try world.connect(2, 0);
+        for (0..8) |_| try world.tick();
+        try world.assertConverged();
+
+        for (world.nodes.items, 0..) |*n, i| {
+            n.node.store.fsync = .every;
+            n.node.queue.fsync = .every;
+            if (grouped == 1) n.cn.simGroup(true);
+            // The operator connection's frames stay on its wire, to be read.
+            world.links.items[world.wireIndex(i, i)] = true;
+            try world.deliverOwn(i, .{ .hello = .{
+                .member_id = n.node.member_id,
+                .public_key = n.node.keypair.public_key.toBytes(),
+                .genesis_hash = @splat(0),
+                .address = "",
+            } });
+        }
+        for (0..12) |round| {
+            const count = round % 5 + 3;
+            for ([_]usize{ 1, 2 }) |i| {
+                for (0..count) |k| try world.deliverAppend(i, round, k, &text);
+                world.nodes.items[i].cn.simGroup(false);
+            }
+            // One forward in the middle of a burst does not verify: it is
+            // refused and closes its connection, what came before it stands,
+            // and what comes after it is slotted without it.
+            const forwards = world.wires.items[world.wireIndex(1, 0)].frames.items;
+            if (round % 4 == 1) {
+                const en = try entry.decode(forwards[1][6..]);
+                forwards[1][6 + std.mem.find(u8, forwards[1][6..], &en.signature).? + 40] ^= 1;
+            }
+            // Another arrives twice, and is slotted once.
+            if (round % 4 == 2) {
+                const wire = &world.wires.items[world.wireIndex(2, 0)].frames;
+                try wire.insert(test_alloc, 1, try test_alloc.dupe(u8, wire.items[0]));
+            }
+            // The leader's own clients write in between the forwards.
+            for (0..count) |k| {
+                try world.deliverAppend(0, round, k, &text);
+                for ([_]usize{ 1, 2 }) |from| _ = try world.deliverNext(from, 0);
+                if (round % 4 == 2 and k == 0) _ = try world.deliverNext(2, 0);
+            }
+            world.nodes.items[0].cn.simGroup(false);
+            outcome.closed[round] = world.nodes.items[0].cn.simConnClosing(
+                world.conn_ids.items[world.wireIndex(0, 1)].?,
+            );
+            var moved = true;
+            while (moved) {
+                moved = false;
+                // Every frame a member has waiting is one burst.
+                for (0..3) |to| for (0..3) |from| {
+                    if (from == to) continue;
+                    while (try world.deliverNext(from, to)) moved = true;
+                    world.nodes.items[to].cn.simGroup(false);
+                };
+            }
+        }
+        const jid = world.nodes.items[0].node.journalIdByName("main").?;
+        for (world.nodes.items, &outcome.acks, 0..) |*n, *acks, i| {
+            // A refused forward stays in its writer's queue.
+            outcome.queued[i] = n.node.queue.queued_bytes;
+            try std.testing.expectEqual(i == 1, n.node.queue.queued_bytes != 0);
+            const wire = &world.wires.items[world.wireIndex(i, i)];
+            for (wire.frames.items[1..]) |body| {
+                var msg = try net.message.decode(test_alloc, body);
+                defer msg.deinit(test_alloc);
+                var ack = msg.ack;
+                // Ids start with a member's random key; its number will do.
+                ack.id.author = @splat(0);
+                ack.refusal = if (ack.refusal.len == 0) "" else "refused";
+                try acks.append(test_alloc, ack);
+            }
+            var chain_ids = std.ArrayListUnmanaged(entry.Id).empty;
+            defer chain_ids.deinit(test_alloc);
+            const Ctx = struct { ids: *std.ArrayListUnmanaged(entry.Id), world: *LoopWorld };
+            try n.node.readRange(jid, null, null, true, true, Ctx{
+                .ids = &chain_ids,
+                .world = world,
+            }, struct {
+                fn on(c: Ctx, _: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                    var id = en.?.id();
+                    for (0..3) |m| {
+                        if (!std.mem.eql(u8, &id.author, &c.world.memberId(m))) continue;
+                        id.author = @splat(@intCast(m));
+                        break;
+                    }
+                    try c.ids.append(test_alloc, id);
+                }
+            }.on);
+            if (i == 0) try outcome.chain.appendSlice(test_alloc, chain_ids.items);
+            try std.testing.expectEqualDeep(outcome.chain.items, chain_ids.items);
+        }
+    }
+    try std.testing.expect(outcomes[0].chain.items.len > 100);
+    try std.testing.expectEqualDeep(outcomes[0].chain.items, outcomes[1].chain.items);
+    try std.testing.expectEqual(outcomes[0].queued, outcomes[1].queued);
+    try std.testing.expectEqual(outcomes[0].closed, outcomes[1].closed);
+    try std.testing.expect(!outcomes[0].closed[0] and outcomes[0].closed[1]);
+    for (&outcomes[0].acks, &outcomes[1].acks) |*a, *b| {
+        try std.testing.expect(a.items.len > 50);
+        try std.testing.expectEqualDeep(a.items, b.items);
+    }
 }

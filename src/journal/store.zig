@@ -2091,6 +2091,9 @@ pub const Store = struct {
     /// that sync, so it has the whole group, and none of it was acknowledged.
     /// The records that did land say where the group began: the first one
     /// missing must not be older, or cutting would lose it.
+    ///
+    /// Slotting the group again signs new slots for the same positions, so
+    /// nobody else may ever have had the old ones.
     fn queueCovers(
         self: *Store,
         file: std.Io.File,
@@ -2121,11 +2124,55 @@ pub const Store = struct {
         // Nothing landed whole behind the break, so nothing says where the
         // group began: with a seal in the way this stays damage.
         const first = began orelse return false;
+        if (!try self.aloneEver(journal_id)) return false;
         const next: slot.Position = if (last) |l|
             .{ .epoch = l.epoch, .seq = l.seq + 1 }
         else
             .{ .epoch = 1, .seq = 1 };
         return next.order(first) != .lt;
+    }
+
+    /// Whether no other member ever joined, as far as the files say. False if
+    /// one of them cannot be read to its end. `mending` has the hole; members
+    /// are never recorded there, for only data waits in the queue.
+    fn aloneEver(self: *Store, mending: [16]u8) !bool {
+        // A handle of its own: the open is still walking the store's.
+        const data = try self.data_dir.openDir(self.io, ".", .{ .iterate = true });
+        defer data.close(self.io);
+        var dirs = data.iterate();
+        while (try dirs.next(self.io)) |found| {
+            if (found.kind != .directory) continue;
+            const id = hexToJournalId(found.name) catch continue;
+            if (std.mem.eql(u8, &id, &mending)) continue;
+            const dir = try self.data_dir.openDir(self.io, found.name, .{ .iterate = true });
+            defer dir.close(self.io);
+            var files = dir.iterate();
+            while (try files.next(self.io)) |f| {
+                if (f.kind != .file or !std.mem.startsWith(u8, f.name, "seg-")) continue;
+                if (!try self.fileHasNoJoin(dir, f.name)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn fileHasNoJoin(self: *Store, dir: std.Io.Dir, name: []const u8) !bool {
+        const file = try dir.openFile(self.io, name, .{ .mode = .read_write });
+        defer file.close(self.io);
+        const len = try file.length(self.io);
+        if (len < segment.header_len) return false;
+        const sealed = try self.sealStatus(file, len) == .valid;
+        var w = self.newWindow();
+        defer w.deinit();
+        w.source(&.{
+            .file = file,
+            .records_len = len - segment.header_len - if (sealed) @as(u64, segment.seal_len) else 0,
+            .sealed = sealed,
+        }, 0);
+        while (w.next() catch return false) |rec| {
+            const en = rec.entry orelse continue; // erased, so it was data
+            if (en.kind == .join) return false;
+        }
+        return true;
     }
 
     /// The journal's entries in the queue file, by their place in it. False
