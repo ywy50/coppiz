@@ -585,7 +585,7 @@ pub const Node = struct {
         };
         en.payload = try self.allocator.dupe(u8, &buf);
         errdefer self.allocator.free(en.payload);
-        en.signature = (try entry.signWith(try self.key(), &en)).toBytes();
+        en.signature = (try entry.sign(self.keypair, &en)).toBytes();
         const sl = try self.slotFor(fold, &en);
 
         // The removal set is computed against the checkpoint's own stamp —
