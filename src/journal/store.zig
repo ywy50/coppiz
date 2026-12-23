@@ -450,22 +450,29 @@ pub const Store = struct {
         return segment.decodeRecord(buf[0..total]) catch return error.Corrupt;
     }
 
-    /// Folds a data journal from a few buffers in turn, so that records are
-    /// checked while the next are read. Memory stays at that however long
-    /// the journal is, unless a single record needs more.
+    /// Keep each region alive until the caller joins its verification workers.
     pub fn replayData(
         self: *const Store,
-        fold: *chain.FoldState,
-        control: *const chain.FoldState,
+        fold: *@import("chain.zig").FoldState,
+        control: *const @import("chain.zig").FoldState,
     ) !void {
-        return self.replayChunks(fold, control, replay_chunk, null);
+        const jd = self.journals.get(fold.journal_id) orelse return error.UnknownJournal;
+        for (jd.segments.items) |seg| {
+            const records = try self.readRecordRegion(&seg, 0, seg.records_len);
+            defer self.allocator.free(records);
+            try fold.replayData(control, records, .reopen);
+        }
     }
 
-    /// Small enough to stay in a core's cache between reading and checking.
-    pub const replay_chunk = 256 * 1024;
+    /// Enough grains in flight that threads seldom run dry, at 2 MiB in all.
+    pub const replay_chunk = 512 * 1024;
 
-    /// `replayData` with a choice of chunk, which holds at least the length
-    /// prefix of a record, and of an end: see `Replay.until`.
+    /// `replayData` for a node's open: folds from a few buffers in turn, so
+    /// that records are checked while the next are read and memory does not
+    /// grow with the journal, unless a single record needs more. The outcome
+    /// is that of reading each segment whole before folding it. `chunk` holds
+    /// at least the length prefix of a record. The replay ends at `until`
+    /// (see `Replay.until`), and at `NeedsEntries` if the fold is `lean`.
     pub fn replayChunks(
         self: *const Store,
         fold: *chain.FoldState,
@@ -475,8 +482,7 @@ pub const Store = struct {
     ) !void {
         const jd = self.journals.get(fold.journal_id) orelse return error.UnknownJournal;
         const all = jd.index.count();
-        const count: u32 = if (until) |end| @intCast(@min(all, end.seq)) else all;
-        if (!fold.lean) try fold.entries.ensureUnusedCapacity(count);
+        const count = if (until) |end| @min(all, end.seq) else all;
         var own: chain.Workers = .{ .allocator = self.allocator };
         defer own.deinit();
         // Raw, because `alloc` and `free` would fill the buffers each time.
@@ -485,19 +491,22 @@ pub const Store = struct {
             self.allocator.rawFree(buf, .of(u8), @returnAddress());
         var bytes: u64 = 0;
         for (jd.segments.items) |seg| bytes += seg.records_len;
-        const work = chain.Replay.workOf(count, @intCast(bytes));
+        const work = chain.Replay.workOf(@intCast(count), @intCast(bytes));
         var replay = try chain.Replay.init(fold, control, .reopen, &own, work);
         defer replay.deinit();
         replay.until = until;
+        replay.plain_only = fold.lean;
         var marks: [bufs.len]u32 = @splat(replay.fed());
         var turn: usize = 0;
-        for (jd.segments.items) |seg| {
+        for (jd.segments.items) |*seg| {
+            const start = replay.fed();
             var off: u64 = 0;
             var want: u64 = chunk;
             while (off < seg.records_len) {
                 const len: usize = @intCast(@min(want, seg.records_len - off));
                 // Records that still wait for their turn borrow the buffer.
-                try replay.foldThrough(marks[turn]);
+                replay.foldThrough(marks[turn]) catch |err|
+                    return self.unlessUnreadable(seg, off, replay.passed(start), err);
                 if (bufs[turn].len < len) {
                     const old = bufs[turn];
                     bufs[turn] = &.{};
@@ -506,9 +515,14 @@ pub const Store = struct {
                     bufs[turn] = (new orelse return error.OutOfMemory)[0..len];
                 }
                 const buf = bufs[turn][0..len];
-                const n = try seg.file.readPositionalAll(self.io, buf, segment.header_len + off);
-                if (n != len) return error.Truncated;
-                const used = try replay.feed(buf, off + len == seg.records_len);
+                self.readRecords(seg, off, buf) catch |err| {
+                    // Before anything in this segment, after all before it.
+                    try replay.foldThrough(start);
+                    return err;
+                };
+                const last = off + len == seg.records_len;
+                const used = replay.feed(buf, last) catch |err|
+                    return self.unlessUnreadable(seg, off + len, replay.passed(start), err);
                 if (used == 0) {
                     want = chain.Replay.recordLen(buf).?;
                     continue;
@@ -520,6 +534,31 @@ pub const Store = struct {
             }
         }
         try replay.finish();
+    }
+
+    /// `refusal`, or the error of reading on from `off` when the refused
+    /// record is in this segment: a segment that cannot be read to its end is
+    /// reported as that, whatever its records are.
+    fn unlessUnreadable(
+        self: *const Store,
+        seg: *const Segment,
+        off: u64,
+        in_segment: bool,
+        refusal: chain.Replay.Error,
+    ) !void {
+        var buf: [16 * 1024]u8 = undefined;
+        var at = off;
+        while (in_segment and at < seg.records_len) {
+            const part = buf[0..@intCast(@min(buf.len, seg.records_len - at))];
+            try self.readRecords(seg, at, part);
+            at += part.len;
+        }
+        return refusal;
+    }
+
+    fn readRecords(self: *const Store, seg: *const Segment, off: u64, buf: []u8) !void {
+        const n = try seg.file.readPositionalAll(self.io, buf, segment.header_len + off);
+        if (n != buf.len) return error.Truncated;
     }
 
     /// Iterates every record of a journal in chain order, for the open fold.

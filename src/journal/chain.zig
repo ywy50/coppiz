@@ -112,7 +112,6 @@ pub const Refusal = error{
 };
 
 pub const ApplyError = error{OutOfMemory} || Refusal;
-const ApplyRecordError = ApplyError || error{ Corrupt, NeedsEntries };
 
 /// Refusal names, lowercase, for messages, the CLI and the G3 "named by
 /// position" reports.
@@ -279,8 +278,8 @@ pub const FoldState = struct {
 
     /// Leaves `entries` empty. That is most of a fold's memory, and as long
     /// as no entry expires, is marked stale or comes twice, the table only
-    /// repeats what the journal says. A replay that meets such a record stops
-    /// with `NeedsEntries` and has to start again with the table.
+    /// repeats what the journal says. `Replay.plain_only` stops a replay
+    /// that meets such a record, to start again with the table.
     lean: bool = false,
 
     /// Threads that batches of this fold share. Whoever sets it keeps it
@@ -546,15 +545,41 @@ pub const FoldState = struct {
         cluster: *const FoldState,
         bytes: []const u8,
         mode: Mode,
-    ) !void {
+    ) (ApplyError || segment.RecordError || error{Corrupt})!void {
         if (bytes.len == 0) return;
+        self.replayAll(cluster, bytes, &.{}, mode) catch |err| switch (err) {
+            // Only `Store.replayChunks` asks for these.
+            error.NeedsEntries, error.ScanPastPosition => unreachable,
+            else => |e| return e,
+        };
+    }
+
+    /// Folds what is given as bytes or as decoded records.
+    fn replayAll(
+        self: *FoldState,
+        cluster: *const FoldState,
+        bytes: []const u8,
+        records: []const segment.Record,
+        mode: Mode,
+    ) Replay.Error!void {
         const first = @max(Replay.recordLen(bytes) orelse 0, segment.slotOnlyRecordSize());
-        const work = Replay.workOf(1 + bytes.len / first, bytes.len);
+        var size = bytes.len;
+        for (records) |*rec| size += if (rec.entry) |en| en.payload.len else 0;
+        const work = Replay.workOf(records.len + bytes.len / first, size);
         var own: Workers = .{ .allocator = self.allocator };
         defer own.deinit();
         var replay = try Replay.init(self, cluster, mode, &own, work);
         defer replay.deinit();
         _ = try replay.feed(bytes, true);
+        var rest = records;
+        while (rest.len != 0) {
+            var n: usize = 0;
+            size = 0;
+            while (n < @min(rest.len, replay.workers.grain) and size < Grain.enough) : (n += 1)
+                size += if (rest[n].entry) |en| en.payload.len else 0;
+            try replay.publish(&.{}, rest[0..n]);
+            rest = rest[n..];
+        }
         try replay.finish();
     }
 
@@ -574,25 +599,22 @@ pub const FoldState = struct {
         cluster: *const FoldState,
         records: []const segment.Record,
         mode: Mode,
-    ) !void {
+    ) (ApplyError || error{Corrupt})!void {
         if (records.len > window) return error.TooLarge;
-        var bytes: usize = 0;
-        for (records) |*rec| bytes += if (rec.entry) |en| en.payload.len else 0;
-        var own: Workers = .{ .allocator = self.allocator };
-        defer own.deinit();
-        const work = Replay.workOf(records.len, bytes);
-        var replay = try Replay.init(self, cluster, mode, &own, work);
-        defer replay.deinit();
-        var rest = records;
-        while (rest.len != 0) {
-            var n: usize = 0;
-            bytes = 0;
-            while (n < @min(rest.len, replay.workers.grain) and bytes < Grain.enough) : (n += 1)
-                bytes += if (rest[n].entry) |en| en.payload.len else 0;
-            try replay.publish(&.{}, rest[0..n]);
-            rest = rest[n..];
-        }
-        try replay.finish();
+        self.replayAll(cluster, &.{}, records, mode) catch |err| switch (err) {
+            // Nothing is decoded here, and only `Store.replayChunks` asks
+            // for the last two.
+            error.BadCrc,
+            error.BadMagic,
+            error.TrailingBytes,
+            error.Truncated,
+            error.UnknownKind,
+            error.UnsupportedVersion,
+            error.NeedsEntries,
+            error.ScanPastPosition,
+            => unreachable,
+            else => |e| return e,
+        };
     }
 
     fn applyRecord(
@@ -601,7 +623,7 @@ pub const FoldState = struct {
         rec: *const segment.Record,
         facts: *const Facts,
         mode: Mode,
-    ) ApplyRecordError!void {
+    ) (ApplyError || error{Corrupt})!void {
         const sl = &rec.slot;
         const en = if (rec.entry) |*e| e else {
             try self.checkChainContinuity(sl);
@@ -616,18 +638,10 @@ pub const FoldState = struct {
             // the survivor fetches them (merge_ack) and re-slots them into
             // the merged chain. A control chain with no epoch entry yet
             // cannot validate data at all, so that is skipped too.
-            if (mode != .reopen) return error.BadPosition;
-            // Only the table tells that this record was not folded.
-            if (self.lean) return error.NeedsEntries;
-            return;
-        }
-        if (self.lean and mode == .reopen) {
-            if (en.kind == .stale) return error.NeedsEntries;
-            const author = self.authors.get(en.author);
-            if (author != null and en.author_seq <= author.?.last_seq) return error.NeedsEntries;
+            if (mode == .reopen) return;
+            return error.BadPosition;
         }
         try self.applyDataChecked(cluster, sl, en, false, facts);
-        if (self.lean and mode == .reopen and self.hidesEntries()) return error.NeedsEntries;
     }
 
     /// Whether some entry was ever stamped or marked, so that a read has to
@@ -1669,7 +1683,11 @@ pub const Workers = struct {
 
     /// Sizes the pool for a replay of about `work` signatures. The ring is
     /// empty here, so no thread looks at it while it is replaced.
-    fn prepare(self: *Workers, cluster: *const FoldState, work: usize) !void {
+    fn prepare(
+        self: *Workers,
+        cluster: *const FoldState,
+        work: usize,
+    ) error{OutOfMemory}!void {
         std.debug.assert(self.folded == self.published.load(.monotonic));
         const shares = work / self.share;
         if (!@import("builtin").single_threaded and shares > 1 and cluster.epoch != null) {
@@ -1689,11 +1707,17 @@ pub const Workers = struct {
         self.cluster = cluster;
     }
 
+    /// A check needs under 64 KiB, in Debug under 512. Below 2 MiB with the
+    /// thread's static storage the kernel cannot back a stack with a huge
+    /// page, which would cost each thread 2 MiB of memory at first touch.
+    const stack = 1536 * 1024;
+
     /// A thread that cannot start is work the others do.
     fn start(self: *Workers) void {
         if (@import("builtin").single_threaded) return;
         while (self.started < self.wanted) : (self.started += 1) {
-            self.threads[self.started] = std.Thread.spawn(.{}, run, .{self}) catch {
+            const config = std.Thread.SpawnConfig{ .stack_size = stack };
+            self.threads[self.started] = std.Thread.spawn(config, run, .{self}) catch {
                 self.wanted = self.started;
                 return;
             };
@@ -1779,6 +1803,13 @@ pub const Replay = struct {
     /// The first record past this position ends the replay with
     /// `ScanPastPosition`.
     until: ?slot.Position = null,
+    /// Ends the replay with `NeedsEntries`, before anything is refused, at a
+    /// record that a `lean` fold cannot take: a skipped one, one that comes
+    /// twice, a stale mark, or one that can expire.
+    plain_only: bool = false,
+
+    pub const Error = ApplyError || segment.RecordError ||
+        error{ Corrupt, NeedsEntries, ScanPastPosition };
 
     /// The work in a number of records, counted in signatures: two each, and
     /// about as much for hashing 4 KiB.
@@ -1794,7 +1825,7 @@ pub const Replay = struct {
         mode: FoldState.Mode,
         own: *Workers,
         work: usize,
-    ) !Replay {
+    ) error{OutOfMemory}!Replay {
         const workers = fold.workers orelse own;
         try workers.prepare(cluster, work);
         return .{ .fold = fold, .cluster = cluster, .mode = mode, .workers = workers };
@@ -1812,7 +1843,7 @@ pub const Replay = struct {
     /// Takes the whole records at the start of `bytes` and returns their
     /// length. With `last` nothing follows, so a cut-off record is an error
     /// at its turn instead of a remainder.
-    pub fn feed(self: *Replay, bytes: []const u8, last: bool) !usize {
+    pub fn feed(self: *Replay, bytes: []const u8, last: bool) Error!usize {
         var used: usize = 0;
         while (used < bytes.len) {
             const rest = bytes[used..];
@@ -1852,24 +1883,42 @@ pub const Replay = struct {
     }
 
     /// Folds up to a mark, after which the bytes fed before it are free.
-    pub fn foldThrough(self: *Replay, mark: u32) !void {
+    pub fn foldThrough(self: *Replay, mark: u32) Error!void {
         while (before(self.workers.folded, mark)) try self.foldNext();
     }
 
     /// Folds the rest. Threads that serve only this replay end when they
     /// find nothing more, instead of going to sleep first.
-    pub fn finish(self: *Replay) !void {
+    pub fn finish(self: *Replay) Error!void {
         if (self.fold.workers == null) self.workers.stop.store(true, .release);
         try self.foldThrough(self.fed());
     }
 
-    fn publish(self: *Replay, bytes: []const u8, records: []const segment.Record) !void {
+    fn publish(
+        self: *Replay,
+        bytes: []const u8,
+        records: []const segment.Record,
+    ) Error!void {
         const w = self.workers;
         while (w.published.raw -% w.folded == w.ring.len) try self.foldNext();
         w.push(bytes, records);
     }
 
-    fn foldNext(self: *Replay) !void {
+    /// Whether everything before a mark was folded. After an error this tells
+    /// on which side of the mark the refused record is.
+    pub fn passed(self: *const Replay, mark: u32) bool {
+        return !before(self.workers.folded, mark);
+    }
+
+    fn takesPlain(self: *const Replay, rec: *const segment.Record) bool {
+        const en = if (rec.entry) |*e| e else return true;
+        const ep = self.cluster.epoch orelse return false;
+        if (rec.slot.epoch > ep.number or en.kind == .stale) return false;
+        const author = self.fold.authors.get(en.author) orelse return true;
+        return en.author_seq > author.last_seq;
+    }
+
+    fn foldNext(self: *Replay) Error!void {
         const w = self.workers;
         // Threads start here rather than before the first grain, so that
         // they find work instead of going to sleep.
@@ -1882,7 +1931,9 @@ pub const Replay = struct {
             if (self.until) |until| {
                 if (rec.slot.position().order(until) == .gt) return error.ScanPastPosition;
             }
+            if (self.plain_only and !self.takesPlain(&rec)) return error.NeedsEntries;
             try self.fold.applyRecord(self.cluster, &rec, facts, self.mode);
+            if (self.plain_only and self.fold.hidesEntries()) return error.NeedsEntries;
             if (rest.len != 0) rest = rest[rec.next_offset..];
         }
         if (grain.err) |err| return err;
@@ -3941,6 +3992,21 @@ test "a threaded replay stops at the record and with the refusal of a serial one
     }
     try std.testing.expectEqual(3, workers.started);
     try std.testing.expect(refusals.eql(.full));
+}
+
+test "the batch entry points refuse with the errors they always had" {
+    // A host can switch over these exhaustively, so none may be added.
+    const errorsOf = struct {
+        fn of(comptime F: type) type {
+            const Return = @typeInfo(F).@"fn".return_type.?;
+            return @typeInfo(Return).error_union.error_set;
+        }
+    }.of;
+    const batch = ApplyError || error{Corrupt};
+    try std.testing.expect(errorsOf(@TypeOf(FoldState.applyBatch)) == batch);
+    try std.testing.expect(
+        errorsOf(@TypeOf(FoldState.replayData)) == batch || segment.RecordError,
+    );
 }
 
 test "a prefix batch refuses an entry that is not the one its slot names" {
