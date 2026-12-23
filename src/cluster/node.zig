@@ -30,6 +30,7 @@ const chain = @import("../journal/chain.zig");
 const entry = @import("../journal/entry.zig");
 const slot = @import("../journal/slot.zig");
 const segment = @import("../journal/segment.zig");
+const queue = @import("../journal/queue.zig");
 const store = @import("../journal/store.zig");
 const schema = @import("../settings/schema.zig");
 const settings_fold = @import("../settings/fold.zig");
@@ -59,6 +60,13 @@ pub const max_redial_backoff_ms: u64 = 8000;
 /// 2026-08-30-sync-in-flight-stuck). A page round trip within a cluster is
 /// milliseconds; this is generous for a busy leader.
 pub const sync_response_timeout_ms: u64 = 5000;
+
+/// Entries that arrive together share one sync, as long as every one of them
+/// starts in the same page of the file as the first. All but the last then
+/// lie within that page, so a crash cannot keep a later entry and lose an
+/// earlier one: opening the file refuses such a gap as damage, where a torn
+/// tail is only cut off. Syncing each entry alone never left one either.
+const sync_page_bytes = 4096;
 
 // ---------------------------------------------------------------------------
 // Mailbox
@@ -311,6 +319,30 @@ const ConnState = struct {
     closing: bool = false,
 };
 
+/// Who is told once an entry is durable, or that it is not.
+const Origin = union(enum) {
+    /// A wire client's append: the connection gets the ack.
+    client: u64,
+    /// An embedded host's append.
+    local: *LocalCompletion,
+    /// A follower's forward; the broadcast is its answer.
+    forward: u64,
+    /// The leader's live broadcast.
+    slot: u64,
+    /// A backfill page.
+    page: u64,
+};
+
+/// An entry that is written, and whose sync and every message about it wait
+/// for the entries that arrived with it.
+const Staged = struct {
+    id: entry.ScopedId,
+    origin: Origin,
+    /// The frame to send once it is durable: the leader's broadcast, or a
+    /// follower's forward. Empty when there is none.
+    body: []u8 = &.{},
+};
+
 // ---------------------------------------------------------------------------
 // ClusterNode
 // ---------------------------------------------------------------------------
@@ -475,6 +507,23 @@ pub const ClusterNode = struct {
     next_checkpoint_ms: std.AutoHashMapUnmanaged([16]u8, u64) = .empty,
     last_scan_head: std.AutoHashMapUnmanaged([16]u8, slot.Position) = .empty,
 
+    /// Set by the running loop, which ends every group it opens. Whoever
+    /// drives the handlers directly gets each entry synced on its own.
+    grouping: bool = false,
+    /// Slots written to `slots_journal`'s head segment and not yet synced,
+    /// starting in page `slots_page` of it. Nothing that was not durable
+    /// before leaves this member while any are here (`commit`).
+    slots: std.ArrayListUnmanaged(Staged) = .empty,
+    slots_journal: [16]u8 = @splat(0),
+    slots_page: u64 = 0,
+    /// Whether this member slotted them (and broadcasts them), or received
+    /// them; one group is all of one kind.
+    slots_mine: bool = false,
+    /// The same for entries of mine in the queue, which are forwarded once
+    /// they are durable.
+    queued: std.ArrayListUnmanaged(Staged) = .empty,
+    queued_page: u64 = 0,
+
     // -- lifecycle -----------------------------------------------------------
 
     pub fn init(
@@ -526,6 +575,10 @@ pub const ClusterNode = struct {
         var sit = self.seed_retry.keyIterator();
         while (sit.next()) |addr| self.allocator.free(addr.*);
         self.seed_retry.deinit(self.allocator);
+        for ([_]*std.ArrayListUnmanaged(Staged){ &self.slots, &self.queued }) |list| {
+            for (list.items) |item| self.allocator.free(item.body);
+            list.deinit(self.allocator);
+        }
         self.next_checkpoint_ms.deinit(self.allocator);
         self.last_scan_head.deinit(self.allocator);
         // Events the loop never processed (it exited on stop while readers
@@ -915,8 +968,15 @@ pub const ClusterNode = struct {
         defer self.releaseLocalWaiters();
         self.mailbox.setTick(self.io, monotonicMs(self.io) + self.tick_ms.load(.acquire));
         self.bootstrapDial();
+        self.grouping = true;
         while (true) {
-            const ev = self.mailbox.wait(self.io) catch return;
+            const ev = self.mailbox.pop() orelse ev: {
+                if (self.mailbox.take(self.io)) continue;
+                // Nobody else is waiting to share the sync.
+                _ = self.commit();
+                break :ev self.mailbox.wait(self.io) catch return;
+            };
+            if (!staysInGroup(ev)) _ = self.commit();
             switch (ev) {
                 .stop => return,
                 .tick => self.onTick() catch self.fatal(),
@@ -939,6 +999,23 @@ pub const ClusterNode = struct {
                 },
             }
         }
+    }
+
+    /// Whether handling `ev` may leave a group open. Everything else reads or
+    /// changes state that a group must not be pending under.
+    fn staysInGroup(ev: Event) bool {
+        return switch (ev) {
+            .local_append => true,
+            .frame => |f| f.body.len > 1 and switch (f.body[1]) {
+                @backingInt(message.Kind.append),
+                @backingInt(message.Kind.checked_append),
+                @backingInt(message.Kind.forward),
+                @backingInt(message.Kind.slot),
+                => true,
+                else => false,
+            },
+            else => false,
+        };
     }
 
     /// Fatal errors stop the loop; `waitForStop` (the CLI's serve) only
@@ -1435,6 +1512,7 @@ pub const ClusterNode = struct {
     /// queued the entry through this member is acked exactly as onSlot
     /// would have.
     fn slotQueuedEntries(self: *ClusterNode) !void {
+        if (self.node.queue.queued_bytes == 0) return;
         const Ctx = struct {
             self: *ClusterNode,
         };
@@ -1586,6 +1664,7 @@ pub const ClusterNode = struct {
     }
 
     fn sendMessage(self: *ClusterNode, conn_id: u64, m: message.Message) !void {
+        _ = self.commit();
         const cs = self.conns.get(conn_id) orelse return error.NoConn;
         const body = try self.allocator.alloc(u8, message.encodedLen(m));
         defer self.allocator.free(body);
@@ -1617,10 +1696,15 @@ pub const ClusterNode = struct {
         const body = self.allocator.alloc(u8, message.encodedLen(m)) catch return;
         defer self.allocator.free(body);
         message.encode(m, body);
+        self.broadcast(&.{body});
+    }
+
+    /// Sends encoded frames, in order, to every connected member.
+    fn broadcast(self: *ClusterNode, bodies: []const []const u8) void {
         var it = self.conns.valueIterator();
         while (it.next()) |cs| {
             if (cs.member_id == null) continue;
-            cs.conn.send(self.io, body) catch {};
+            cs.conn.sendAll(self.io, bodies) catch {};
         }
     }
 
@@ -1645,6 +1729,7 @@ pub const ClusterNode = struct {
     /// with EOF), and the reader's peer-gone notice destroys it — the loop
     /// never frees a conn its reader may still be using.
     fn closeConn(self: *ClusterNode, conn_id: u64) void {
+        _ = self.commit();
         const cs = self.conns.getPtr(conn_id) orelse return;
         if (cs.closing) return;
         cs.closing = true;
@@ -2064,30 +2149,255 @@ pub const ClusterNode = struct {
             refuse(self, a.completion, no_leader_refusal);
             return;
         }
-        const en = self.signedEntry(.data, jid, a.payload, a.ttl_ms) catch |err| {
+        self.writeOwn(jid, a.payload, a.ttl_ms, .{ .local = a.completion }) catch |err|
             refuse(self, a.completion, clientRefusalName(err));
-            return;
-        };
-        self.node.queue.append(&en) catch |err| {
-            refuse(self, a.completion, clientRefusalName(err));
-            return;
-        };
-        self.noteBuilt(jid, en.author_seq) catch |err| {
-            refuse(self, a.completion, clientRefusalName(err));
-            return;
-        };
-        if (self.isLeader()) {
-            _ = self.slotAndBroadcast(&en, false) catch |err| {
-                refuse(self, a.completion, clientRefusalName(err));
-                return;
-            };
-            completeLocal(a.completion, self.io, en.id(), "");
+    }
+
+    /// This member's own append, for a wire client and an embedded host
+    /// alike: sign it, make it durable, then slot it or forward it. An error
+    /// is the refusal its caller hands back; without one, `origin` hears of
+    /// the entry once it is slotted and durable.
+    fn writeOwn(
+        self: *ClusterNode,
+        jid: [16]u8,
+        payload: []const u8,
+        ttl_ms: u64,
+        origin: Origin,
+    ) !void {
+        const en = try self.signedEntry(.data, jid, payload, ttl_ms);
+        const q = self.node.queue;
+        const leads = self.isLeader();
+        // The leader slots the entry before this returns, and nobody hears
+        // of it until the slot is as durable as `storage.fsync` makes it. So
+        // the queue's copy could only ever bring back, after a crash, an
+        // entry nobody was told about - and a crash just before that copy
+        // was written already loses it. `batched` is the exception: there
+        // the queue's sync is the only one an ack waits for.
+        const direct = leads and self.node.store.fsync != .batched;
+        if (direct) {
+            const size = queue.record_prefix_len + entry.header_len + en.payload.len;
+            if (q.queued_bytes + size > q.max_bytes) return error.QueueFull;
+        } else if (leads) {
+            try q.append(&en);
         } else {
-            self.sendForward(&en) catch {};
-            self.pending_locals.put(self.allocator, en.scopedId(), a.completion) catch {
-                refuse(self, a.completion, "internal");
-                return;
-            };
+            return self.queueForward(&en, origin);
+        }
+        // A refused entry stays queued, and is tried again on each tick.
+        errdefer if (direct) q.append(&en) catch {};
+        try self.noteBuilt(jid, en.author_seq);
+        try self.slotData(&en, origin);
+    }
+
+    /// Queues an entry of mine and forwards it once the queue is durable.
+    fn queueForward(self: *ClusterNode, en: *const entry.Entry, origin: Origin) !void {
+        const q = self.node.queue;
+        const page = (queue.header_len + q.queued_bytes) / sync_page_bytes;
+        if (self.queued.items.len != 0 and page != self.queued_page) _ = self.commit();
+        try self.queued.ensureUnusedCapacity(self.allocator, 1);
+        const body = try self.forwardFrame(en);
+        errdefer self.allocator.free(body);
+        {
+            const policy = q.fsync;
+            q.fsync = .never;
+            defer q.fsync = policy;
+            try q.append(en);
+        }
+        try self.noteBuilt(en.journal, en.author_seq);
+        if (self.queued.items.len == 0) self.queued_page = page;
+        self.queued.appendAssumeCapacity(.{ .id = en.scopedId(), .origin = origin, .body = body });
+        if (!self.grouping) _ = self.commit();
+    }
+
+    /// Slots a data entry as the leader. Its sync, its broadcast and the
+    /// answer to `origin` are shared with whatever else is waiting. An error
+    /// means it was not slotted.
+    fn slotData(self: *ClusterNode, en: *const entry.Entry, origin: Origin) !void {
+        if (!self.joinGroup(en.journal, true)) {
+            _ = try self.slotAndBroadcast(en, false);
+            self.answer(origin, en.scopedId(), true);
+            return;
+        }
+        try self.slots.ensureUnusedCapacity(self.allocator, 1);
+        const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
+        const sl = try self.node.slotFor(fold, en);
+        const body = try self.slotFrame(&sl, en, false);
+        errdefer self.allocator.free(body);
+        try self.applyStaged(&sl, en, body[slot_record_at..]);
+        self.slots.appendAssumeCapacity(.{ .id = en.scopedId(), .origin = origin, .body = body });
+    }
+
+    // -- group commit --------------------------------------------------------
+
+    /// Whether the next record of a data journal may share a sync with the
+    /// ones already waiting. Ends the group it cannot join. False when it has
+    /// to be written and synced on its own.
+    fn joinGroup(self: *ClusterNode, journal_id: [16]u8, mine: bool) bool {
+        const st = self.node.store;
+        const page = page: {
+            if (!self.grouping or st.fsync != .every) break :page null;
+            if (std.mem.eql(u8, &journal_id, &self.node.control.journal_id)) break :page null;
+            const jd = st.journals.get(journal_id) orelse break :page null;
+            // The append seals this segment and starts the next.
+            if (jd.head_records_len >= st.seal_threshold) break :page null;
+            break :page (segment.header_len + jd.head_records_len) / sync_page_bytes;
+        } orelse {
+            _ = self.commit();
+            return false;
+        };
+        if (self.slots.items.len != 0 and
+            (page != self.slots_page or mine != self.slots_mine or
+                !std.mem.eql(u8, &journal_id, &self.slots_journal)))
+        {
+            _ = self.commit();
+        }
+        self.slots_page = page;
+        self.slots_journal = journal_id;
+        self.slots_mine = mine;
+        return true;
+    }
+
+    /// `applyReplicated` for a record that `commit` syncs, and whose copy in
+    /// the queue `commit` removes after that sync.
+    fn applyStaged(
+        self: *ClusterNode,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        record: []const u8,
+    ) !void {
+        self.node.store.fsync = .batched;
+        self.node.keep_queued = true;
+        defer {
+            self.node.store.fsync = .every;
+            self.node.keep_queued = false;
+        }
+        try self.node.applyReplicated(en.journal, sl, en, false, record);
+    }
+
+    /// Makes everything staged durable, then sends what waited for that, in
+    /// the order it was written. False when a sync failed; the entries'
+    /// origins then get the answer a failed write gives them.
+    fn commit(self: *ClusterNode) bool {
+        const slots_ok = self.slots.items.len == 0 or self.commitSlots();
+        const queued_ok = self.queued.items.len == 0 or self.commitQueued();
+        return slots_ok and queued_ok;
+    }
+
+    fn commitSlots(self: *ClusterNode) bool {
+        var group = self.takeGroup(&self.slots);
+        defer self.returnGroup(&self.slots, &group);
+        const ok = if (self.node.store.syncHead(self.slots_journal)) true else |_| false;
+        if (ok) {
+            if (self.slots_mine) self.broadcastGroup(group.items);
+            self.trimQueue(group.items);
+        } else for (group.items) |item| switch (item.origin) {
+            // Written but not durable, as when a write on its own fails here.
+            .client, .local => {
+                const rec = segment.decodeRecord(item.body[slot_record_at..]) catch continue;
+                self.node.queue.append(&rec.entry.?) catch {};
+            },
+            else => {},
+        };
+        for (group.items) |item| self.answer(item.origin, item.id, ok);
+        return ok;
+    }
+
+    fn commitQueued(self: *ClusterNode) bool {
+        var group = self.takeGroup(&self.queued);
+        defer self.returnGroup(&self.queued, &group);
+        const q = self.node.queue;
+        const ok = q.fsync == .never or if (q.file.sync(self.io)) true else |_| false;
+        if (!ok) {
+            for (group.items) |item| self.answer(item.origin, item.id, false);
+            return false;
+        }
+        // With no leader reachable, or a send that fails, the entries stay
+        // queued; `reforwardQueue` sends them once a leader exists.
+        if (self.leaderConnId()) |lid| if (self.conns.get(lid)) |cs| {
+            self.sendGroup(cs.conn, group.items);
+        };
+        for (group.items) |item| switch (item.origin) {
+            .client => |conn_id| self.pending_clients.put(self.allocator, item.id, conn_id) catch
+                self.closeConn(conn_id),
+            .local => |completion| self.pending_locals.put(
+                self.allocator,
+                item.id,
+                completion,
+            ) catch completeLocal(completion, self.io, undefined, "internal"),
+            else => unreachable, // only my own entries are queued
+        };
+        return true;
+    }
+
+    /// Empties `list` for the answers to be sent under: sending commits what
+    /// is staged, and this group no longer is.
+    fn takeGroup(
+        _: *ClusterNode,
+        list: *std.ArrayListUnmanaged(Staged),
+    ) std.ArrayListUnmanaged(Staged) {
+        defer list.* = .empty;
+        return list.*;
+    }
+
+    fn returnGroup(
+        self: *ClusterNode,
+        list: *std.ArrayListUnmanaged(Staged),
+        group: *std.ArrayListUnmanaged(Staged),
+    ) void {
+        for (group.items) |item| self.allocator.free(item.body);
+        group.clearRetainingCapacity();
+        std.debug.assert(list.capacity == 0);
+        list.* = group.*;
+    }
+
+    fn broadcastGroup(self: *ClusterNode, group: []const Staged) void {
+        var it = self.conns.valueIterator();
+        while (it.next()) |cs| {
+            if (cs.member_id != null) self.sendGroup(cs.conn, group);
+        }
+    }
+
+    fn sendGroup(self: *ClusterNode, conn: net.transport.Conn, group: []const Staged) void {
+        var bodies: [16][]const u8 = undefined;
+        var rest = group;
+        while (rest.len != 0) {
+            const n = @min(rest.len, bodies.len);
+            for (rest[0..n], bodies[0..n]) |item, *body| body.* = item.body;
+            conn.sendAll(self.io, bodies[0..n]) catch return;
+            rest = rest[n..];
+        }
+    }
+
+    /// Drops entries of mine from the queue now that their slots are durable.
+    fn trimQueue(self: *ClusterNode, group: []const Staged) void {
+        for (group) |item| switch (item.origin) {
+            // The leader does not queue its own writes; see `writeOwn`.
+            .client, .local => {},
+            .forward, .slot, .page => {
+                if (!std.mem.eql(u8, &item.id.id.author, &self.node.member_id)) continue;
+                self.node.queue.remove(item.id.journal, item.id.id) catch {};
+            },
+        };
+    }
+
+    /// Tells whoever wrote an entry what became of it.
+    fn answer(self: *ClusterNode, origin: Origin, id: entry.ScopedId, ok: bool) void {
+        switch (origin) {
+            .client => |conn_id| self.ackClient(
+                conn_id,
+                if (ok) id else null,
+                if (ok) "" else "failed",
+            ) catch self.closeConn(conn_id),
+            .local => |completion| if (ok)
+                completeLocal(completion, self.io, id.id, "")
+            else
+                completeLocal(completion, self.io, undefined, "failed"),
+            .forward => |conn_id| if (!ok) self.closeConn(conn_id),
+            .slot, .page => |conn_id| {
+                if (ok) return self.completePending(id);
+                // The fold is ahead of the disk; see `onSlot`.
+                if (origin == .slot) self.fatal();
+                self.closeConn(conn_id);
+            },
         }
     }
 
@@ -2185,30 +2495,8 @@ pub const ClusterNode = struct {
             try self.ackClient(conn_id, null, no_leader_refusal);
             return;
         }
-        const en = self.signedEntry(.data, jid, a.payload, a.ttl_ms) catch |err| {
+        self.writeOwn(jid, a.payload, a.ttl_ms, .{ .client = conn_id }) catch |err|
             try self.ackClient(conn_id, null, clientRefusalName(err));
-            return;
-        };
-        self.node.queue.append(&en) catch |err| {
-            try self.ackClient(conn_id, null, clientRefusalName(err));
-            return;
-        };
-        self.noteBuilt(jid, en.author_seq) catch |err| {
-            try self.ackClient(conn_id, null, clientRefusalName(err));
-            return;
-        };
-        if (self.isLeader()) {
-            _ = self.slotAndBroadcast(&en, false) catch |err| {
-                try self.ackClient(conn_id, null, clientRefusalName(err));
-                return;
-            };
-            try self.ackClient(conn_id, en.scopedId(), "");
-        } else {
-            // Keep the client waiting on the durable queue; a send miss is
-            // retried when a leader is reachable (reforwardQueue).
-            self.sendForward(&en) catch {};
-            try self.pending_clients.put(self.allocator, en.scopedId(), conn_id);
-        }
     }
 
     fn onForward(self: *ClusterNode, conn_id: u64, f: message.Forward) !void {
@@ -2280,7 +2568,7 @@ pub const ClusterNode = struct {
                 return;
             }
             if (self.entryKnown(en.journal, en.id())) return; // already slotted
-            _ = try self.slotAndBroadcast(&en, false);
+            try self.slotData(&en, .{ .forward = conn_id });
         } else if (self.leaderConnId()) |lid| {
             try self.sendMessage(lid, .{ .forward = f });
         }
@@ -2348,6 +2636,7 @@ pub const ClusterNode = struct {
         en: *const entry.Entry,
         reslotted: bool,
     ) !slot.Slot {
+        _ = self.commit();
         const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
         const sl = try self.node.slotFor(fold, en);
         // Branch facts use the pre-apply epoch number: the fold's epoch
@@ -2355,10 +2644,9 @@ pub const ClusterNode = struct {
         // (bug 2026-08-30-three-member-merge-strands-the-losing-follower).
         const prev_head = self.node.control.head;
         const prev_epoch_number = if (self.node.control.epoch) |ep| ep.number else 0;
-        const record = try self.allocator.alloc(u8, segment.recordSize(&sl, en));
-        defer self.allocator.free(record);
-        segment.encodeRecord(&sl, en, record);
-        try self.node.applyReplicated(en.journal, &sl, en, reslotted, record);
+        const body = try self.slotFrame(&sl, en, reslotted);
+        defer self.allocator.free(body);
+        try self.node.applyReplicated(en.journal, &sl, en, reslotted, body[slot_record_at..]);
         if (en.kind == .epoch) {
             if (self.node.control.epoch) |ep| {
                 if (ep.number > prev_epoch_number and prev_head != null) {
@@ -2367,13 +2655,27 @@ pub const ClusterNode = struct {
                 }
             }
         }
-        self.broadcastToMembers(.{ .slot = .{
-            .reslotted = reslotted,
-            .record = record,
-            .sl = sl,
-            .en = en.*,
-        } });
+        self.broadcast(&.{body});
         return sl;
+    }
+
+    /// Where the record starts in a `slot` frame's body: after the version,
+    /// the kind, the re-slot flag and the record's length.
+    const slot_record_at = 2 + 1 + 4;
+
+    /// The broadcast of a slot, encoded once: the store writes the record out
+    /// of the frame, and every member gets the same bytes.
+    fn slotFrame(
+        self: *ClusterNode,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        reslotted: bool,
+    ) ![]u8 {
+        const body = try self.allocator.alloc(u8, slot_record_at + segment.recordSize(sl, en));
+        body[0] = message.version;
+        body[1] = @backingInt(message.Kind.slot);
+        message.encodeSlot(reslotted, sl, en, body[2..]);
+        return body;
     }
 
     /// The leader's control-entry step for the control journal (join, merge,
@@ -2436,18 +2738,13 @@ pub const ClusterNode = struct {
         const prev_head = self.node.control.head;
         // Encode once for the store write and the broadcast, as in
         // `slotAndBroadcast`.
-        const record = try self.allocator.alloc(u8, segment.recordSize(&sl, &en));
-        defer self.allocator.free(record);
-        segment.encodeRecord(&sl, &en, record);
+        const body = try self.slotFrame(&sl, &en, false);
+        defer self.allocator.free(body);
+        const record = body[slot_record_at..];
         try self.node.applyReplicated(fold.journal_id, &sl, &en, false, record);
         self.branch_start = sl.position();
         self.common_tail = prev_head;
-        self.broadcastToMembers(.{ .slot = .{
-            .reslotted = false,
-            .record = record,
-            .sl = sl,
-            .en = en,
-        } });
+        self.broadcast(&.{body});
         // Queued writes from the previous term: this member is now the
         // leader, so slot them rather than waiting for a forward target.
         try self.reforwardQueue();
@@ -2461,17 +2758,22 @@ pub const ClusterNode = struct {
             return;
         };
         const cs = self.conns.get(lid) orelse return error.NoConn;
-        // One allocation for the whole frame body (version | kind | u32 len |
-        // entry) instead of an entry buffer copied into a second message
-        // buffer.
+        const body = try self.forwardFrame(en);
+        defer self.allocator.free(body);
+        try cs.conn.send(self.io, body);
+    }
+
+    /// One allocation for the whole frame body (version | kind | u32 len |
+    /// entry) instead of an entry buffer copied into a second message buffer.
+    fn forwardFrame(self: *ClusterNode, en: *const entry.Entry) ![]u8 {
         const entry_len = entry.header_len + en.payload.len;
         const body = try self.allocator.alloc(u8, 2 + 4 + entry_len);
-        defer self.allocator.free(body);
+        errdefer self.allocator.free(body);
         body[0] = message.version;
         body[1] = @backingInt(message.Kind.forward);
         std.mem.writeInt(u32, body[2..6], @intCast(entry_len), .little);
         try entry.encode(en, body[6..]);
-        try cs.conn.send(self.io, body);
+        return body;
     }
 
     fn leaderConnId(self: *ClusterNode) ?u64 {
@@ -2580,7 +2882,18 @@ pub const ClusterNode = struct {
             if (self.node.control.epoch) |ep| prev_epoch_number = ep.number;
         }
 
-        self.node.applyReplicated(jid, &m.sl, &en, m.reslotted, m.record) catch |err| switch (err) {
+        // The leader's records that are already here share one sync, and an
+        // ack to a client of mine waits for it.
+        const staged = en.kind == .data and !m.reslotted and m.record.len != 0 and
+            self.joinGroup(jid, false);
+        if (staged) {
+            try self.slots.ensureUnusedCapacity(self.allocator, 1);
+        } else _ = self.commit();
+        const applied = if (staged)
+            self.applyStaged(&m.sl, &en, m.record)
+        else
+            self.node.applyReplicated(jid, &m.sl, &en, m.reslotted, m.record);
+        applied catch |err| switch (err) {
             error.BadPrevHash => {
                 // The peer's chain does not chain to mine: a healed
                 // partition, or a missed broadcast. From my own current
@@ -2626,6 +2939,11 @@ pub const ClusterNode = struct {
                 return e;
             },
         };
+        if (staged) {
+            const origin: Origin = .{ .slot = conn_id };
+            self.slots.appendAssumeCapacity(.{ .id = en.scopedId(), .origin = origin });
+            return;
+        }
         // Branch facts only move for a *live* epoch (a new term); a
         // re-slotted epoch from a merge broadcast must not move them (the
         // re-slot carries the current epoch number, so it never advances the
@@ -2652,12 +2970,16 @@ pub const ClusterNode = struct {
     /// dropped by onSlot's sync guard and the host's write blocks forever
     /// (bug 2026-08-28-localappend-completion-lost).
     fn completePendingFor(self: *ClusterNode, en: *const entry.Entry) void {
-        if (!std.mem.eql(u8, &en.author, &self.node.member_id)) return;
-        if (self.pending_clients.fetchRemove(en.scopedId())) |kv| {
-            self.ackClient(kv.value, en.scopedId(), "") catch {};
+        self.completePending(en.scopedId());
+    }
+
+    fn completePending(self: *ClusterNode, id: entry.ScopedId) void {
+        if (!std.mem.eql(u8, &id.id.author, &self.node.member_id)) return;
+        if (self.pending_clients.fetchRemove(id)) |kv| {
+            self.ackClient(kv.value, id, "") catch {};
         }
-        if (self.pending_locals.fetchRemove(en.scopedId())) |kv| {
-            completeLocal(kv.value, self.io, en.id(), "");
+        if (self.pending_locals.fetchRemove(id)) |kv| {
+            completeLocal(kv.value, self.io, id.id, "");
         }
     }
 

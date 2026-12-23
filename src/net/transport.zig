@@ -25,6 +25,12 @@ pub const Conn = struct {
     send_frame: *const fn (ctx: *anyopaque, io: std.Io, body: []const u8) SendError!void,
     shutdown_fn: *const fn (ctx: *anyopaque, io: std.Io) void,
     close_fn: *const fn (ctx: *anyopaque, io: std.Io) void,
+    /// See `sendAll`.
+    send_frames: ?*const fn (
+        ctx: *anyopaque,
+        io: std.Io,
+        bodies: []const []const u8,
+    ) SendError!void = null,
 
     pub fn recv(self: *const Conn, io: std.Io, allocator: std.mem.Allocator) RecvError![]u8 {
         return self.recv_frame(self.ctx, io, allocator);
@@ -32,6 +38,13 @@ pub const Conn = struct {
 
     pub fn send(self: *const Conn, io: std.Io, body: []const u8) SendError!void {
         return self.send_frame(self.ctx, io, body);
+    }
+
+    /// Sends several frames, in order, in one write where the implementation
+    /// has a way to.
+    pub fn sendAll(self: *const Conn, io: std.Io, bodies: []const []const u8) SendError!void {
+        if (bodies.len != 1) if (self.send_frames) |f| return f(self.ctx, io, bodies);
+        for (bodies) |body| try self.send(io, body);
     }
 
     /// Tears the byte stream down (waking a blocked reader) without freeing
@@ -154,6 +167,14 @@ pub const TcpConn = struct {
         try writer.interface.flush();
     }
 
+    fn sendFrames(ctx: *anyopaque, io: std.Io, bodies: []const []const u8) !void {
+        const self: *TcpConn = @ptrCast(@alignCast(ctx));
+        var buf: [16 * 1024]u8 = undefined;
+        var writer = self.stream.writer(io, &buf);
+        for (bodies) |body| try framing.writeFrame(&writer.interface, body);
+        try writer.interface.flush();
+    }
+
     /// Called exactly once; see `Conn.close`. The `closed` flag that used
     /// to guard this lived in the allocation the next line frees, so a
     /// second call read it back out of freed memory (bug
@@ -176,6 +197,7 @@ pub const TcpConn = struct {
             .send_frame = sendFrame,
             .shutdown_fn = shutdownFn,
             .close_fn = closeFn,
+            .send_frames = sendFrames,
         };
     }
 };

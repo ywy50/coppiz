@@ -95,6 +95,9 @@ pub const Node = struct {
     /// Data journal folds, keyed by journal id.
     journals: std.AutoHashMap([16]u8, *JournalState),
     followers: std.ArrayListUnmanaged(Follower),
+    /// `applyReplicated` leaves the queue alone: the caller syncs the store
+    /// later and removes the entry after that.
+    keep_queued: bool = false,
 
     // -- open/close ---------------------------------------------------------
 
@@ -840,7 +843,7 @@ pub const Node = struct {
         } else {
             try self.store.append(journal_id, sl, en);
         }
-        if (std.mem.eql(u8, &en.author, &self.member_id)) {
+        if (!self.keep_queued and std.mem.eql(u8, &en.author, &self.member_id)) {
             self.queue.remove(journal_id, en.id()) catch {};
         }
         self.notifyFollowers(journal_id, sl, en);
