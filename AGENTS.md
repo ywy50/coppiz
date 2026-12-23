@@ -2,8 +2,8 @@
 
 coppiz is a replicated, append-only store in **Zig 0.17.1**, standard
 library only ([ADR 0009](docs/adrs/0009-zig-0-17-1.md)).
-It is in the design phase: read [docs/README.md](docs/README.md) before
-touching anything, and the open [RFCs](docs/rfcs/) before deciding anything.
+Releases are out and hosts depend on them: read [docs/README.md](docs/README.md)
+before touching anything, and the open [RFCs](docs/rfcs/) before deciding anything.
 
 coppiz is general-purpose. clanker is the first host and the origin, and its
 constraints (static musl binary, sandboxed guests, no second daemon) are kept
@@ -57,6 +57,18 @@ one ([PRD 0005](docs/prds/0005-embedding-the-library-as-the-product.md),
   fails for the intended reason. Pure logic (codecs, fold, election, merge,
   expiry) stays I/O-free so it can be unit-tested and later driven by a
   deterministic simulator (OQ 27). Untrusted-input decoders get a fuzz test.
+- Debug builds cannot assemble the AVX-512 and AES code, so `build.zig` runs the
+  tests of `src/crypto/` and `journal.parked` a second time through LLVM. A new
+  file with inline assembly needs such a run too, or its tests only skip.
+- `src/crypto/ed25519.zig`, `edwards.zig` and `ifma.zig` are variable time. Never
+  pass them a secret. Signing lives in `sign.zig` and the files it imports.
+- `zig build test` leaves a debug build in `zig-out/bin`. Build with
+  `-Doptimize=ReleaseSafe` before you measure anything.
+- A change that must not alter behaviour gets a run of
+  `scripts/compare-builds.py OLD NEW`: it counts what each command costs, lets
+  both builds extend each other's journals, and compares every answer.
+- `data_dir` handles belong to whoever they were passed to: `journal.init` and
+  `Node.open` close theirs on every path.
 - New code is `zig fmt` clean, and every line in `src/`, `build.zig` and
   `build.zig.zon` fits in 100 columns; `zig build test` enforces both.
 
@@ -80,7 +92,8 @@ is a historical ID; the record that settled it names it.
   term lands there in the same commit that introduces it.
 - Inventories (`docs/*/README.md`) are hand-maintained until tooling exists
   ([RFC 0035](docs/rfcs/0035-record-store-tooling.md)): creating a record
-  means adding its row.
+  means adding its row. `docs/INDEX.md` is generated: run
+  `scripts/docs-index.sh`, then `zig build docs-check`.
 - **Write only what you checked.** A record is read as fact by someone who
   cannot tell verified from inferred. Give the mechanism and the command;
   mark unverified as unverified, or omit it. Claims carried from clanker's
