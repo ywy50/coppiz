@@ -56,7 +56,9 @@ pub const read_chunk_bytes: usize = 64 * 1024;
 /// the decoded message, which is two steps later. That is not a defence
 /// against a hostile peer, which the trust model does not claim (RFC 0009);
 /// it keeps a truncated or dead connection from costing what a complete one
-/// would.
+/// would. Each step asks for as much as has already arrived, so no buffer is
+/// larger than the first chunk or twice the delivery, and a large body costs a
+/// handful of steps rather than one per chunk.
 pub fn readFrame(allocator: std.mem.Allocator, reader: *std.Io.Reader) ReadError![]u8 {
     var hdr: [len_bytes]u8 = undefined;
     reader.readSliceAll(&hdr) catch |err| switch (err) {
@@ -65,21 +67,32 @@ pub fn readFrame(allocator: std.mem.Allocator, reader: *std.Io.Reader) ReadError
     };
     const len = std.mem.readInt(u32, &hdr, .little);
     if (len > max_body_bytes) return error.OversizedFrame;
-    var body = try std.ArrayListUnmanaged(u8).initCapacity(
-        allocator,
-        @min(len, read_chunk_bytes),
-    );
-    errdefer body.deinit(allocator);
-    while (body.items.len < len) {
-        const start = body.items.len;
-        const want = @min(len - start, read_chunk_bytes);
-        try body.resize(allocator, start + want);
-        reader.readSliceAll(body.items[start..]) catch |err| switch (err) {
-            error.EndOfStream => return error.EndOfStream,
-            else => return err,
-        };
+    var body = try allocUnfilled(allocator, @min(len, read_chunk_bytes));
+    errdefer allocator.free(body);
+    var got: usize = 0;
+    while (true) {
+        try reader.readSliceAll(body[got..]);
+        got = body.len;
+        if (got == len) return body;
+        const want = @min(len, got * 2);
+        if (allocator.remap(body, want)) |grown| {
+            body = grown;
+        } else {
+            const grown = try allocUnfilled(allocator, want);
+            @memcpy(grown[0..got], body);
+            allocator.free(body);
+            body = grown;
+        }
     }
-    return body.toOwnedSlice(allocator);
+}
+
+/// `Allocator.alloc` without the pattern a safe build writes over new memory: every byte handed
+/// out here is overwritten from the wire before anything reads it, or freed unread.
+fn allocUnfilled(allocator: std.mem.Allocator, len: usize) error{OutOfMemory}![]u8 {
+    if (len == 0) return allocator.alloc(u8, 0);
+    const ptr = allocator.rawAlloc(len, .of(u8), @returnAddress()) orelse
+        return error.OutOfMemory;
+    return ptr[0..len];
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +224,51 @@ test "a frame body is committed as it arrives, not as it is announced" {
         error.EndOfStream,
         readFrame(fba.allocator(), &chunked.reader),
     );
+}
+
+test "a stalled large frame commits at most twice what it delivered" {
+    // The header claims the largest body the wire allows; the peer delivers a little of it and
+    // goes away. However much arrived, what was allocated at once must follow it.
+    const Peak = struct {
+        child: std.mem.Allocator,
+        live: usize = 0,
+        largest: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = alloc,
+                .resize = std.mem.Allocator.noResize,
+                .remap = std.mem.Allocator.noRemap,
+                .free = free,
+            } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.child.rawAlloc(len, a, ra) orelse return null;
+            self.live += len;
+            self.largest = @max(self.largest, len);
+            return ptr;
+        }
+        fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.live -= memory.len;
+            self.child.rawFree(memory, a, ra);
+        }
+    };
+    for ([_]usize{ 0, 1, read_chunk_bytes, 3 * read_chunk_bytes + 5, 1 << 20 }) |sent| {
+        const frame = try test_alloc.alloc(u8, len_bytes + sent);
+        defer test_alloc.free(frame);
+        @memset(frame, 0x5C);
+        std.mem.writeInt(u32, frame[0..len_bytes], max_body_bytes, .little);
+        var peak = Peak{ .child = test_alloc };
+        var chunked = ChunkedReader.init(frame, 9000);
+        try std.testing.expectError(
+            error.EndOfStream,
+            readFrame(peak.allocator(), &chunked.reader),
+        );
+        try std.testing.expect(peak.largest <= @max(read_chunk_bytes, 2 * sent));
+        try std.testing.expectEqual(@as(usize, 0), peak.live);
+    }
 }
 
 test "a body larger than one chunk still round-trips" {
