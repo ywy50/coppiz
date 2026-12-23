@@ -385,6 +385,28 @@ const Ahead = struct {
     control: [32]u8 = @splat(0),
 };
 
+/// The same for a leader: writes that arrived together are signed, given slots
+/// that chain on from the head, and checked, before the first of them folds.
+/// Each serves only the event it was made from, and only while the chain is
+/// where its slot continues it. Anything else is made afresh, at its turn.
+const Prepared = struct {
+    const max = 16;
+
+    entries: [max]entry.Entry = undefined,
+    slots: [max]slot.Slot = undefined,
+    ok: [max]bool = undefined,
+    len: usize = 0,
+    /// The events it was made from: `len` of them from `first`, in one batch
+    /// taken from the mailbox. Nothing is prepared again before `end`.
+    batch: u64 = 0,
+    first: usize = 0,
+    end: usize = 0,
+    /// As in `Ahead`.
+    control: [32]u8 = @splat(0),
+    /// Holds what the entries point to.
+    arena: std.heap.ArenaAllocator,
+};
+
 /// An entry that is written, and whose sync and every message about it wait
 /// for the entries that arrived with it.
 const Staged = struct {
@@ -592,6 +614,7 @@ pub const ClusterNode = struct {
     queued: std.ArrayListUnmanaged(Staged) = .empty,
     queued_page: u64 = 0,
     ahead: Ahead = .{},
+    prepared: Prepared,
     /// Whether `ahead` vouches for the broadcast being handled.
     slot_checked: bool = false,
 
@@ -610,6 +633,7 @@ pub const ClusterNode = struct {
             .node = node,
             .options = options,
             .mailbox = .{ .allocator = allocator, .tick_ms = &self.tick_ms },
+            .prepared = .{ .arena = .init(allocator) },
         };
         // `deinit` is the only thing that frees the maps these two build
         // (the members table with its duped addresses, `my_seq`, and the
@@ -651,6 +675,7 @@ pub const ClusterNode = struct {
             for (list.items) |item| self.allocator.free(item.body);
             list.deinit(self.allocator);
         }
+        self.prepared.arena.deinit();
         self.next_checkpoint_ms.deinit(self.allocator);
         self.last_scan_head.deinit(self.allocator);
         // Events the loop never processed (it exited on stop while readers
@@ -1068,7 +1093,7 @@ pub const ClusterNode = struct {
                 _ = self.commit();
                 break :ev self.mailbox.wait(self.io) catch return;
             };
-            if (!staysInGroup(ev)) _ = self.commit();
+            if (staysInGroup(ev)) self.prepare() else _ = self.commit();
             switch (ev) {
                 .stop => return,
                 .tick => {
@@ -1104,6 +1129,158 @@ pub const ClusterNode = struct {
                 },
             }
         }
+    }
+
+    /// Makes `prepared` from the event `pop` returned last and the ones behind
+    /// it. That answers nobody: an event that would be refused, or that cannot
+    /// be read, ends the run here and is handled at its turn like any other.
+    fn prepare(self: *ClusterNode) void {
+        const mb = &self.mailbox;
+        const pre = &self.prepared;
+        const at = mb.next - 1;
+        if (pre.batch == mb.batch and at < pre.end) return;
+        pre.len = 0;
+        if (at + 1 == mb.taken.items.len or !self.isLeader()) return;
+        if (self.node.store.fsync != .every or self.electsNobody() catch true) return;
+        _ = pre.arena.reset(.retain_capacity);
+        pre.batch = mb.batch;
+        pre.first = at;
+        pre.len = self.prepareRun(mb.taken.items[at..]) catch 0;
+        pre.end = at + @max(1, pre.len);
+        if (pre.len < 2) pre.len = 0; // one alone is as well made at its turn
+    }
+
+    /// The entries that will share a sync with the first, up to `Prepared.max`.
+    fn prepareRun(self: *ClusterNode, events: []const Event) !usize {
+        const pre = &self.prepared;
+        const st = self.node.store;
+        var n: usize = 0;
+        var journal_id: [16]u8 = undefined;
+        var own_seq: u64 = undefined;
+        var offset: u64 = undefined;
+        var page: u64 = undefined;
+        for (events[0..@min(events.len, Prepared.max)]) |ev| {
+            var en = self.plainWrite(ev) orelse break;
+            if (n == 0) {
+                const jd = st.journals.get(en.journal) orelse break;
+                if (jd.head_records_len >= st.seal_threshold) break;
+                journal_id = en.journal;
+                own_seq = self.nextAuthorSeq(journal_id);
+                offset = segment.header_len + jd.head_records_len;
+                page = offset / sync_page_bytes;
+            }
+            if (!std.mem.eql(u8, &en.journal, &journal_id)) break;
+            if (offset / sync_page_bytes != page) break;
+            offset += segment.recordSize(&pre.slots[n], &en);
+            // Mine are still to be signed.
+            if (en.author_seq == 0) {
+                en.author_seq = own_seq;
+                own_seq += 1;
+                en.signature = (try entry.sign(self.node.keypair, &en)).toBytes();
+            }
+            pre.entries[n] = en;
+            n += 1;
+        }
+        if (n < 2) return n;
+
+        const fold = self.foldFor(journal_id) orelse return 0;
+        const number = self.epochNumber();
+        var last_ts = fold.last_slot_ts_ms;
+        var prev_hash = fold.head_slot_hash;
+        var seq: u64 = if (fold.head) |h| if (h.epoch == number) h.seq + 1 else 1 else 1;
+        var records: [Prepared.max]segment.Record = undefined;
+        for (pre.entries[0..n], pre.slots[0..n], records[0..n]) |*en, *sl, *rec| {
+            sl.* = try self.reslot(en, prev_hash, seq, last_ts);
+            rec.* = .{ .slot = sl.*, .entry = en.*, .next_offset = 0 };
+            prev_hash = slot.slotHash(sl);
+            last_ts = sl.slot_ts_ms;
+            seq += 1;
+        }
+        pre.ok = @splat(false);
+        pre.control = self.node.control.head_slot_hash;
+        chain.FoldState.verifyAhead(&self.node.control, records[0..n], pre.ok[0..n]);
+        return n;
+    }
+
+    /// The data entry an event asks this leader to slot, or null when it asks
+    /// for something else or its own handler has more to say about it. An
+    /// entry of mine comes with `author_seq` 0 and no signature yet.
+    fn plainWrite(self: *ClusterNode, ev: Event) ?entry.Entry {
+        const arena = self.prepared.arena.allocator();
+        const a: message.Append = switch (ev) {
+            .local_append => |a| .{
+                .journal = a.journal,
+                .payload = a.payload,
+                .ttl_ms = a.ttl_ms,
+            },
+            .frame => |f| a: {
+                const cs = self.conns.getPtr(f.conn_id) orelse return null;
+                const msg = message.decode(arena, f.body) catch return null;
+                if (!frameAllowed(cs.role, cs.outbound, msg.kind())) return null;
+                switch (msg) {
+                    .append => |a| break :a a,
+                    .checked_append => |a| {
+                        if (a.ttl_ms != 0) return null;
+                        break :a a;
+                    },
+                    .forward => |fwd| {
+                        const en = entry.decode(fwd.entry_bytes) catch return null;
+                        if (en.payload_omitted or en.kind != .data or en.author_seq == 0)
+                            return null;
+                        if (self.entryKnown(en.journal, en.id())) return null;
+                        return en;
+                    },
+                    else => return null,
+                }
+            },
+            else => return null,
+        };
+        const jid = self.node.journalIdByName(a.journal) orelse return null;
+        const fold = self.foldFor(jid) orelse return null;
+        const max_bytes = fold.settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
+        if (a.payload.len > max_bytes) return null;
+        return self.unsignedEntry(.data, jid, a.payload, a.ttl_ms, 0);
+    }
+
+    /// Where in `prepared` the event being handled is.
+    fn preparedAt(self: *const ClusterNode) ?usize {
+        const pre = &self.prepared;
+        if (pre.len == 0 or pre.batch != self.mailbox.batch) return null;
+        const i = self.mailbox.next -% 1 -% pre.first;
+        return if (i < pre.len) i else null;
+    }
+
+    /// This member's entry for the event being handled, if it was prepared and
+    /// still has the number it would get now.
+    fn preparedEntry(self: *ClusterNode, jid: [16]u8, payload: []const u8) ?entry.Entry {
+        var en = self.prepared.entries[self.preparedAt() orelse return null];
+        if (!std.mem.eql(u8, &en.journal, &jid)) return null;
+        if (en.author_seq != self.nextAuthorSeq(jid)) return null;
+        if (!std.mem.eql(u8, en.payload, payload)) return null;
+        en.payload = payload;
+        return en;
+    }
+
+    /// The next slot of a journal, for `en`, and whether both signatures have
+    /// been checked.
+    fn nextSlot(
+        self: *ClusterNode,
+        fold: *chain.FoldState,
+        en: *const entry.Entry,
+    ) !struct { slot.Slot, bool } {
+        const pre = &self.prepared;
+        if (self.preparedAt()) |i| {
+            const sl = pre.slots[i];
+            if (std.mem.eql(u8, &pre.entries[i].signature, &en.signature) and
+                std.mem.eql(u8, &sl.prev_slot_hash, &fold.head_slot_hash) and
+                std.mem.eql(u8, &pre.control, &self.node.control.head_slot_hash))
+            {
+                return .{ sl, pre.ok[i] };
+            }
+            // An earlier one was refused, so none of the rest chains on.
+            pre.len = 0;
+        }
+        return .{ try self.node.slotFor(fold, en), false };
     }
 
     /// Whether the signatures of a broadcast are known to hold. Checks those
@@ -2483,7 +2660,8 @@ pub const ClusterNode = struct {
         ttl_ms: u64,
         origin: Origin,
     ) !void {
-        const en = try self.signedEntry(.data, jid, payload, ttl_ms);
+        const en = self.preparedEntry(jid, payload) orelse
+            try self.signedEntry(.data, jid, payload, ttl_ms);
         const q = self.node.queue;
         const leads = self.isLeader();
         // The leader slots the entry before this returns, and nobody hears
@@ -2538,10 +2716,10 @@ pub const ClusterNode = struct {
         }
         try self.slots.ensureUnusedCapacity(self.allocator, 1);
         const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
-        const sl = try self.node.slotFor(fold, en);
+        const sl, const checked = try self.nextSlot(fold, en);
         const body = try self.slotFrame(&sl, en, false);
         errdefer self.allocator.free(body);
-        try self.applyStaged(en.journal, &sl, en, body[slot_record_at..], false);
+        try self.applyStaged(en.journal, &sl, en, body[slot_record_at..], checked);
         self.slots.appendAssumeCapacity(.{ .id = en.scopedId(), .origin = origin, .body = body });
     }
 
@@ -2944,11 +3122,25 @@ pub const ClusterNode = struct {
         payload: []const u8,
         ttl_ms: u64,
     ) !entry.Entry {
-        var en = entry.Entry{
+        const seq = self.nextAuthorSeq(journal_id);
+        var en = self.unsignedEntry(kind, journal_id, payload, ttl_ms, seq);
+        en.signature = (try entry.sign(self.node.keypair, &en)).toBytes();
+        return en;
+    }
+
+    fn unsignedEntry(
+        self: *ClusterNode,
+        kind: entry.Kind,
+        journal_id: [16]u8,
+        payload: []const u8,
+        ttl_ms: u64,
+        author_seq: u64,
+    ) entry.Entry {
+        return .{
             .kind = kind,
             .journal = journal_id,
             .author = self.node.member_id,
-            .author_seq = self.nextAuthorSeq(journal_id),
+            .author_seq = author_seq,
             .author_ts_ms = self.nowMs(),
             .ttl_ms = ttl_ms,
             .payload_hash = entry.payloadHash(payload),
@@ -2957,8 +3149,6 @@ pub const ClusterNode = struct {
             .signature = undefined,
             .payload = payload,
         };
-        en.signature = (try entry.sign(self.node.keypair, &en)).toBytes();
-        return en;
     }
 
     /// The leader's slot step: position, store, fold, broadcast. Returns
@@ -8518,6 +8708,8 @@ const SyncIo = struct {
     var failing = false;
     /// A write that a crash could keep without an earlier unsynced one.
     var gap = false;
+    /// A frame left while something it may speak of was not synced.
+    var early = false;
 
     fn init() std.Io {
         vtable = tio.vtable.*;
@@ -8528,7 +8720,18 @@ const SyncIo = struct {
         syncs = 0;
         failing = false;
         gap = false;
+        early = false;
         return .{ .userdata = tio.userdata, .vtable = &vtable };
+    }
+
+    fn deinit() void {
+        unsynced.deinit(test_alloc);
+        unsynced = .empty;
+    }
+
+    fn send(ctx: *anyopaque, io: std.Io, body: []const u8) net.transport.SendError!void {
+        if (unsynced.count() != 0) early = true;
+        return FrameCapture.send(ctx, io, body);
     }
 
     fn write(
@@ -8598,11 +8801,17 @@ const Leader = struct {
             .transport = undefined,
             .address = "leader",
         });
-        for (&self.wires, 0..) |*wire, i| try self.cn.conns.put(test_alloc, i, .{
-            .conn = wire.conn(),
-            .role = if (i == member) .member else .operator,
-            .member_id = if (i == member) @as([16]u8, @splat(7)) else null,
-        });
+        for (&self.wires, 0..) |*wire, i| {
+            var conn = wire.conn();
+            conn.send_frame = SyncIo.send;
+            try self.cn.conns.put(test_alloc, i, .{
+                .conn = conn,
+                .role = if (i == member) .member else .operator,
+                .member_id = if (i == member) @as([16]u8, @splat(7)) else null,
+            });
+        }
+        // Opening leaves a fresh queue's header to the next sync.
+        SyncIo.unsynced.clearRetainingCapacity();
     }
 
     fn deinit(self: *Leader) void {
@@ -8635,7 +8844,7 @@ test "entries that share a sync are the entries that were written one at a time"
     var template = try Leader.template();
     defer template.cleanup();
     const io = SyncIo.init();
-    defer SyncIo.unsynced.deinit(test_alloc);
+    defer SyncIo.deinit();
 
     var nodes: [2]Leader = undefined;
     var live: usize = 0;
@@ -8644,8 +8853,6 @@ test "entries that share a sync are the entries that were written one at a time"
     for (&nodes, &syncs, 0..) |*n, *count, grouped| {
         try n.init(template.dir, io);
         live += 1;
-        // Opening leaves a fresh queue's header to the next sync.
-        SyncIo.unsynced.clearRetainingCapacity();
         n.cn.grouping = grouped == 1;
         SyncIo.syncs = 0;
         var prng = std.Random.DefaultPrng.init(42);
@@ -8672,7 +8879,7 @@ test "entries that share a sync are the entries that were written one at a time"
             if (random.uintLessThan(u8, 12) == 0) try std.testing.expect(n.cn.commit());
         }
         try std.testing.expect(n.cn.commit());
-        try std.testing.expect(!SyncIo.gap);
+        try std.testing.expect(!SyncIo.gap and !SyncIo.early);
         try std.testing.expectEqual(0, SyncIo.unsynced.count());
         try std.testing.expectEqual(0, n.node.queue.queued_bytes);
         count.* = SyncIo.syncs;
@@ -8694,7 +8901,7 @@ test "a group whose sync fails acks nothing and broadcasts nothing" {
     var template = try Leader.template();
     defer template.cleanup();
     const io = SyncIo.init();
-    defer SyncIo.unsynced.deinit(test_alloc);
+    defer SyncIo.deinit();
     var n: Leader = undefined;
     try n.init(template.dir, io);
     defer n.deinit();
@@ -8732,7 +8939,7 @@ test "records checked in a batch fold like records checked alone, and a forged o
     var template = try Leader.template();
     defer template.cleanup();
     const io = SyncIo.init();
-    defer SyncIo.unsynced.deinit(test_alloc);
+    defer SyncIo.deinit();
     var a: Leader = undefined;
     try a.init(template.dir, io);
     defer a.deinit();
@@ -8797,9 +9004,97 @@ test "records checked in a batch fold like records checked alone, and a forged o
             if (forged == null) try std.testing.expectEqual(want.len, got.len);
             // About eight of these records start in a page.
             try std.testing.expect(SyncIo.syncs <= kept / 4 + 1);
-            try std.testing.expect(!SyncIo.gap);
+            try std.testing.expect(!SyncIo.gap and !SyncIo.early);
         }
     }
+}
+
+test "a leader's burst through the loop leaves what its events leave one at a time" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+
+    var nodes: [2]Leader = undefined;
+    var live: usize = 0;
+    defer for (nodes[0..live]) |*n| n.deinit();
+    var syncs: [2]usize = undefined;
+    var completions: [2][20]LocalCompletion = @splat(@splat(.{}));
+    for (&nodes, &completions, &syncs, 0..) |*n, *locals, *count, burst| {
+        try n.init(template.dir, io);
+        live += 1;
+        SyncIo.syncs = 0;
+        var frames = std.ArrayListUnmanaged(Event).empty;
+        defer frames.deinit(test_alloc);
+        var prng = std.Random.DefaultPrng.init(11);
+        const random = prng.random();
+        const bytes: [5000]u8 = @splat(0x33);
+        for (0..200) |i| {
+            const len = if (i % 19 == 0) random.uintLessThan(usize, 5000) else i % 70;
+            if (i % 10 == 7) {
+                try frames.append(test_alloc, .{ .local_append = .{
+                    .journal = "main",
+                    .payload = bytes[0..len],
+                    .ttl_ms = 0,
+                    .completion = &locals[i / 10],
+                } });
+                continue;
+            }
+            // Now and then a forward: a good one that uses up numbers this
+            // member was about to give its own entries, the same one again, or
+            // one whose signature is wrong.
+            const forward = i % 13 == 4;
+            var en = n.cn.unsignedEntry(.data, n.jid, bytes[0..len], 0, i * 3);
+            en.signature = (try entry.sign(n.node.keypair, &en)).toBytes();
+            if (i % 5 == 3) en.signature[3] ^= 4;
+            const body = if (forward) try n.cn.forwardFrame(&en) else body: {
+                const m = message.Message{ .append = .{
+                    .journal = if (i % 23 == 5) "nowhere" else "main",
+                    .payload = bytes[0..len],
+                    .ttl_ms = i % 3,
+                } };
+                const body = try test_alloc.alloc(u8, message.encodedLen(m));
+                message.encode(m, body);
+                break :body body;
+            };
+            const conn_id = if (forward) Leader.member else 1 + i % 2;
+            for (0..if (i % 26 == 4) 2 else 1) |k| try frames.append(test_alloc, .{ .frame = .{
+                .conn_id = conn_id,
+                .body = if (k == 0) body else try test_alloc.dupe(u8, body),
+            } });
+        }
+        if (burst == 1) {
+            for (frames.items) |ev| try std.testing.expect(n.cn.mailbox.post(io, ev));
+            try std.testing.expect(n.cn.mailbox.post(io, .stop));
+            try n.cn.loopMain();
+        } else for (frames.items) |ev| switch (ev) {
+            .local_append => |a| n.cn.onLocalAppend(a),
+            .frame => |f| {
+                defer test_alloc.free(f.body);
+                n.cn.onFrame(f.conn_id, f.body) catch n.cn.closeConn(f.conn_id);
+            },
+            else => unreachable,
+        };
+        count.* = SyncIo.syncs;
+    }
+    try std.testing.expect(nodes[1].cn.prepared.batch != 0);
+    try std.testing.expect(syncs[1] * 3 < syncs[0]);
+    try std.testing.expect(!SyncIo.gap and !SyncIo.early);
+    const alone = try nodes[0].segment1();
+    defer test_alloc.free(alone);
+    const together = try nodes[1].segment1();
+    defer test_alloc.free(together);
+    try std.testing.expectEqualSlices(u8, alone, together);
+    for (&nodes[0].wires, &nodes[1].wires) |*a, *b| {
+        try std.testing.expectEqual(a.frames.items.len, b.frames.items.len);
+        for (a.frames.items, b.frames.items) |x, y| try std.testing.expectEqualSlices(u8, x, y);
+    }
+    for (completions[0], completions[1]) |a, b| {
+        try std.testing.expectEqualStrings(a.refusal, b.refusal);
+        try std.testing.expectEqual(a.sem.permits, b.sem.permits);
+        if (a.sem.permits == 1 and a.refusal.len == 0) try std.testing.expectEqual(a.id, b.id);
+    }
+    try std.testing.expectEqual(1, completions[0][0].sem.permits);
 }
 
 test "a refused write of the leader stays queued, as it did when all of them were queued" {
