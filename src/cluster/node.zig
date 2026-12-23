@@ -1443,10 +1443,7 @@ pub const ClusterNode = struct {
                     true;
                 if (!dirty) continue;
                 try self.last_scan_head.put(self.allocator, jid, head);
-                const removed =
-                    self.node.checkpointRemovalSet(jid, head, @intCast(now)) catch continue;
-                const pending = removableBytes(removed, fold);
-                self.allocator.free(removed);
+                const pending = self.node.removableBytes(jid, @intCast(now)) catch continue;
                 emit = pending >= pending_cap;
             }
             if (!emit) continue;
@@ -1473,19 +1470,6 @@ pub const ClusterNode = struct {
             try self.next_checkpoint_ms.put(self.allocator, jid, now +| every);
             try self.last_scan_head.put(self.allocator, jid, head);
         }
-    }
-
-    /// The payload bytes a removal set would reclaim (PRD 0002
-    /// `checkpoint.pending_bytes`).
-    fn removableBytes(
-        removed: []const entry.Id,
-        fold: *const chain.FoldState,
-    ) u64 {
-        var total: u64 = 0;
-        for (removed) |id| {
-            if (fold.entries.get(id)) |info| total +|= info.payload_len;
-        }
-        return total;
     }
 
     /// The connection to sync from: any connected member (the admitter

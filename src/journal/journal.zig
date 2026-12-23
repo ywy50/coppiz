@@ -659,6 +659,19 @@ pub const Node = struct {
         return self.removalIds(&js.fold, through, now, false);
     }
 
+    /// The payload bytes `checkpointRemovalSet` would name at the journal's
+    /// head: what the leader weighs against `checkpoint.pending_bytes`.
+    pub fn removableBytes(self: *Node, journal_id: [16]u8, now: i64) !u64 {
+        const js = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        const fold = &js.fold;
+        if (!expiry.canRemoveAnything(
+            &fold.settings,
+            fold.may_expire_delete,
+            fold.may_remove_stale,
+        )) return 0;
+        return fold.removableBytes(@intCast(now));
+    }
+
     /// Builds the next slot as the leader: current epoch, next seq, clamped
     /// slot_ts_ms (a backwards clock never moves the chain backwards). The
     /// cluster node's leader path slots forwarded entries with this.

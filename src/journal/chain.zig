@@ -824,8 +824,13 @@ pub const FoldState = struct {
             .stale_position = if (previous) |p| p.stale_position else null,
             .removed = if (previous) |p| p.removed else false,
         };
-        if (self.removable) |*removable|
-            try removable.add(self.allocator, en.id(), known.value_ptr);
+        if (self.removable) |*removable| {
+            // Slotted again with the stamp it had, it is still listed.
+            const same = if (previous) |p| p.expires_at_ms == expires_at and
+                (expires_at == null or p.ttl_action == ttl_action) else false;
+            if (previous != null and !same) removable.restamped = true;
+            if (!same) try removable.add(self.allocator, en.id(), known.value_ptr);
+        }
         // The author's high-water mark is monotone: a redelivered entry
         // below it must not lower it, or a conflicting entry between the
         // lowered mark and the true last seq would pass the seq check
@@ -1086,10 +1091,10 @@ pub const FoldState = struct {
                 _ = queue.pop();
                 const info = self.entries.getPtr(due.id) orelse continue;
                 if (info.removed) continue;
-                if (removedBy(info, payload.expire_through, sl.slot_ts_ms, cleanup))
-                    info.removed = true
-                else
-                    try held.append(self.allocator, due);
+                if (removedBy(info, payload.expire_through, sl.slot_ts_ms, cleanup)) {
+                    info.removed = true;
+                    removable.countRemoved(info);
+                } else try held.append(self.allocator, due);
             }
             try queue.pushSlice(self.allocator, held.items);
         }
@@ -1161,6 +1166,57 @@ pub const FoldState = struct {
             }
         }
         return ids.toOwnedSlice(allocator);
+    }
+
+    /// The payload bytes of every entry a checkpoint at the head, stamped
+    /// `now_ms`, would name, the ones earlier checkpoints removed included:
+    /// `removalIds` without `skip_removed`, summed. The leader asks on every
+    /// tick that saw data (`checkpoint.pending_bytes`), so it reads the
+    /// entries that are due and running sums for the removed ones, not the
+    /// whole table.
+    pub fn removableBytes(self: *FoldState, now_ms: u64) error{OutOfMemory}!u64 {
+        const head = self.head orelse return 0;
+        const cleanup = expiry.cleansStale(&self.settings);
+        const removable = try self.trackRemovable();
+        var total: u64 = 0;
+        if (removable.restamped or now_ms < removable.removed_latest_ms) {
+            var it = self.entries.valueIterator();
+            while (it.next()) |info| {
+                if (removedBy(info, head, now_ms, cleanup)) total +|= info.payload_len;
+            }
+            return total;
+        }
+        total = removable.removed_delete_bytes;
+        self.addDueBytes(removable.expiring.items, 0, now_ms, cleanup, &total);
+        if (cleanup) {
+            total +|= removable.removed_stale_bytes;
+            self.addDueBytes(removable.stale.items, 0, now_ms, cleanup, &total);
+        }
+        return total;
+    }
+
+    /// Adds the due part of one queue. The queue is a binary heap: no item
+    /// is due before its parent, so each path ends at the first that is not.
+    fn addDueBytes(
+        self: *FoldState,
+        queue: []const Removable.Due,
+        index: usize,
+        now_ms: u64,
+        cleanup: bool,
+        total: *u64,
+    ) void {
+        if (index >= queue.len or queue[index].at > now_ms) return;
+        const due = queue[index];
+        if (self.entries.getPtr(due.id)) |info| {
+            // Listed twice when it is author-marked and has an instant too:
+            // once that has passed, the item for the instant counts it.
+            const twice = due.at == 0 and info.expires_at_ms != null and
+                info.expires_at_ms.? <= now_ms;
+            if (!info.removed and !twice and removedBy(info, self.head.?, now_ms, cleanup))
+                total.* +|= info.payload_len;
+        }
+        self.addDueBytes(queue, 2 * index + 1, now_ms, cleanup, total);
+        self.addDueBytes(queue, 2 * index + 2, now_ms, cleanup, total);
     }
 
     /// The fold's entries as expiry candidates, the input of
@@ -1357,6 +1413,30 @@ const Removable = struct {
     /// Stamped `mark_stale`, by expiry instant, and marked by the author, at
     /// 0. These go only while `stale.cleanup = delete`.
     stale: Queue = .empty,
+
+    /// Payload bytes of the entries already removed: those stamped `delete`
+    /// with an instant, and those only `stale.cleanup = delete` names.
+    removed_delete_bytes: u64 = 0,
+    removed_stale_bytes: u64 = 0,
+    /// The latest instant among them. From then on, whether a checkpoint
+    /// names one of them no longer depends on the clock, which can go back.
+    removed_latest_ms: u64 = 0,
+    /// An entry was slotted again with another stamp, so an entry may be
+    /// listed twice in one queue or counted under a stamp it no longer has.
+    restamped: bool = false,
+
+    fn countRemoved(self: *Removable, info: *const EntryInfo) void {
+        const at = info.expires_at_ms orelse {
+            self.removed_stale_bytes +|= info.payload_len;
+            return;
+        };
+        self.removed_latest_ms = @max(self.removed_latest_ms, at);
+        const bytes = if (info.ttl_action == .delete)
+            &self.removed_delete_bytes
+        else
+            &self.removed_stale_bytes;
+        bytes.* +|= info.payload_len;
+    }
 
     fn add(
         self: *Removable,
@@ -3918,4 +3998,110 @@ test "a checkpoint that runs out of memory leaks nothing" {
         break;
     }
     try std.testing.expect(i > 1);
+}
+
+test "removableBytes sums what a pass over every entry would" {
+    const fix = Fix.init();
+    var from_sums: usize = 0;
+    var from_table: usize = 0;
+    var nonzero: usize = 0;
+    // An entry slotted again with another stamp switches the fold to the
+    // table for good, so half the journals never see one.
+    for (0..24) |round| {
+        var cluster = try clusterWithDataJournal(&fix);
+        defer cluster.control.deinit();
+        defer cluster.data.deinit();
+        const fold = &cluster.data;
+        const cleanup = schema.keyIndex("stale.cleanup").?;
+        const stale_enforce = schema.keyIndex("stale.enforce").?;
+        try fold.settings.set(expiry.k_ttl_enforce, .{
+            .enum_value = schema.enumValue(expiry.k_ttl_enforce, "per_entry").?,
+        });
+        try fold.settings.set(stale_enforce, .{
+            .enum_value = schema.enumValue(stale_enforce, "author").?,
+        });
+        var prng = std.Random.DefaultPrng.init(round);
+        const random = prng.random();
+        var en = try fix.entryFor(.data, fix.data_id, 1, 0, "");
+        var sl = try fix.slotFor(1, 1, @splat(0), slot.genesis_prev, 1000);
+        var payload: [24]u8 = undefined;
+        for (1..500) |i| {
+            sl.seq = i;
+            sl.slot_ts_ms += random.uintLessThan(u64, 20);
+            en.author_seq = i;
+            en.ttl_ms = 0;
+            const some_entry = 1 + random.uintLessThan(u64, i);
+            switch (random.uintLessThan(u32, 30)) {
+                0 => {
+                    const key = if (random.boolean()) cleanup else expiry.k_ttl_action;
+                    try fold.settings.set(key, .{ .enum_value = random.uintLessThan(u16, 2) });
+                },
+                1 => {
+                    en.kind = .checkpoint;
+                    en.payload_len = 16;
+                    encodeCheckpointPayload(.{ .expire_through = .{
+                        .epoch = 1,
+                        .seq = if (random.boolean()) i else some_entry,
+                    } }, payload[0..16]);
+                    en.payload = payload[0..16];
+                    try fold.applyCheckpoint(&sl, &en, &cluster.control, fix.founder_id);
+                },
+                2, 3 => {
+                    const target = entry.Id{ .author = fix.founder_id, .author_seq = some_entry };
+                    if (!fold.entries.contains(target)) continue;
+                    en.kind = .stale;
+                    en.payload_len = 24;
+                    encodeStalePayload(.{ .target = target }, &payload);
+                    en.payload = &payload;
+                    try fold.applyStale(&sl, &en);
+                },
+                else => |kind| {
+                    en.kind = .data;
+                    en.payload = "";
+                    en.ttl_ms = random.uintLessThan(u64, 2000);
+                    en.payload_len = @intCast(1 + i * 7 % 300);
+                    if (kind == 4) {
+                        // The same bytes come again: at once, with the stamp
+                        // they have, or later, with a new one.
+                        const id = entry.Id{ .author = fix.founder_id, .author_seq = some_entry };
+                        const old = fold.entries.get(id) orelse continue;
+                        if (round % 2 == 0) {
+                            const at = old.expires_at_ms orelse continue;
+                            if (old.ttl_action != expiry.action(&fold.settings)) continue;
+                            if (at <= sl.slot_ts_ms) continue;
+                            en.ttl_ms = at - sl.slot_ts_ms;
+                        }
+                        en.author_seq = some_entry;
+                        en.payload_len = old.payload_len;
+                    }
+                    try fold.registerEntry(&sl, &en);
+                },
+            }
+            for ([_]u64{ 0, random.uintLessThan(u64, 3000), 1 << 40 }, 0..) |shift, n| {
+                const now = if (n == 1) sl.slot_ts_ms -| shift else sl.slot_ts_ms + shift;
+                const candidates = try fold.expiryCandidates(test_alloc);
+                defer test_alloc.free(candidates);
+                const set = try expiry.removalSet(
+                    test_alloc,
+                    candidates,
+                    fold.head.?,
+                    now,
+                    &fold.settings,
+                    false,
+                );
+                defer test_alloc.free(set);
+                var want: u64 = 0;
+                for (set) |se| want += fold.entries.get(se.id).?.payload_len;
+                try std.testing.expectEqual(want, try fold.removableBytes(now));
+                const facts = &fold.removable.?;
+                if (facts.restamped or now < facts.removed_latest_ms)
+                    from_table += 1
+                else
+                    from_sums += 1;
+                nonzero += @intFromBool(want != 0);
+            }
+        }
+        if (round % 2 == 0) try std.testing.expect(!fold.removable.?.restamped);
+    }
+    try std.testing.expect(from_sums > 5000 and from_table > 5000 and nonzero > 5000);
 }
