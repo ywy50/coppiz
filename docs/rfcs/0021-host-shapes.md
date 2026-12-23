@@ -48,6 +48,9 @@ because clanker is the target (docs/README *Hosts*). The examples
 directory has three shapes, all derived from clanker's needs (embedded
 single, embedded cluster, wire sidecar).
 
+Update 2026-08-30: `examples/short-process/` is the second host option B asks
+for. Which shapes are targets is still open.
+
 ## Options considered
 
 ### Option A - keep clanker-only until a real second host appears (status quo)

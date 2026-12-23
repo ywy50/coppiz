@@ -27,6 +27,10 @@ The leader's checkpoint cadence runs on `checkpoint.every_ms` with the
 Every member replays every checkpoint, so each one costs control entries
 cluster-wide.
 
+The early trigger [counts entries that are already gone](../reports/bugs/2026-12-24-pending-bytes-counts-removed-entries.md).
+A run that reclaims more than `checkpoint.pending_bytes` in total measures that
+defect instead of the cadence.
+
 ## Harness (plan)
 
 - Vary the cadence across the provisional range (30 s - 5 min, and the

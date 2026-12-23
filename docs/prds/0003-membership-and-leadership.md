@@ -57,40 +57,32 @@ it (`cluster.ClusterNode.localAppend`, PRD 0005 step 1). The simulator driving t
 connectivity, liveness and elapsed time so a scenario is deterministic. Remaining: the
 open questions the matrix names.
 
-Known issue, found 2026-08-27 while exercising the loop from
-`examples/embed-cluster`: a **three-member partition that elects a second
-leader does not reliably converge on heal** - the survivor's branch fetch
-or the losers' re-sync can stall without retry (the two-member merge, e2e
-(b), converges; three members - two losers - surfaced a stall). The e2e
-matrix's (b) is two-member.
-
-Both things this needed - the simulator over
-the loop (OQ 27's second half) and a deterministic scenario - landed
-2026-08-30 as `sim.LoopWorld` and its
-`a three-member partition elects a second leader and heals` scenario, and
-the issue is now pinned rather than intermittent: the losing branch's
-*leader* converges on the survivor and the losing branch's *follower* does
-not, keeping its dead branch and its old leader
+Resolved issue, found 2026-08-27 while exercising the loop from
+`examples/embed-cluster`: a three-member partition that elects a second leader
+did not reliably converge on heal. The losing branch's leader came back to the
+survivor and its follower did not. The follower had learnt the branch's epoch
+from another member and had not noted where the branch began. Every path that
+folds an epoch notes it now
 ([report](../reports/bugs/2026-08-30-three-member-merge-strands-the-losing-follower.md)).
-The cause is not yet established.
 
-The same scenario records that a
-healed cluster with no writer **converges**, with nobody writing anything:
-`onHeartbeat` compares the peer's head against its own, requests a sync when
-the peer is ahead, and that sync carries the divergence through to a merge.
+`sim.LoopWorld` pins the case in
+`LoopWorld: a three-member partition elects a second leader and heals`: all
+three members hold one chain and one leader after the heal, and a write after it
+reaches all of them. The scenario also shows that a healed cluster converges
+with nobody writing: `onHeartbeat` compares the peer's head against its own and
+requests a sync when the peer is ahead.
 
-Two earlier readings of that window said the opposite and both were cadence
-artefacts, corrected 2026-08-31: first no heartbeat was ever due inside it
+Two earlier readings of that window said the opposite and both came from the
+test's own timing, corrected 2026-08-31: first no heartbeat was ever due inside it
 ([investigation](../reports/investigations/2026-08-31-no-writer-heal-window-proved-nothing.md)),
-then the two joiners had armed their heartbeat schedule for the survivor
-from the schema default before folding the chain, so 200 sub-millisecond
-ticks never reached it
+then the two joiners had armed their heartbeat schedule from the schema default
+before folding the chain
 ([investigation](../reports/investigations/2026-08-31-writer-less-heal-was-a-stale-heartbeat-schedule.md)).
+`sim.LoopWorld` now owns elapsed time as well as the wire and connectivity, so a
+scenario names the cadence it depends on.
 
-`sim.LoopWorld` now owns elapsed time as well as the wire and connectivity,
-so a scenario names the cadence it depends on.
-Reported rather than silently worked around: the embed-cluster example's
-partition stays short enough to avoid the election.
+The e2e matrix's (b) still partitions two members, and the partition in
+`examples/embed-cluster` stays short enough to avoid an election.
 
 One implementation note the simulator pinned down ([OQ 44](0002-ttl-and-staleness.md)):
 a merge converges only if every node **re-folds from the last common slot** -
@@ -202,8 +194,8 @@ as any other. How the allowlist learns the key out of band is [open question
 56](../rfcs/0038-sync-knobs-layer.md)) ↔ `unreachable` (failure detector lost it) →
 `left` (a `leave` entry). Only `member` is leader-eligible. `syncing` is the brief's
 "definitely has the full state" made a state, not a heuristic: at head of
-the chain (the sync path refuses compacted records, open question
-43).
+the chain. Records that a checkpoint has compacted are synced in their compacted
+form (open question 43).
 
 **Leave and seniority.** A `leave` entry - by the member itself, or by the
 leader evicting a member that has been `unreachable` for

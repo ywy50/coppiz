@@ -75,8 +75,8 @@ and - for the founder - the initial settings to put in `genesis`.
 - **No per-member overrides of journal settings.** A member cannot opt out of
   a journal's TTL or leadership rule; that is the point.
 - **No settings history API in v1.** The chain *is* the history; reading
-  past settings means folding to an earlier slot, which the read API can do
-  (`at_slot`), but there is no diff/audit view yet.
+  past settings means folding to an earlier slot, which `Node.settingsAt` does,
+  but there is no diff/audit view yet.
 - **No secrets in settings.** Keys, tokens, and passwords never go in the
   chain (it is replicated to every member and tamper-evident, not
   confidential). Local config is where secrets live.
@@ -153,8 +153,9 @@ rendered file matches the table, so the reference cannot drift the way a
 hand-maintained one does.
 
 **Reading settings.** The library exposes `node.settings()` (cluster scope)
-and `journal.settings()` (merged: cluster + journal scope), both from the fold
-at the current head, and `…settingsAt(slot)` for the historical view.
+and `node.journalSettings(id)` (merged: cluster + journal scope), both from the
+fold at the current head, and `settingsAt` and `journalSettingsAt` for the
+historical view.
 
 **Dependencies.** PRD 0001 (fold, `genesis`, `settings` kinds). Defines the
 mechanism that PRD 0002 and PRD 0003 populate.
@@ -166,7 +167,7 @@ mechanism that PRD 0002 and PRD 0003 populate.
 2. `src/settings/validate.zig` - per-key and cross-key validation, the
    live-changeability predicates; table tests including `leadership frozen`.
 3. `src/settings/fold.zig` - apply `genesis` and `settings` entries in chain
-   order; `at_slot`.
+   order. The view at an earlier slot is `Node.settingsAt`.
 4. `src/config/local.zig` - `coppiz.toml` parsing with a closed key set
    (unknown key = error naming the key and, when it matches a journal
    setting, saying which layer it belongs to). TOML parser is [open

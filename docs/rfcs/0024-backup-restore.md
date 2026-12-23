@@ -44,6 +44,12 @@ operator's problem: a member restored from an old copy that missed a
 either be refused (its key was left) or fork (its head is behind) - both
 detectable by the chain. There is no `coppiz export` and no runbook.
 
+Update 2026-12-24: since v0.7.0 an `append-batch --prefix` writer can name an exact
+position while it runs, and `verify-prefix` reads and checks everything up to it
+from the disk ([README](../../README.md#checking-a-live-writers-history)). That gives
+a single member the consistency point option A lacks. How a restore is checked
+and put in place is still open.
+
 ## Options considered
 
 ### Option A - `cp -r` of a stopped (or quiesced) directory; the chain detects the rest (out-of-the-box)

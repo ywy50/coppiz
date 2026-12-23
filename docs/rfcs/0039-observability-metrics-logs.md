@@ -12,9 +12,10 @@ and link it from References.
 
 ## Overview
 
-The human surface shipped: `coppiz status` and `node.status()` report leader,
-epoch, head, members and states, lag per follower, pending checkpoint bytes
-and last merge. What is open is the machine surface - a metrics format for
+A small human surface shipped: `coppiz status` prints the epoch and the leader,
+`head` a journal's position, `members` the member list, and `doctor` a health
+check. Lag per follower, pending checkpoint bytes and the last merge are not
+reported anywhere. What is open is the machine surface - a metrics format for
 scrapers - and where node logs go.
 
 **Decision to make.** The metrics format (Prometheus text exposition is the
@@ -39,8 +40,11 @@ Log rotation and retention (the host's business). Tracing.
 
 ## Current state
 
-- `coppiz status` / `node.status()` carry the data the OQ lists; the CLI
-  commands `status`, `members` and `doctor` shipped.
+- The CLI commands `status`, `head`, `members` and `doctor` shipped. There is no
+  `node.status()`: an earlier version of this text named one that was never
+  written. A host reads `node.leader()`, `node.epoch()`, `node.head(id)` and the
+  fold itself. The options below that build on `node.status()` include writing
+  it.
 - No metrics endpoint exists; nothing in the tree mentions Prometheus.
 - Logs go to stderr; the only file-logging code is test plumbing
   (`src/main.zig:937`), not a node feature.

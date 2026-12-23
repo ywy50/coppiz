@@ -22,7 +22,7 @@ the way clanker's did before its tools existed.
 **Decision to make.** Reuse clanker's tools pointed at this tree, or accept
 hand maintenance until the project is bigger?
 
-**Why now.** The store is not small anymore: 6 PRDs, 8 ADRs, 36 RFCs, plus
+**Why now.** The store is not small anymore: when this was opened it held 6 PRDs, 8 ADRs, 36 RFCs, plus
 research and reports, all cross-referencing each other. The OQ was opened
 when the store was a fraction of this.
 
@@ -43,13 +43,14 @@ already.
 - The per-store inventories (`docs/*/README.md`) are hand-maintained, per
   [AGENTS.md](../../AGENTS.md) ("hand-maintained until tooling exists (OQ
   41)").
-- `scripts/docs-index.sh` generates the top-level `docs/INDEX.md` from PRDs,
-  ADRs, plans, handovers, reviews, reports, prompts and agent rules - but it
-  does not cover `rfcs/` or `research/`, and it never touches the per-store
+- `scripts/docs-index.sh` generates the top-level `docs/INDEX.md` from every
+  store, `rfcs/` and `research/` included. It never touches the per-store
   READMEs.
 - `project-kit.py docs-check` validates required PRD/ADR sections, local
   Markdown links, record numbering, the generated index, and readability
-  (paragraph length); it is a hard gate in `zig build test`.
+  (paragraph length). It runs as `zig build docs-check` and in the pull request
+  workflow, not as part of `zig build test`. It does not compare the per-store
+  inventories with the files.
 - clanker's tools (`clanker rfc`, `clanker adr`, ...) exist and work, but they
   are clanker-hosted: sandboxed, named for clanker's store, and unaware of
   coppiz's conventions (RFCs exist here; clanker's do not).

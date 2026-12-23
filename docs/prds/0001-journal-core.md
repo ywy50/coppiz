@@ -3,14 +3,18 @@
 ## Status
 
 Shipped (single-member core) - 2026-08-27. Draft 2026-08-21; the
-single-member phases 1–4 are implemented and tested (`zig build test`, 261
-tests). Source of truth: `src/journal/` - `entry.zig` and `slot.zig`
-(codecs, hashes, sign/verify), `chain.zig` (fold and validation), `expiry.zig`
-(PRD 0002 predicates), `segment.zig` and `store.zig` (on-disk segments,
-CRC, torn-tail recovery, compaction), `queue.zig` (unslotted queue),
-`journal.zig` (the single-member node), `src/settings/` (schema, fold,
-validation), `src/config/local.zig` (`coppiz.toml`), `src/main.zig` (the
-tier-0 CLI).
+single-member phases 1–4 are implemented and tested (`zig build test`). Source
+of truth:
+
+- `src/journal/` - `entry.zig` and `slot.zig` (codecs and hashes), `chain.zig`
+  (fold, validation, threaded replay), `expiry.zig` (PRD 0002 predicates),
+  `segment.zig` and `store.zig` (on-disk segments, CRC, recovery, compaction),
+  `queue.zig` (unslotted queue), `journal.zig` (the single-member node),
+  `parked.zig` (what `coppiz follow` keeps between two looks)
+- `src/crypto/` - signatures, hashes and checksums ([ADR 0011](../adrs/0011-check-and-sign-ed25519-with-our-own-code-judged-by-std.md),
+  [ADR 0012](../adrs/0012-choose-cpu-instructions-at-run-time.md))
+- `src/settings/` (schema, fold, validation), `src/config/local.zig`
+  (`coppiz.toml`), `src/main.zig` (the tier-0 CLI)
 
 The format magics are coppiz-derived (`CPPZ` entry, `CPSG`
 segment, `CPST` seal, `CPPQ` queue), not the draft's `SPNE`.
@@ -55,9 +59,14 @@ This PRD is the data model every other PRD builds on: [0002](0002-ttl-and-stalen
 leadership), [0004](0004-settings.md) (settings), [0005](0005-embedding-the-library-as-the-product.md)
 (embedding). Terms are defined once in [the glossary](../glossary.md).
 
+Known issues, each with its report:
+
+- An ordinary open [does not compare a slot's `entry_hash` with its entry](../reports/bugs/2026-12-24-open-accepts-an-entry-its-slot-does-not-name.md).
+- A power loss while a group is written [can leave a gap that refuses the open](../reports/bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md).
+
 Acceptance criteria on one member: **G3** (byte flips and removed slots
-detected at open, named by position - store CRC scan plus fold chain
-refusal), **G4** (kill -9 mid-append, no acknowledged write lost - torn-tail
+detected at open - store CRC scan plus fold chain refusal; the command line
+prints the refusal's name, not the position), **G4** (kill -9 mid-append, no acknowledged write lost - torn-tail
 truncation unit tests plus a process-level e2e that truncates the segment
 tail and reopens), **G5** (entry/segment/queue `version + 1` refused),
 **G6** (`journal.max_entry_bytes`, `cluster.max_journals`, and the queue
@@ -211,7 +220,7 @@ frozen):
 | `kind` | 2 | `data` or one of the control kinds below |
 | `journal` | 16 | journal id: a *globally* unique 128-bit id (random at creation), never a per-cluster counter, so a journal keeps its id when its owning group changes (PRD 0006); the name is a setting |
 | `author` | 16 | member id |
-| `author_seq` | 8 | dense per-(author, journal) counter, starts at 1 |
+| `author_seq` | 8 | counter per (author, journal), starts at 1; gaps are allowed (OQ 11) |
 | `author_ts_ms` | 8 | author's wall clock at write; informational, never used for ordering or expiry |
 | `ttl_ms` | 8 | 0 = no TTL; see PRD 0002 for what enforcement does with it |
 | `payload_len` | 4 | bytes following the header |
@@ -238,7 +247,8 @@ is what lets every member validate who marked ([PRD
 | `signature` | 64 | Ed25519 over the fields above, by the leader's key |
 
 `slot_hash` = SHA-256 over the slot. The chain is over slots, so the chain
-covers order *and* content (via `entry_hash`) *and* who ordered it.
+covers order *and* content (via `entry_hash`) *and* who ordered it. The content
+half holds only where the comparison is made, see *Known issues* in the status.
 
 **Clock assumptions.** `slot_ts_ms` is the leader's wall clock and is the
 only time basis PRD 0002's expiry uses; failure detection is the one path
@@ -305,12 +315,39 @@ two-phase commit anywhere.
    the shipped path has no `write.ack` knob - `node.append`, the wire append
    and `localAppend` all return at the slot.
 
+A single member can write a **group** (`Node.appendGroup`, `append-batch
+--group`): up to 1,024 entries that share the syncs of one. The order is the
+one of a single append, once per group, and it decides what a crash leaves:
+
+| Crash | On the disk | The next open |
+|---|---|---|
+| while the queue is written or synced | the start of the group, journal untouched | cuts a torn queue record, slots the entries before it |
+| after the queue sync | the whole group in the queue | slots all of it |
+| while the segment is written | the queue, and a segment that ends inside a record | cuts the segment there, takes the rest from the queue |
+| after the segment sync | everything twice | recognises the slotted entries by id |
+| after the queue is emptied | everything once | nothing to do |
+
+No ID is returned before the segment sync, so an entry a caller knows about is
+always in the segment. Slots may be signed while the queue sync runs. Neither
+the segment nor the fold changes until that sync has returned. The entries
+recovered from one group share one sync, as they did when they were written.
+
 **Read path.** Reads are always local - every member has everything. The
 read API exposes: by slot range within an epoch, by entry id, by author, by
 kind, from a cursor with follow (push new slots to a callback), and the
 folded views (members, settings, leader). By default a read hides stale and
 expired entries; `include_stale` and `include_expired` show them while they
 are still physically present (PRD 0002).
+
+`coppiz follow` is a reader that lets other processes write between its looks.
+It keeps the verified node in memory, compares every byte of the directory at
+each look, and verifies only new records
+([ADR 0016](../adrs/0016-follow-compares-every-byte-and-verifies-what-is-new.md)).
+
+**Replay.** Opening a journal folds every record in order on one thread. For a
+long journal of a single member, up to seven more check signatures and hashes
+ahead of it. They never refuse anything
+([ADR 0013](../adrs/0013-check-records-ahead-on-threads-and-fold-on-one.md)).
 
 **Backfill.** A member that was down, or has just joined, asks any member for
 slots after its last known `(epoch, seq)`; pages are bounded by
@@ -322,9 +359,11 @@ reached the leader's head, and a `syncing` member is never leader-eligible
 
 **Storage.** One directory per member, one subdirectory per journal, segment
 files of slots+entries in chain order, each record length-prefixed and
-CRC-checked so a torn tail write is detected and truncated at startup, and
-a sparse position→offset index per segment (position = `(epoch, seq)`;
-`seq` alone cannot key it - it restarts at 1 every epoch).
+CRC-checked so a torn tail write is detected and truncated at startup. An index
+from position to offset is built in memory at every open and is not stored
+(position = `(epoch, seq)`; `seq` alone cannot key it - it restarts at 1 every
+epoch). Positions count up by one within a segment, so it takes four bytes per
+record.
 
 The per-journal
 subdirectory is named for the journal's id in lowercase hex, never for its
@@ -345,14 +384,32 @@ the unit parity works on. The unslotted queue is its own
 small append file, bounded by `sync.unslotted_max_bytes` (value and overflow
 behaviour OQ 55).
 
+Loading reads each segment once, in pieces of 1 MiB, and checks the CRC of every
+record and the hash of every sealed segment in that pass. The replay then reads
+the records a second time, so that a damaged file is always reported before a
+refused record. A journal with several
+segments and at least 8 MiB in total has up to eight segments read side by side,
+through the host's `std.Io`. The memory of those extra readers comes from the
+system, not from the host's allocator.
+
+**Rewriting.** Compaction and truncation never change a file in place. They write
+new files with higher numbers, sync them and their names, and then delete the
+old ones, newest first. After a crash both sets can exist, and the open keeps the
+one whose records reach furthest
+([ADR 0014](../adrs/0014-keep-the-generation-whose-records-reach-furthest.md)).
+It deletes the other only after the chosen one has loaded.
+
 Everything else - membership,
-settings, leader, stale/expired sets - is folded from the log at open,
-optionally from a snapshot (a verified fold at a named slot) to bound restart
-time.
+settings, leader, stale/expired sets - is folded from the log at open. A
+snapshot (a verified fold at a named slot) would bound the restart time. It is
+not built ([RFC 0022](../rfcs/0022-snapshot-format.md)). A single-member host can
+resume its writer from a signed checkpoint instead ([README](../../README.md#restarting-from-a-trusted-host-snapshot)).
+
 `fsync` policy is local config, not a chain setting
 (`storage.fsync = every | batched | never`; PRD 0004's layer rule); the
-default is `every` on the leader and `batched` on followers
-([open question 14](../research/0003-fsync-default-measurement.md)).
+default is `every` on every member
+([open question 14](../research/0003-fsync-default-measurement.md)). `batched` for
+followers was the plan. The code makes no such difference.
 
 **Multiple journals per cluster.** A cluster holds many journals; each has its
 own id, name, chain, and PRD 0002 settings ("schema"). Membership and
@@ -366,9 +423,10 @@ for this reason). The count of journals is itself bounded by settings
 
 **Dependencies.**
 
-- Zig 0.17.1 standard library only: `std.crypto.sign.Ed25519`,
-  `std.crypto.hash.sha2.Sha256`, `std.hash.crc`, `std.Io`. No fetched
-  dependencies in the core ([ADR 0009](../adrs/0009-zig-0-17-1.md)).
+- Zig 0.17.1 standard library only. No fetched dependencies in the core
+  ([ADR 0009](../adrs/0009-zig-0-17-1.md)). `src/crypto/` computes Ed25519,
+  SHA-256 and CRC-32 itself where that is faster and falls back to `std`, which
+  is also what its tests compare with.
 - PRD 0003 for who is leader; PRD 0004 for where settings come from. The
   core can be built and tested single-member before either exists.
 
@@ -396,11 +454,13 @@ creates them is the source of truth):
 | Entry signature does not verify | refused by every member; the forwarding member is told `bad_signature`; never slotted |
 | Slot signature does not verify, or `leader` is not the leader of `epoch` | refused; the member keeps its head and requests backfill from a different peer |
 | `prev_slot_hash` mismatch | refused; the receiving member suspects its own history or the sender's and enters reconciliation (PRD 0003 *merge*); it does not overwrite |
-| Torn write at the segment tail | truncated at open, logged; the entries lost were never acknowledged past `local` |
+| Torn write at the segment tail | truncated at open; the entries lost were never acknowledged past `local` |
+| Crash or full disk while segments are rewritten | the old files stay valid until the new ones are complete; the open picks one set and deletes the other after it has loaded. A file it cannot delete refuses the open |
+| Hole in a segment with valid records behind it | refused as damage (`Corrupt`), also when a group caused it, see *Known issues* |
 | Payload larger than `journal.max_entry_bytes` | refused at `append` with `too_large` before anything is written |
-| Unknown entry or slot `version` | refused with `unsupported_version`; the member keeps running on what it can read |
-| Author's `author_seq` has a gap | the slot is held, the leader requests the missing entries from the author; a gap that never fills is open question 11 |
-| Disk full | `append` fails with the OS error; the member stops accepting writes but keeps serving reads and backfill |
+| Unknown entry or segment `version` | refused with `unsupported_version`; a directory that holds one does not open |
+| Author's `author_seq` has a gap | accepted (OQ 11, resolved); a number that was used before for another entry is refused `duplicate_conflict` |
+| Disk full | `append` fails with the OS error. A cluster member that cannot store a replicated slot stops its loop, because its state would run ahead of its files |
 | Clock on the leader jumps backwards | `slot_ts_ms` is clamped to the previous slot's value; expiry is delayed, never advanced |
 
 ## Acceptance criteria

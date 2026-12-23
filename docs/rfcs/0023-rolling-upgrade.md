@@ -40,7 +40,13 @@ procedure is upgrade-only).
 ## Current state
 
 Every format carries a version and readers refuse unknown versions (PRD
-0001). There is no written procedure, no test, and no release yet.
+0001). There is no written procedure and no test.
+
+Update 2026-12-24: twelve releases exist, v0.1.0 to v0.12.0. The next version adds
+a concrete case: its checkpoints leave a control entry alone that a v0.12.0
+member would remove when an author marked it stale
+([report](../reports/bugs/2026-12-24-marking-a-control-entry-stale-bricks-the-journal.md)),
+so two members on different versions can hold different bytes for it.
 
 ## Options considered
 

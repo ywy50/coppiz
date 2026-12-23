@@ -28,6 +28,20 @@ the bound stay open. The sibling size bounds settled their mechanism on
 2026-08-29 (journal cap and entry size are chain settings, the queue bound a
 local-config key) - the memory bound has no mechanism at all yet.
 
+What is known on 2026-12-24, for a single member, from the code and
+[research 0011](0011-cost-of-a-command.md):
+
+| Part | Size | Grows with |
+|---|---|---|
+| table of entries in the fold | the largest part of an open node; left out by commands that only append and read ranges | entries |
+| index from position to offset | 4 bytes per record | records |
+| buffers of an open | up to 8 MiB while it loads, 2 MiB while it replays, or one record | nothing |
+| tables for checking signatures | 387 KiB per busy key, at most nine | keys, then capped |
+| one segment | up to 64 MiB while `readRange` or a served page reads it | nothing |
+
+Reading 50,000 entries peaked at 9.5 MiB, against 43 MiB with v0.12.0. Members of
+a cluster were not profiled, so the question stays open.
+
 ## Harness (plan)
 
 - Profile a member's memory at the tier sizes research 0007 defines (8, 16,

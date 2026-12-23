@@ -52,13 +52,19 @@ processes on one directory that the owner does not mediate.
 
 ## Current state
 
-`journal.Node.open` takes an exclusive flock on the data directory
-(`<data_dir>/lock`); a second `open` fails `locked` (PRD 0005 *Failure
+`journal.Node.open` takes an exclusive lock on the data directory
+(`<data_dir>/LOCK`); a second `open` fails with `AlreadyOpen` (PRD 0005 *Failure
 modes*). The CLI compensates: every command that needs the directory
 (`append`, `read`, `head`, `status`, `members`, `doctor`, `settings set`,
 `admit`) falls back to the wire client when the lock is held - the client
 dials the serving node with the directory's own member key and is admitted
 as the operator channel without a join (the glossary's *wire client*).
+
+Update 2026-12-24: short commands also queue up behind each other. Each takes
+`CLI.LOCK` in the data directory and waits for it, so two of them never meet at
+the store's own lock. `append-batch` keeps that lock until it ends, and serves no
+other process. `follow` holds it only while it looks
+([ADR 0016](../adrs/0016-follow-compares-every-byte-and-verifies-what-is-new.md)).
 
 So a
 short-lived process today writes by connecting to the owner over the

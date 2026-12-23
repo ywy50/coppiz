@@ -44,6 +44,12 @@ slots from any member. The fold state is already a concrete struct
 (`chain.FoldState` and the per-journal `JournalState`), and every record
 is chain-verified. There is no snapshot file and no snapshot serving.
 
+Update 2026-12-16: v0.11.0 lets one narrow kind of host skip the replay. A single
+member with one append-only journal can start its writer from a checkpoint line
+that coppiz signed earlier and that the host kept beside its own snapshot
+([README](../../README.md#restarting-from-a-trusted-host-snapshot)). That
+snapshot is the host's, not a serialized fold, so this question stays open.
+
 ## Options considered
 
 ### Option A - serialized fold state (out-of-the-box)

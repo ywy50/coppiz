@@ -5,7 +5,8 @@
 Shipped (steps 1–3) - 2026-08-27. Draft 2026-08-21, reframed the same day
 after the operator clarified that coppiz is for anyone with this class of
 problem, not for clanker specifically. Source of truth: `src/root.zig`
-(library API), `src/main.zig` (node), `examples/` (one host per shape);
+(library API), `src/main.zig` (node), `examples/` (one host per shape, and
+`embed-c`, an experimental C adapter for a single member);
 `src/api/` (a service API) is deferred behind the first non-Zig consumer
 ([ADR 0007](../adrs/0007-the-library-is-the-primary-surface.md)).
 
@@ -32,11 +33,6 @@ the G2 pairing, against a real `coppiz serve` over TCP), and, since
 2026-08-30, `short-process` (a command-line tool that opens, appends,
 reads and closes once per invocation) - built by `zig
 build examples` and each a test run by `zig build test`.
-
-A three-member
-partition that elects a second leader does not yet merge reliably in the
-node loop (its two-member merge is e2e-tested; the three-member case is
-reported in PRD 0003's status).
 
 The *Failure modes* row for a host that never calls `run()`/`tick()` is
 carried by `coppiz doctor` since 2026-08-31. A directory whose chain names
@@ -92,8 +88,9 @@ host and the one whose constraints are best known; its specifics are an
 
 ## Non-goals
 
-- **No language bindings in v1.** A C ABI for non-Zig hosts is roadmap; the
-  node binary's API covers them meanwhile.
+- **No supported language bindings in v1.** `zig build embed-c` builds an
+  experimental C adapter for one member. A stable C ABI for clusters is roadmap,
+  and the node binary covers other hosts meanwhile.
 - **No ORM, no schema on payloads.** Payloads are bytes; a host's JSON lines
   go in as they are.
 - **No host-specific code in the library.** Nothing in `src/` knows about
@@ -109,6 +106,7 @@ const coppiz = @import("coppiz");
 
 var data_dir = try std.Io.Dir.cwd().openDir(io, "data/coppiz", .{ .iterate = true });
 try coppiz.journal.init(gpa, io, data_dir, &.{}, "events", &coppiz.journal.wallClock);
+data_dir = try std.Io.Dir.cwd().openDir(io, "data/coppiz", .{ .iterate = true });
 const node = try coppiz.journal.Node.open(gpa, io, data_dir, .{});
 defer node.deinit();
 
@@ -127,6 +125,9 @@ try node.follow(events, cursor, ctx, onSlot);           // called on the host's 
 _ = node.leader(); _ = node.settings(); _ = node.journalSettings(events);
 ```
 
+`init` and `open` both take over the directory handle and close it, on an error
+too. That is why the sketch opens it twice.
+
 In a cluster, the host writes through its member's loop
 (`cluster.ClusterNode.localAppend`) and reads the same way
 (`cluster.ClusterNode.localReadRange`) - both block until the loop answers.
@@ -135,16 +136,46 @@ The API takes a journal by name or id and never assumes the local group owns
 it: when a journal lives in another group ([PRD 0006](0006-scaling-to-groups-sharding-and-parity.md)),
 `append` and `read` forward, and the host's code does not change.
 
-`Node.open` with no `[[peers]]` and no listener is the SQLite case: a
-one-member cluster, the process is its own leader, every call is local. The
-listener, peers and admission are fields of the same `open` options or of
-`coppiz.toml` in the data directory; adding them later is what turns the
-embedded journal into a cluster member without changing the host's code.
+`Node.open` alone is the SQLite case: a one-member cluster, the process is its
+own leader, every call is local. To make it a cluster member, the host hands the
+open node to `cluster.ClusterNode.init`, whose options carry the transport, the
+listener, the advertised address, the allowlist and the peers to dial.
+`coppiz serve` fills those from `coppiz.toml`; the library does not read that
+file by itself.
+
+**Memory of an open node.** The fold keeps one table entry per journal entry,
+and that is most of a node's memory. `OpenOptions.keep_entries = false` leaves
+the table out, for a process that only appends and reads ranges.
+
+- `readById`, `markStale`, checkpoints and a read of a journal that hides entries
+  need the table. Calling one of them without it panics with a message, because
+  the caller promised not to.
+- A journal that cannot be read without the table gets it anyway: one with
+  entries that can expire, stale marks, an entry that comes twice, or entries
+  waiting in the queue. The open notices this by itself.
+- The default is `true`. The CLI passes `false` for every command that can do
+  without.
+
+**Reading long ranges.** `Node.readRange` holds a whole segment (up to 64 MiB)
+while it hands out records. `Node.streamRange` is for a callback that is done
+with a payload when it returns: it holds 256 KiB, or one record if that is
+larger.
+
+**Signing.** `Node.key()` returns the member's key expanded for signing.
+`journal.signing` and the `signWith` functions of `journal.entry` and
+`journal.slot` sign with it, without expanding the key each time.
 
 **I/O and threads.** The host supplies a `std.Io`. No cluster worker
 starts until the host calls `startChecked()` or `start()`. The loop,
 timer, optional listener, readers and dials require concurrent execution.
 A host can use the default `std.Io.Threaded` even on one CPU.
+
+One exception to "the library spawns nothing": opening a long journal of a
+single member starts up to seven threads with `std.Thread` to check signatures.
+They are gone before `Node.open` returns
+([ADR 0013](../adrs/0013-check-records-ahead-on-threads-and-fold-on-one.md)). An
+`appendGroup` of 512 entries or more does the same, and one of 64 or more runs a
+sync through `io.async`.
 
 If startup cannot reserve workers, Coppiz cancels the partial group and
 leaves the node stopped. `startChecked()` reports
@@ -152,8 +183,8 @@ leaves the node stopped. `startChecked()` reports
 that cannot start closes just its connection. Failed dials follow the
 normal retry schedule.
 
-**One data directory, one process (v1).** `open` takes a flock on
-`<data_dir>/lock`; a second process gets `locked`. This is the one SQLite
+**One data directory, one process (v1).** `open` takes an exclusive lock on
+`<data_dir>/LOCK`; a second process gets `error.AlreadyOpen`. This is the one SQLite
 property coppiz does not have yet: SQLite lets N processes share one file
 through file locks and a busy timeout, and a host that runs several short
 processes on one machine (clanker's `run`s beside its `serve`) would expect
@@ -161,9 +192,26 @@ the same. The v1 answer is "the long-lived process owns the directory, the
 short-lived ones talk to it", and [OQ 47](../rfcs/0006-multi-process-one-data-directory.md) asks whether
 coppiz should instead support multi-process opens natively.
 
+**Building without our build script.** A host that fetches coppiz as a
+dependency gets everything from `build.zig`. One that compiles `src/root.zig`
+itself has to supply three modules to it:
+
+| Module | Contents | Needed on |
+|---|---|---|
+| `build_options` | `pub const version_text: []const u8`, the version from `build.zig.zon` | every target |
+| `kernel_bmi2` | a copy of `src/crypto/kernel.zig` and the six files it needs, compiled with `bmi`, `bmi2`, `avx2` | x86-64 |
+| `kernel_ifma` | another copy, compiled with those and `avx512f`, `avx512dq`, `avx512cd`, `avx512bw`, `avx512vl`, `avx512ifma`, `avx512vbmi2`, `vpclmulqdq` | x86-64 |
+
+The six files are `basemul.zig`, `crc.zig`, `invert.zig`, `lanes.zig`,
+`scalar.zig` and `sha512.zig`. They are copies because Zig lets a file belong to
+one module only. The program picks a copy at run time, so the host's own target
+does not need these features ([ADR 0012](../adrs/0012-choose-cpu-instructions-at-run-time.md)).
+`addKernels` in `build.zig` is the reference.
+
 **The node binary** is `src/main.zig`: the library plus a TOML config, a
-CLI (`init`, `serve`, `append`, `read`, `head`, `status`, `members`,
-`doctor`, `settings`, `admit`; `settings schema` is PRD 0004's). The
+CLI (`init`, `serve`, `append`, `append-batch`, `verify-prefix`, `read`,
+`follow`, `mark-stale`, `head`, `status`, `members`, `doctor`, `settings`,
+`admit`; `settings schema` is PRD 0004's). The
 offline `reconfigure` of [OQ 5](../rfcs/0014-offline-reconfigure.md) and the format
 `migrate` named in Failure modes are not commands yet. The service API
 on a listen address is deferred behind the first non-Zig consumer
@@ -180,7 +228,9 @@ wrapper that calls the library - never a second implementation of any rule.
 built by `zig build examples` and each a test: `embed-single/` (size 1, no
 network), `embed-cluster/` (three embedded nodes in one test process,
 partition and heal), `sidecar/` (a host speaking to a `coppiz` node), and
-`short-process/` (a CLI tool in short-lived invocations). These
+`short-process/` (a CLI tool in short-lived invocations). `embed-c/` beside them
+is not a host but the experimental C adapter, tested by `zig build test` and
+installed by `zig build embed-c`. These
 are the contract that the library serves hosts in general; a change that
 breaks an example breaks the build.
 
@@ -252,7 +302,7 @@ example: its RFC 0019 and stage-1 spike note.
 1. `src/root.zig` - the public API surface over `src/journal/` and
    `src/cluster/`; `examples/embed-single/` built by `zig build examples`.
 2. `examples/embed-cluster/` once PRD 0003 exists.
-3. `src/main.zig` + `src/cli/` - the node CLI over the library;
+3. `src/main.zig` - the node CLI over the library;
    `examples/sidecar/`.
 4. `src/api/` - the service API (deferred behind the first non-Zig
    consumer, [ADR 0007](../adrs/0007-the-library-is-the-primary-surface.md)).
@@ -265,7 +315,7 @@ example: its RFC 0019 and stage-1 spike note.
 
 | Condition | Behaviour |
 |---|---|
-| Host opens a data directory another process holds | `open` fails `locked`; never two nodes on one directory (v1; OQ 47) |
+| Host opens a data directory another process holds | `open` fails with `AlreadyOpen`; never two nodes on one directory (v1; OQ 47) |
 | Host never calls `run()`/`tick()` | local appends work at size 1; with peers, nothing replicates and the failure detector never runs - `doctor` names it |
 | Library version and on-disk version differ | `open` refuses unknown newer formats; older formats are migrated only by an explicit `coppiz migrate` |
 | Service API reachable without auth | v1 binds loopback by default; a non-loopback bind without the auth setting is a startup warning ([OQ 38](../rfcs/0007-service-api-auth.md)) |
@@ -287,12 +337,17 @@ example: its RFC 0019 and stage-1 spike note.
 - [x] (G4) `follow` delivers a new slot to a callback without the host
   polling.
 - [x] (G5) No cluster worker exists before the host calls `start()` or
-  `startChecked()`. The size-1 path creates no
-  threads at all. Pinned 2026-08-29 by `(PRD 0005 G5) no thread exists
+  `startChecked()`. The size-1 path starts no worker of the host's `std.Io`. It
+  does start checking threads for a long journal, which end with the call that
+  started them (*I/O and threads*); the test uses a short one and does not count
+  them.
+
+  Pinned 2026-08-29 by `(PRD 0005 G5) no thread exists
   before start(), and the size-1 path needs none` in `src/cluster/node.zig`.
   It counts the worker threads of an `Io.Threaded` the test owns
   exclusively, walking the implementation's own `worker_threads` list -
   `std.Thread` enumerates nothing, and no portable OS call does either.
+
   The test is two-sided: the count is 0 after `journal.Node.open`, an
   append and a read at size 1, and still 0 after `ClusterNode.init`, then
   above 0 once `start()` has run. The size-1 half runs on an `Io` whose
@@ -314,6 +369,7 @@ example: its RFC 0019 and stage-1 spike note.
 - Which non-clanker hosts are the design targets, and what they need that
   clanker does not (OQ 46).
 - Service API auth when bound off loopback (OQ 38).
-- C ABI for non-Zig hosts - roadmap.
+- A stable C ABI for non-Zig hosts, beyond the experimental single-member
+  adapter - roadmap.
 - Whether clanker's stage-1 spike code is extracted or the integration starts
   clean (OQ 30).

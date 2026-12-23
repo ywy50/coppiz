@@ -26,16 +26,28 @@ phases 1–3.
 
 The leader checkpoints on `checkpoint.every_ms`, or when
 `checkpoint.pending_bytes` of removable payload has accumulated (probed as
-data arrives, never by a per-tick full scan); the defaults stay the
+data arrives, from running sums and the entries that are due, not from the whole
+journal); the defaults stay the
 placeholders of [OQ 10](../research/0005-checkpoint-cadence-defaults.md). Compaction runs at the same
 chain position on every member - the follower drops the payloads when the
 checkpoint folds - so the bytes, not just the fold marks, match.
 
-A journal
-that has been compacted cannot yet be joined or backfilled by a new member:
-the sync path refuses compacted records, an interaction now reachable
-([OQ 43](0003-membership-and-leadership.md)). The merge-with-checkpoints determinism
-(OQ 44) is next in the simulator's scenarios.
+A sync page carries compacted records of both kinds, and a member folds them
+([OQ 43](0003-membership-and-leadership.md);
+[report](../reports/bugs/2026-08-28-sweep3-backfill-compacted-chain-loop.md)).
+Both halves have a test. No test joins a new member to a compacted journal from
+end to end. A merge of two branches that both hold checkpoints (OQ 44) has no
+scenario in the simulator yet either.
+
+Two defects of v0.12.0 are fixed and unreleased:
+[a mark whose target was erased](../reports/bugs/2026-12-24-erased-stale-target-blocks-every-open.md)
+and
+[a mark on a control entry](../reports/bugs/2026-12-24-marking-a-control-entry-stale-bricks-the-journal.md)
+each made a journal unopenable after the next checkpoint.
+
+Known issue: the sum behind `checkpoint.pending_bytes`
+[includes what was already removed](../reports/bugs/2026-12-24-pending-bytes-counts-removed-entries.md),
+so the early trigger stays on once a journal has reclaimed that much in total.
 
 ## Problem
 
@@ -141,7 +153,14 @@ either. With both causes off - the default - no entry is ever hidden.
 and it names a slot: `expire_through = (epoch, seq)`. Its meaning is: *every
 entry slotted at or before this position whose expiry instant is ≤ this
 checkpoint's own `slot_ts_ms`, plus every entry marked stale at or before it
-(when `stale.cleanup = delete`), is removed.* The set is computed by the fold,
+(when `stale.cleanup = delete`), is removed.*
+
+Only `data` entries are ever
+removed. The author can mark a journal's own `settings`, `stale` or `checkpoint`
+entries too, which hides them from default reads, but every replay needs what
+they say, so their content stays.
+
+The set is computed by the fold,
 so it is identical on every member; the leader's clock chose the instant, but
 it chose it once, in the chain. A member that was down during the checkpoint
 applies it when it backfills the slot - it cannot apply it early and cannot
@@ -180,7 +199,14 @@ default), and otherwise unless `stale.author == target.author`.
 There is no API-level check to bypass: a member that hand-builds a `stale`
 for someone else's entry produces an entry every other member refuses, and the
 refusal names `not_author`. A `stale` for an already-stale or removed entry is
-accepted and a no-op (idempotent, so a retried mark is harmless). What happens
+accepted and a no-op (idempotent, so a retried mark is harmless).
+
+Under
+`ttl.retain = none` the target can later vanish completely while the mark stays.
+A member that replays or receives such a mark accepts it, because the leader did
+when it was new.
+
+What happens
 to stale entries afterwards is `stale.cleanup = delete | keep` - `delete` lets
 the next checkpoint remove them (the brief's "which then get removed/cleanup
 as well"), `keep` leaves them hidden-but-present forever.
@@ -222,7 +248,7 @@ clock it did not stamp.
 **Implementation.**
 
 1. `src/journal/expiry.zig` - pure: `effectiveTtl(entry, settings)`,
-   `expiresAt(slot, entry, settings)`, `visibleAt(now, …)`,
+   `expiresAt(slot, entry, settings)`, `isVisible(now, …)`,
    `removalSet(fold, checkpoint)`. Table tests over the enforce × entry-ttl
    matrix and every transition of the state diagram above.
 2. `chain.zig` validation rules for `stale` (`not_author`, idempotent) and
@@ -240,7 +266,8 @@ clock it did not stamp.
 |---|---|
 | `stale` authored while `stale.enforce = off` | refused by every member, `staleness_disabled`; the author's `author_seq` is still consumed (the entry exists, it is just refused a slot) - [open question 11](0001-journal-core.md) |
 | `stale` names another author's entry | refused by every member, `not_author`; the author's `author_seq` is still consumed (the entry exists, it is just refused a slot) - [open question 11](0001-journal-core.md) |
-| `stale` names an unknown entry id | held like any gap (PRD 0001); refused `unknown_target` if the target never arrives within `sync.gap_timeout_ms` ([OQ 56](../rfcs/0038-sync-knobs-layer.md)) |
+| A new `stale` names an unknown entry id | refused at once, `unknown_target`. Holding it until the target arrives is an idea without code ([OQ 56](../rfcs/0038-sync-knobs-layer.md)) |
+| A `stale` accepted earlier names an entry that a checkpoint has erased | accepted; it did its work before the removal |
 | Follower clock far ahead of the leader | follower hides entries early (soft); bytes unaffected; `grace_ms` is the knob |
 | Follower clock far behind | follower shows expired entries until a checkpoint removes them; bytes unaffected |
 | Leader clock jumps forward | expiry instants pass early for entries slotted afterwards; nothing retroactive - earlier slots keep their stamps |
