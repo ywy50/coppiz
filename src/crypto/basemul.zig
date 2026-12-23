@@ -2,41 +2,34 @@
 //!
 //! The scalar is a signing nonce or key, so nothing here branches on it or
 //! indexes memory by it: a table row is read in full and the wanted entries
-//! kept by masks.
+//! kept by masks, or by a permutation of registers.
 //!
-//! The scalar's 51 signed base-32 digits split into even and odd ones. Row i
-//! of the table holds 1..16 times 2^(10i)B and serves both digits i of a
-//! pair, so one pass over 26 rows of 1.5 KiB gives two sums, and
-//! [s]B = even + 32 * odd. That is 51 additions and 5 doublings, against 64
-//! and 252 in std.
-//!
-//! With AVX-512 IFMA both sums advance at once, four coordinates each, in the
-//! eight lanes of one vector. `kernel.zig` says how such a copy comes about.
+//! An odd scalar has 52 digits d = -31, -29 .. 31 in base 32, none of them
+//! zero; an even one is made odd by adding the order of B. Row i of the table
+//! holds 1, 3 .. 31 times 2^(10i)B and serves the digits 2i and 2i+1, so
+//! 26 rows and 5 doublings do: [s]B = even + 32 * odd. That is 51 additions,
+//! against 64 additions and 252 doublings in std.
 //!
 //! A field element is five 51-bit limbs. `mul` and `sq` accept limbs below
 //! 2^54 and return *tight* limbs, below 2^51 + 2^13; `add` and `sub` do not
 //! carry, so at most two of them sit between multiplications. Those bounds
 //! rule out overflow, so the kernels skip the runtime checks outside Debug,
-//! where the test suite keeps them.
+//! where the test suite keeps them. `lanes.zig` has the eight-lane route.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const invert = @import("invert.zig").invert;
 const scalar = @import("scalar.zig");
+const lanes = @import("lanes.zig");
 
 const checked = builtin.mode == .debug;
-/// Whether this copy of the file uses the eight-lane route. The self-hosted
-/// backend cannot assemble it.
-pub const lanes = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm and
-    builtin.cpu.hasAll(.x86, &.{ .avx512f, .avx512dq, .avx512ifma });
 
 // ---------------------------------------------------------------------------
 // Field
 // ---------------------------------------------------------------------------
 
-const Fe = [5]u64;
-const mask51: u64 = (1 << 51) - 1;
-const one: Fe = .{ 1, 0, 0, 0, 0 };
+pub const Fe = [5]u64;
+pub const mask51: u64 = (1 << 51) - 1;
 
 inline fn add(a: Fe, b: Fe) Fe {
     @setRuntimeSafety(checked);
@@ -78,7 +71,7 @@ inline fn carry(columns: [5]u128) Fe {
     return r;
 }
 
-inline fn mul(a: Fe, b: Fe) Fe {
+pub inline fn mul(a: Fe, b: Fe) Fe {
     @setRuntimeSafety(checked);
     const b1 = 19 * b[1];
     const b2 = 19 * b[2];
@@ -111,7 +104,7 @@ inline fn sq(a: Fe) Fe {
 }
 
 /// The encoding below p, as little-endian words, without a branch.
-inline fn pack(a: Fe) [4]u64 {
+pub inline fn pack(a: Fe) [4]u64 {
     @setRuntimeSafety(checked);
     var l = a;
     inline for (0..2) |_| {
@@ -139,7 +132,7 @@ inline fn pack(a: Fe) [4]u64 {
     };
 }
 
-inline fn unpack(w: [4]u64) Fe {
+pub inline fn unpack(w: [4]u64) Fe {
     return .{
         w[0] & mask51,
         (w[0] >> 51 | w[1] << 13) & mask51,
@@ -153,35 +146,21 @@ inline fn unpack(w: [4]u64) Fe {
 // Table and digits
 // ---------------------------------------------------------------------------
 
-const window = 5;
+pub const window = 5;
 pub const half = 1 << (window - 1);
 pub const rows = 26;
 
-/// An affine point as y-x, y+x and 2dxy, four words each. The order of the
-/// words is what spares the vector route shuffles.
-pub const Entry = [12]u64;
-pub const Table = [rows][half]Entry;
-const at_minus = [4]u8{ 0, 4, 8, 10 };
-const at_plus = [4]u8{ 1, 5, 9, 11 };
-const at_t2d = [4]u8{ 3, 7, 2, 6 };
+/// Entry j of a row is (2j+1) 2^(10i) B as y-x, y+x and 2dxy, four words each.
+/// A row is stored by word: element [w][j] is word w of entry j.
+pub const Row = [12][half]u64;
+pub const Table = [rows]Row;
 
-pub fn entry(minus: [4]u64, plus: [4]u64, t2d: [4]u64) Entry {
-    var e: Entry = undefined;
-    for (minus, at_minus) |word, at| e[at] = word;
-    for (plus, at_plus) |word, at| e[at] = word;
-    for (t2d, at_t2d) |word, at| e[at] = word;
-    return e;
-}
-
-/// The digits of `s`, each biased by +16 out of -16..15; digit 51 is always
-/// zero. Needs s < 2^253: with the bias it stays below 2^255, 51 digits.
-inline fn digits(s: u256) [2 * rows]u8 {
-    const bias: u256 = comptime bias: {
-        var all: u256 = 0;
-        for (0..2 * rows - 1) |i| all += half << (window * i);
-        break :bias all;
-    };
-    const w = scalar.limbs(s +% bias);
+/// `s` in base 32 with digits 2b - 31, as the numbers b < 32. The digits stand
+/// for 2 * (the sum of b 32^i) - (2^260 - 1), so for an odd k below 2^254 they
+/// are those of (k + 2^260 - 1) / 2 = (k >> 1) + 2^259. Needs s < 2^253.
+pub inline fn digits(s: u256) [2 * rows]u8 {
+    const even = scalar.barrier((@as(u64, @truncate(s)) & 1) -% 1);
+    const w = scalar.limbs((s +% scalar.orderIf(even)) >> 1);
     var out: [2 * rows]u8 = undefined;
     inline for (out[0 .. 2 * rows - 1], 0..) |*digit, i| {
         const low = window * i / 64;
@@ -198,42 +177,35 @@ inline fn digits(s: u256) [2 * rows]u8 {
 // ---------------------------------------------------------------------------
 
 /// Extended coordinates: x = X/Z, y = Y/Z, xy = T/Z.
-const Point = struct { x: Fe, y: Fe, z: Fe, t: Fe };
+pub const Point = struct { x: Fe, y: Fe, z: Fe, t: Fe };
 
 const Affine = struct { minus: Fe, plus: Fe, t2d: Fe };
 
-/// The entry for a biased digit. A negative digit swaps the first two fields
-/// and negates the third; a zero digit gives the identity.
-inline fn select(row: *const [half]Entry, biased: u8) Affine {
+/// The entry for a digit. A negative one swaps the first two fields and
+/// negates the third.
+inline fn select(row: *const Row, b: u8) Affine {
     @setRuntimeSafety(checked);
-    const negative = (@as(u64, biased) ^ half) >> (window - 1);
-    const flip = scalar.barrier(0 -% negative);
-    const magnitude = ((@as(u64, biased) -% half) ^ flip) +% negative;
-
-    const Third = @Vector(4, u64);
-    var kept: [3]Third = @splat(@splat(0));
-    for (row, 1..) |*e, multiple| {
-        // All ones when the numbers match: only then does 0 - 1 borrow.
-        const mask: Third = @splat(scalar.barrier(0 -% (((magnitude ^ multiple) -% 1) >> 63)));
-        inline for (&kept, 0..) |*k, i| k.* |= mask & @as(Third, e[4 * i ..][0..4].*);
+    const flip = scalar.barrier((@as(u64, b) >> (window - 1)) -% 1); // all ones for b < 16
+    const wanted = (b ^ flip) & (half - 1);
+    // Vector comparisons and masks: there is nothing to branch on.
+    const numbers = std.simd.iota(u32, half);
+    const same = numbers == @as(@Vector(half, u32), @splat(@intCast(wanted)));
+    const ones: @Vector(half, i32) = @splat(-1);
+    const keep: @Vector(half, i64) = @select(i32, same, ones, ~ones);
+    var words: [12]u64 = undefined;
+    inline for (&words, row) |*word, *entries| {
+        const all: @Vector(half, u64) = entries.*;
+        word.* = @reduce(.Or, all & @as(@Vector(half, u64), @bitCast(keep)));
     }
-    const e: Entry = @bitCast(kept);
-    var minus: [4]u64 = undefined;
-    var plus: [4]u64 = undefined;
-    var t2d: [4]u64 = undefined;
     inline for (0..4) |i| {
-        const crossed = (e[at_minus[i]] ^ e[at_plus[i]]) & flip;
-        minus[i] = e[at_minus[i]] ^ crossed;
-        plus[i] = e[at_plus[i]] ^ crossed;
-        t2d[i] = e[at_t2d[i]];
+        const crossed = (words[i] ^ words[4 + i]) & flip;
+        words[i] ^= crossed;
+        words[4 + i] ^= crossed;
     }
-    const none = (magnitude -% 1) >> 63;
-    minus[0] |= none;
-    plus[0] |= none;
-    var t = unpack(t2d);
-    const negated = sub(@splat(0), t);
-    inline for (&t, negated) |*limb, other| limb.* ^= (limb.* ^ other) & flip;
-    return .{ .minus = unpack(minus), .plus = unpack(plus), .t2d = t };
+    var t2d = unpack(words[8..12].*);
+    const negated = sub(@splat(0), t2d);
+    inline for (&t2d, negated) |*limb, other| limb.* ^= (limb.* ^ other) & flip;
+    return .{ .minus = unpack(words[0..4].*), .plus = unpack(words[4..8].*), .t2d = t2d };
 }
 
 inline fn finish(e: Fe, f: Fe, g: Fe, h: Fe) Point {
@@ -262,263 +234,12 @@ fn multiply(table: *const Table, s: u256) Point {
     const digit = digits(s);
     const q = select(&table[0], digit[1]);
     // The affine point itself, with Z = 4.
-    const e = sub(q.plus, q.minus);
-    const h = add(q.plus, q.minus);
     const two: Fe = .{ 2, 0, 0, 0, 0 };
-    var p = finish(e, two, two, h);
-    for (table[1 .. rows - 1], 1..) |*row, i| p = addAffine(&p, select(row, digit[2 * i + 1]));
+    var p = finish(sub(q.plus, q.minus), two, two, add(q.plus, q.minus));
+    for (table[1..], 1..) |*row, i| p = addAffine(&p, select(row, digit[2 * i + 1]));
     for (0..window) |_| p = double(&p);
     for (table, 0..) |*row, i| p = addAffine(&p, select(row, digit[2 * i]));
     return p;
-}
-
-// ---------------------------------------------------------------------------
-// Eight lanes: four coordinates of two points
-// ---------------------------------------------------------------------------
-
-/// The even digits' sum lives in lanes 0..3, the odd digits' in lanes 4..7.
-const V = @Vector(8, u64);
-/// Limb i of every lane in element i. A factor has limbs below 2^52, all the
-/// multiplier reads. A *raw* product has limbs below 267 * 2^52 < 2^60.1.
-const Wide = [5]V;
-
-inline fn splat(x: u64) V {
-    return @splat(x);
-}
-
-inline fn shuffle(v: V, comptime order: [4]i32) V {
-    const both = order ++ [4]i32{ order[0] + 4, order[1] + 4, order[2] + 4, order[3] + 4 };
-    return @shuffle(u64, v, undefined, both);
-}
-
-inline fn maddLow(acc: V, x: V, y: V) V {
-    return asm ("vpmadd52luq %[y], %[x], %[out]"
-        : [out] "=v" (-> V),
-        : [_] "0" (acc),
-          [x] "v" (x),
-          [y] "v" (y),
-    );
-}
-
-inline fn maddHigh(acc: V, x: V, y: V) V {
-    return asm ("vpmadd52huq %[y], %[x], %[out]"
-        : [out] "=v" (-> V),
-        : [_] "0" (acc),
-          [x] "v" (x),
-          [y] "v" (y),
-    );
-}
-
-/// a * b before any carry. A 104-bit product splits at bit 52, one above the
-/// limb size, so high halves count double in the next column.
-inline fn mulRaw(a: Wide, b: Wide) Wide {
-    @setEvalBranchQuota(100_000);
-    var column: [10]V = @splat(splat(0));
-    inline for (a, 0..) |x, i| inline for (b, 0..) |y, j| {
-        column[i + j + 1] = maddHigh(column[i + j + 1], x, y);
-    };
-    inline for (column[1..]) |*c| c.* +%= c.*;
-    inline for (a, 0..) |x, i| inline for (b, 0..) |y, j| {
-        column[i + j] = maddLow(column[i + j], x, y);
-    };
-    var r: Wide = undefined;
-    // 19 = 16 + 2 + 1. The 64-bit vector multiply is slow on Intel.
-    inline for (&r, column[0..5], column[5..]) |*out, low, high|
-        out.* = low +% high +% (high +% high) +% (high << @splat(4));
-    return r;
-}
-
-/// One carry out of every limb at once: limbs below 2^63 become limbs below
-/// 2^51 + 19 * 2^12, a factor again.
-inline fn carryWide(a: Wide) Wide {
-    var r: Wide = undefined;
-    inline for (&r, a) |*limb, x| limb.* = x & splat(mask51);
-    inline for (1..5) |i| r[i] +%= a[i - 1] >> @splat(51);
-    r[0] = maddLow(r[0], a[4] >> @splat(51), splat(19));
-    return r;
-}
-
-/// a + b, a - b or a per lane, as `signs` says. A difference adds 1024p, more
-/// than any raw `b`; two of them on top of 2^62 stay below 2^63.
-inline fn addSub(a: Wide, b: Wide, comptime signs: [4]i32) Wide {
-    const s = comptime signs ++ signs;
-    var r: Wide = undefined;
-    inline for (&r, a, b, 0..) |*out, x, y, i| {
-        const negated = splat(1024 * (if (i == 0) mask51 - 18 else mask51)) -% y;
-        const either = @shuffle(u64, y, negated, pick(s));
-        out.* = x +% only(either, .{ s[0] != 0, s[1] != 0, s[2] != 0, s[3] != 0 });
-    }
-    return r;
-}
-
-/// `v` with the unnamed lanes cleared.
-inline fn only(v: V, comptime wanted: [4]bool) V {
-    return @select(u64, @as(@Vector(8, bool), wanted ++ wanted), v, splat(0));
-}
-
-/// Lane j is lane j of the first operand, or of the second for a minus sign.
-fn pick(signs: [8]i32) [8]i32 {
-    var r: [8]i32 = undefined;
-    for (&r, signs, 0..) |*out, sign, j| out.* = if (sign < 0) ~@as(i32, j) else j;
-    return r;
-}
-
-inline fn permuteWide(a: Wide, comptime order: [4]i32) Wide {
-    var r: Wide = undefined;
-    inline for (&r, a) |*out, x| out.* = shuffle(x, order);
-    return r;
-}
-
-/// (X, Y, Z, T) raw plus (y-x, y+x, 2, 2dxy) or, for a point that is not
-/// affine, (Y-X, Y+X, 2Z, 2dT).
-inline fn addLanes(p: Wide, q: Wide) Wide {
-    // (Y-X, Y+X, Z, T) * q = (A, B, D, C)
-    const left = carryWide(addSub(
-        permuteWide(p, .{ 1, 1, 2, 3 }),
-        permuteWide(p, .{ 0, 0, 2, 3 }),
-        .{ -1, 1, 0, 0 },
-    ));
-    const abdc = mulRaw(left, q);
-    // (E, H, F, G) = (B-A, B+A, D-C, D+C)
-    return finishLanes(carryWide(addSub(
-        permuteWide(abdc, .{ 1, 1, 2, 2 }),
-        permuteWide(abdc, .{ 0, 0, 3, 3 }),
-        .{ -1, 1, -1, 1 },
-    )));
-}
-
-/// (E, H, F, G) to (EF, GH, FG, EH).
-inline fn finishLanes(ehfg: Wide) Wide {
-    return mulRaw(permuteWide(ehfg, .{ 0, 3, 2, 0 }), permuteWide(ehfg, .{ 2, 1, 3, 1 }));
-}
-
-/// Twice (X, Y, Z, anything), raw.
-inline fn doubleLanes(p: Wide) Wide {
-    // (X, Y, Z, X+Y) squared = (XX, YY, ZZ, S)
-    const tight = carryWide(addSub(
-        permuteWide(p, .{ 0, 1, 2, 0 }),
-        permuteWide(p, .{ 0, 1, 2, 1 }),
-        .{ 0, 0, 0, 1 },
-    ));
-    const squares = mulRaw(tight, tight);
-    // E = S-XX-YY, H = XX+YY, F = 2ZZ+XX-YY, G = YY-XX
-    var ehfg: Wide = undefined;
-    inline for (&ehfg, squares) |*out, x| out.* =
-        only(shuffle(x, .{ 3, 3, 2, 2 }), .{ true, false, true, false }) +%
-        only(x, .{ false, false, true, false });
-    ehfg = addSub(ehfg, permuteWide(squares, .{ 0, 0, 0, 0 }), .{ -1, 1, 1, -1 });
-    ehfg = addSub(ehfg, permuteWide(squares, .{ 1, 1, 1, 1 }), .{ -1, 1, -1, 1 });
-    return finishLanes(carryWide(ehfg));
-}
-
-/// For each of the row's 24 vectors, the multiple every word belongs to.
-const labels: [24]V = labels: {
-    var r: [24][8]u64 = undefined;
-    for (0..24 * 8) |i| r[i / 8][i % 8] = i / 12 + 1;
-    var v: [24]V = undefined;
-    for (&v, r) |*out, x| out.* = x;
-    break :labels v;
-};
-
-/// Reads the row once and returns the entries for two biased digits: even in
-/// lanes 0..3, odd in lanes 4..7, as limbs of (y-x, y+x, 2, 2dxy).
-inline fn selectLanes(row: *align(64) const [half]Entry, even: u8, odd: u8) Wide {
-    var found: [2][3]V = @splat(@splat(splat(0)));
-    const digit = [2]u64{ even, odd };
-    var wanted: [2]V = undefined;
-    var negative: [2]u64 = undefined;
-    inline for (0..2) |i| {
-        negative[i] = (digit[i] ^ half) >> (window - 1);
-        wanted[i] = splat(((digit[i] -% half) ^ (0 -% negative[i])) +% negative[i]);
-    }
-    const vectors: *const [24]V = @ptrCast(row);
-    inline for (vectors, labels, 0..) |*vector, label, i| {
-        // Loaded whole into a register, whatever the digits are.
-        const v = asm volatile ("vmovdqa64 (%[in]), %[out]"
-            : [out] "=v" (-> V),
-            : [in] "r" (vector),
-        );
-        inline for (0..2) |k|
-            found[k][i % 3] = @select(u64, label == wanted[k], v, found[k][i % 3]);
-    }
-    // An odd multiple sits in words 0..11 of the three vectors, an even one in
-    // words 12..23. The place it is not in holds zeros.
-    var low: [2]V = undefined; // words 0..7: minus, plus, t2d[2], t2d[0], ...
-    var high: [2]V = undefined; // words 8..11, then rubbish
-    inline for (0..2) |k| {
-        const f = found[k];
-        low[k] = f[0] | @shuffle(u64, f[1], f[2], [8]i32{ 4, 5, 6, 7, -1, -2, -3, -4 });
-        high[k] = f[1] | @shuffle(u64, f[2], undefined, [8]i32{ 4, 5, 6, 7, 0, 1, 2, 3 });
-    }
-    // Word i of every coordinate; lane 2 is cleared or set below.
-    var w: [4]V = undefined;
-    w[0] = @shuffle(u64, low[0], low[1], [8]i32{ 0, 1, 2, 3, -1, -2, -3, -4 });
-    w[1] = @shuffle(u64, low[0], low[1], [8]i32{ 4, 5, 6, 7, -5, -6, -7, -8 });
-    const top = @shuffle(u64, high[0], high[1], [8]i32{ 0, 1, 2, 3, -1, -2, -3, -4 });
-    w[2] = @shuffle(u64, top, w[0], [8]i32{ 0, 1, 2, -3, 4, 5, 6, -7 });
-    w[3] = @shuffle(u64, top, w[1], [8]i32{ 2, 3, 2, -3, 6, 7, 6, -7 });
-    // A negative digit swaps lanes 0 and 1.
-    const swap = V{ 1, 1, 0, 0, 0, 0, 0, 0 } * splat(negative[0]) |
-        V{ 0, 0, 0, 0, 1, 1, 0, 0 } * splat(negative[1]);
-    const order = V{ 0, 1, 2, 3, 4, 5, 6, 7 } ^ swap;
-    inline for (&w) |*x| x.* = asm ("vpermq %[v], %[order], %[out]"
-        : [out] "=v" (-> V),
-        : [order] "v" (order),
-          [v] "v" (x.*),
-    );
-    // A zero digit found nothing: y-x = y+x = 1.
-    const none = @select(u64, V{ 0, 0, 0, 0, 1, 1, 1, 1 } == splat(0), wanted[0], wanted[1]) ==
-        splat(0);
-    w[0] |= @select(u64, none, V{ 1, 1, 0, 0, 1, 1, 0, 0 }, splat(0));
-
-    const keep = V{ mask51, mask51, 0, mask51, mask51, mask51, 0, mask51 };
-    var q = Wide{
-        w[0] & keep,
-        (w[0] >> @splat(51) | w[1] << @splat(13)) & keep,
-        (w[1] >> @splat(38) | w[2] << @splat(26)) & keep,
-        (w[2] >> @splat(25) | w[3] << @splat(39)) & keep,
-        (w[3] >> @splat(12)) & keep,
-    };
-    q[0] |= V{ 0, 0, 2, 0, 0, 0, 2, 0 };
-    // And negates lane 3.
-    const minus = @shuffle(u64, swap, undefined, [8]i32{ 2, 2, 2, 0, 6, 6, 6, 4 }) != splat(0);
-    inline for (&q, 0..) |*limb, i| {
-        const twice_p = splat(2 * (if (i == 0) mask51 - 18 else mask51));
-        limb.* = @select(u64, minus, twice_p -% limb.*, limb.*);
-    }
-    return q;
-}
-
-fn multiplyLanes(table: *align(64) const Table, s: u256) Point {
-    const digit = digits(s);
-    var p: Wide = @splat(splat(0));
-    p[0] = .{ 0, 1, 1, 0, 0, 1, 1, 0 };
-    for (table, 0..) |*row, i|
-        p = addLanes(p, selectLanes(@alignCast(row), digit[2 * i], digit[2 * i + 1]));
-    // even + 32 * odd, with the odd sum as (Y-X, Y+X, 2Z, 2dT).
-    var o = p;
-    for (0..window) |_| o = doubleLanes(o);
-    const d2 = std.crypto.ecc.Edwards25519.Fe.edwards25519d2.limbs;
-    var factor: Wide = undefined;
-    inline for (&factor, d2, 0..) |*limb, d, i| {
-        const unit: u64 = @intFromBool(i == 0);
-        limb.* = .{ unit, unit, 2 * unit, d, unit, unit, 2 * unit, d };
-    }
-    var odd = carryWide(addSub(
-        permuteWide(o, .{ 1, 1, 2, 3 }),
-        permuteWide(o, .{ 0, 0, 2, 3 }),
-        .{ -1, 1, 0, 0 },
-    ));
-    odd = carryWide(mulRaw(odd, factor));
-    inline for (&odd) |*limb|
-        limb.* = @shuffle(u64, limb.*, undefined, [8]i32{ 4, 5, 6, 7, 4, 5, 6, 7 });
-    const all = carryWide(addLanes(p, odd));
-    var r: Point = undefined;
-    inline for (.{ &r.x, &r.y, &r.z, &r.t }, 0..) |coordinate, lane|
-        inline for (coordinate, all) |*limb, v| {
-            limb.* = v[lane];
-        };
-    return r;
 }
 
 // ---------------------------------------------------------------------------
@@ -536,21 +257,33 @@ pub fn encodeMultiples(table: *align(64) const Table, scalars: []const u256, out
     @setRuntimeSafety(checked);
     var points: [batch]Point = undefined;
     var before: [batch]Fe = undefined;
-    var product = one;
-    for (scalars, points[0..scalars.len], before[0..scalars.len]) |s, *p, *partial| {
-        p.* = if (lanes) multiplyLanes(table, s) else multiply(table, s);
+    if (lanes.compiled) {
+        lanes.multiplyAll(table, scalars, points[0..scalars.len]);
+    } else {
+        for (scalars, points[0..scalars.len]) |s, *p| p.* = multiply(table, s);
+    }
+    if (scalars.len == 0) return;
+    // before[i] is the product of every Z ahead of point i.
+    var product = points[0].z;
+    for (points[1..scalars.len], before[1..scalars.len]) |*p, *partial| {
         partial.* = product;
         product = mul(product, p.z);
     }
     var inverse = unpack(invert(pack(product)));
-    var i = scalars.len;
-    while (i > 0) {
-        i -= 1;
-        const p = &points[i];
-        const z = mul(inverse, before[i]);
-        inverse = mul(inverse, p.z);
-        var y = pack(mul(p.y, z));
-        y[3] |= pack(mul(p.x, z))[0] << 63;
-        for (y, 0..) |word, j| std.mem.writeInt(u64, out[i][8 * j ..][0..8], word, .little);
+    var i = scalars.len - 1;
+    while (i > 0) : (i -= 1) {
+        out[i] = encode(&points[i], mul(inverse, before[i]));
+        inverse = mul(inverse, points[i].z);
     }
+    out[0] = encode(&points[0], inverse);
+}
+
+/// `p` as y and the parity of x, given 1/Z.
+fn encode(p: *const Point, z: Fe) [32]u8 {
+    @setRuntimeSafety(checked);
+    var y = pack(mul(p.y, z));
+    y[3] |= pack(mul(p.x, z))[0] << 63;
+    var out: [32]u8 = undefined;
+    for (y, 0..) |word, j| std.mem.writeInt(u64, out[8 * j ..][0..8], word, .little);
+    return out;
 }

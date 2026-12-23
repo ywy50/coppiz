@@ -19,22 +19,21 @@ const Ed25519 = std.crypto.sign.Ed25519;
 const Curve = std.crypto.ecc.Edwards25519;
 const Sha512 = std.crypto.hash.sha2.Sha512;
 
-/// 1..16 times 2^(10i)B in row i. 39 KiB, computed with std's arithmetic.
+/// 1, 3 .. 31 times 2^(10i)B in row i. 39 KiB, computed with std's arithmetic.
 const table: basemul.Table align(64) = table: {
     @setEvalBranchQuota(100_000_000);
     var out: basemul.Table = undefined;
     var step = Curve.basePoint;
     for (&out) |*row| {
+        const twice = step.dbl();
         var points: [basemul.half]Curve = undefined;
         var before: [basemul.half]Curve.Fe = undefined;
         var product = Curve.Fe.one;
         for (&points, &before, 0..) |*point, *partial, i| {
-            point.* = if (i == 0) step else points[i - 1].add(step);
+            point.* = if (i == 0) step else points[i - 1].add(twice);
             partial.* = product;
             product = product.mul(point.z);
         }
-        step = points[basemul.half - 1];
-        for (0..6) |_| step = step.dbl();
         // One inversion serves the whole row.
         var inverse = product.invert();
         var i: usize = basemul.half;
@@ -45,8 +44,10 @@ const table: basemul.Table align(64) = table: {
             const x = points[i].x.mul(z);
             const y = points[i].y.mul(z);
             const t2d = x.mul(y).mul(Curve.Fe.edwards25519d2);
-            row[i] = basemul.entry(words(y.sub(x)), words(y.add(x)), words(t2d));
+            for (words(y.sub(x)) ++ words(y.add(x)) ++ words(t2d), row) |word, *entries|
+                entries[i] = word;
         }
+        for (0..2 * basemul.window) |_| step = step.dbl();
     }
     break :table out;
 };

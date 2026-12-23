@@ -27,6 +27,12 @@ inline fn number(w: [4]u64) u256 {
     return w[0] | @as(u256, w[1]) << 64 | @as(u256, w[2]) << 128 | @as(u256, w[3]) << 192;
 }
 
+/// L if `mask` is all ones, 0 if it is 0.
+pub inline fn orderIf(mask: u64) u256 {
+    const w = comptime limbs(order);
+    return number(.{ w[0] & mask, w[1] & mask, 0, w[3] & mask });
+}
+
 inline fn product(comptime n: usize, comptime m: usize, a: [n]u64, b: [m]u64) [n + m]u64 {
     var r: [n + m]u64 = @splat(0);
     inline for (a, 0..) |x, i| {
@@ -63,13 +69,7 @@ pub inline fn reduce(x: [8]u64) u256 {
     const q: u64 = @truncate(v >> 252);
     const qc = product(1, 2, .{q}, c);
     const r = (v & low252) -% number(qc ++ [1]u64{0});
-    const borrowed = barrier(0 -% @as(u64, @truncate(r >> 255)));
-    return r +% number(.{
-        limbs(order)[0] & borrowed,
-        limbs(order)[1] & borrowed,
-        0,
-        limbs(order)[3] & borrowed,
-    });
+    return r +% orderIf(barrier(0 -% @as(u64, @truncate(r >> 255))));
 }
 
 /// (a * b + d) mod L for a and d below 2^255 and any b.

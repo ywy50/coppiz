@@ -121,7 +121,9 @@ fn addKernels(
     inline for (.{ "kernel_bmi2", "kernel_ifma" }, .{ bmi2, ifma }) |name, extra| {
         var query: std.Target.Query = .fromTarget(&target.result);
         query.cpu_features_add.addFeatureSet(extra);
-        for ([_][]const u8{ "basemul.zig", "invert.zig", "scalar.zig", "sha512.zig" }) |file| {
+        for ([_][]const u8{
+            "basemul.zig", "invert.zig", "lanes.zig", "scalar.zig", "sha512.zig",
+        }) |file| {
             const source = b.path(b.pathJoin(&.{ "src/crypto", file }));
             _ = files.addCopyFile(source, b.pathJoin(&.{ name, file }));
         }
