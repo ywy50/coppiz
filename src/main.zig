@@ -807,10 +807,13 @@ const PrefixReader = struct {
 
     // Replay from read-only files. Store.open would contend for LOCK and
     // its torn-tail recovery must never run against a live writer.
+    // A prefix of one segment stays in `kept`, so that printing it needs no
+    // second read. More than one would be more than one segment of memory.
     fn replay(
         self: PrefixReader,
         boundary: Boundary,
         control: ?*const coppiz.chain.FoldState,
+        kept: *?[]u8,
     ) !coppiz.chain.FoldState {
         var fold = try coppiz.chain.FoldState.init(self.allocator, control == null, boundary.id);
         errdefer fold.deinit();
@@ -820,9 +823,10 @@ const PrefixReader = struct {
             if (part.ordinal <= previous) return error.BadPrefix;
             previous = part.ordinal;
             const bytes = try part.read(self.allocator, self.io, self.dir, boundary.id);
-            defer self.allocator.free(bytes);
+            defer if (kept.* == null) self.allocator.free(bytes);
             if (control) |cluster| {
                 try fold.replayData(cluster, Part.records(bytes), .prefix);
+                if (boundary.parts.len == 1) kept.* = bytes;
                 continue;
             }
             var records = Part.records(bytes);
@@ -840,12 +844,13 @@ const PrefixReader = struct {
     }
 
     // The final fold determines which entries have been removed. Check
-    // each immutable byte range again before emitting its framed history.
+    // each byte range read again before emitting its framed history.
     fn emit(
         self: PrefixReader,
         boundary: Boundary,
         fold: *const coppiz.chain.FoldState,
         out: *std.Io.Writer,
+        kept: ?[]const u8,
     ) !void {
         var frames = Records{
             .writer = out,
@@ -854,8 +859,9 @@ const PrefixReader = struct {
             .remaining = std.math.maxInt(u64),
         };
         for (boundary.parts) |part| {
-            const bytes = try part.read(self.allocator, self.io, self.dir, boundary.id);
-            defer self.allocator.free(bytes);
+            const bytes = kept orelse
+                try part.read(self.allocator, self.io, self.dir, boundary.id);
+            defer if (kept == null) self.allocator.free(bytes);
             var records = Part.records(bytes);
             while (records.len != 0) {
                 const rec = try Part.decode(records);
@@ -889,7 +895,9 @@ fn cmdVerifyPrefix(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8)
         .dir = try std.Io.Dir.cwd().openDir(io, dir, .{}),
     };
     defer reader.dir.close(io);
-    var control = try reader.replay(token.control, null);
+    var kept: ?[]u8 = null;
+    defer if (kept) |bytes| gpa.free(bytes);
+    var control = try reader.replay(token.control, null, &kept);
     defer control.deinit();
     if (control.members.items.len != 1 or control.epoch == null) return error.BadPrefix;
     const meta = control.journals.get(token.data.id) orelse return error.UnknownJournal;
@@ -913,11 +921,11 @@ fn cmdVerifyPrefix(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8)
         const end = fold.head orelse slot.Position{ .epoch = 0, .seq = 0 };
         if (end.order(token.through) != .eq) return error.BadPrefix;
     } else {
-        var data = try reader.replay(token.data, &control);
+        var data = try reader.replay(token.data, &control, &kept);
         defer data.deinit();
         const end = data.head orelse slot.Position{ .epoch = 0, .seq = 0 };
         if (end.order(token.through) != .eq) return error.BadPrefix;
-        try reader.emit(token.data, &data, &out.interface);
+        try reader.emit(token.data, &data, &out.interface, kept);
     }
     try out.interface.writeInt(u32, 0, .big);
     try out.interface.print("VERIFIED {f}\n", .{token.through});
