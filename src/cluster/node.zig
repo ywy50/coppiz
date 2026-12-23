@@ -27,7 +27,6 @@ const std = @import("std");
 const crypto = std.crypto;
 const journal = @import("../journal/journal.zig");
 const chain = @import("../journal/chain.zig");
-const expiry = @import("../journal/expiry.zig");
 const entry = @import("../journal/entry.zig");
 const slot = @import("../journal/slot.zig");
 const segment = @import("../journal/segment.zig");
@@ -1759,7 +1758,11 @@ pub const ClusterNode = struct {
                     true;
                 if (!dirty) continue;
                 try self.last_scan_head.put(self.allocator, jid, head);
-                emit = removableReaches(fold, now, pending_cap);
+                const removed =
+                    self.node.checkpointRemovalSet(jid, head, @intCast(now)) catch continue;
+                const pending = removableBytes(removed, fold);
+                self.allocator.free(removed);
+                emit = pending >= pending_cap;
             }
             if (!emit) continue;
 
@@ -1787,33 +1790,17 @@ pub const ClusterNode = struct {
         }
     }
 
-    /// Whether a checkpoint at the head, stamped `now`, would reclaim at
-    /// least `cap` payload bytes (PRD 0002 `checkpoint.pending_bytes`). The
-    /// rule is `expiry.removalSet`'s with nothing skipped, applied to the
-    /// entries in place and only until the answer is known: building the set
-    /// copies every entry of the journal, on each tick that saw new data.
-    fn removableReaches(fold: *const chain.FoldState, now: u64, cap: u64) bool {
+    /// The payload bytes a removal set would reclaim (PRD 0002
+    /// `checkpoint.pending_bytes`).
+    fn removableBytes(
+        removed: []const entry.Id,
+        fold: *const chain.FoldState,
+    ) u64 {
         var total: u64 = 0;
-        if (total >= cap) return true;
-        if (!expiry.canRemoveAnything(
-            &fold.settings,
-            fold.may_expire_delete,
-            fold.may_remove_stale,
-        )) return false;
-        const cleanup = fold.settings.getEnum(schema.keyIndex("stale.cleanup").?);
-        const stale_goes = std.mem.eql(u8, cleanup, "delete");
-        var it = fold.entries.valueIterator();
-        while (it.next()) |info| {
-            const past = info.expires_at_ms != null and info.expires_at_ms.? <= now;
-            const goes = switch (info.ttl_action) {
-                .delete => past or (stale_goes and info.stale_marked),
-                .mark_stale => stale_goes and (past or info.stale_marked),
-            };
-            if (!goes) continue;
-            total +|= info.payload_len;
-            if (total >= cap) return true;
+        for (removed) |id| {
+            if (fold.entries.get(id)) |info| total +|= info.payload_len;
         }
-        return false;
+        return total;
     }
 
     /// The connection to sync from: any connected member (the admitter
@@ -1938,17 +1925,17 @@ pub const ClusterNode = struct {
     /// at 1 again (`chain.checkChainContinuity`). So the record after a gap is
     /// the first one of a later epoch.
     fn seek(self: *ClusterNode, journal_id: [16]u8, from: slot.Position) ?slot.Position {
-        const jd = self.node.store.journals.get(journal_id) orelse return from;
-        if (jd.index.get(from) != null) return from;
+        const st = self.node.store;
+        if (st.holds(journal_id, from)) return from;
         const head = self.headFor(journal_id);
         if (slot.Position.order(from, head) == .gt) {
             return if (self.tails.contains(journal_id)) null else from;
         }
         var at: slot.Position = .{ .epoch = from.epoch, .seq = 1 };
-        if (from.seq == 0 and jd.index.get(at) != null) return at;
+        if (from.seq == 0 and st.holds(journal_id, at)) return at;
         while (at.epoch < head.epoch) {
             at.epoch += 1;
-            if (jd.index.get(at) != null) return at;
+            if (st.holds(journal_id, at)) return at;
         }
         return from;
     }
@@ -8711,54 +8698,6 @@ test "a page that is sought is the page a full scan finds" {
         const end: slot.Position = .{ .epoch = 0, .seq = 0 };
         try std.testing.expectEqual(if (last) end else more, read.read_page.next);
     };
-}
-
-test "the pending-bytes probe agrees with the removal set it no longer builds" {
-    var fold = try chain.FoldState.init(test_alloc, false, @splat(1));
-    defer fold.deinit();
-    const cleanup = schema.keyIndex("stale.cleanup").?;
-    var prng = std.Random.DefaultPrng.init(7);
-    const random = prng.random();
-    fold.head = .{ .epoch = 1, .seq = 64 };
-    for (1..65) |seq| try fold.entries.put(.{ .author = @splat(2), .author_seq = seq }, .{
-        .position = .{ .epoch = 1, .seq = seq },
-        .slot_ts_ms = seq,
-        .entry_hash = @splat(0),
-        .payload_len = random.uintLessThan(u32, 50),
-        .expires_at_ms = if (random.boolean()) random.uintLessThan(u64, 100) else null,
-        .ttl_action = if (random.boolean()) .delete else .mark_stale,
-        .stale_marked = random.boolean(),
-        .stale_position = null,
-        .removed = random.boolean(),
-    });
-    for ([_][]const u8{ "delete", "keep" }) |mode| {
-        const value = schema.enumValue(cleanup, mode) orelse continue;
-        try fold.settings.set(cleanup, .{ .enum_value = value });
-        for ([_][2]bool{ .{ false, false }, .{ false, true }, .{ true, true } }) |may| {
-            fold.may_expire_delete, fold.may_remove_stale = may;
-            for (0..101) |now| {
-                var want: u64 = 0;
-                if (expiry.canRemoveAnything(&fold.settings, may[0], may[1])) {
-                    const all = try fold.expiryCandidates(test_alloc);
-                    defer test_alloc.free(all);
-                    const set = try expiry.removalSet(
-                        test_alloc,
-                        all,
-                        fold.head.?,
-                        now,
-                        &fold.settings,
-                        false,
-                    );
-                    defer test_alloc.free(set);
-                    for (set) |se| want += fold.entries.get(se.id).?.payload_len;
-                }
-                for ([_]u64{ 0, 1, want, want + 1, 1 << 40 }) |cap| try std.testing.expectEqual(
-                    want >= cap,
-                    ClusterNode.removableReaches(&fold, now, cap),
-                );
-            }
-        }
-    }
 }
 
 test "the mailbox keeps every poster's order and puts a tick where it fell due" {
