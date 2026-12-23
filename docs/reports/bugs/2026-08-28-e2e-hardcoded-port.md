@@ -4,7 +4,7 @@
 
 - **What failed:** The test-suite header (`main.zig:1040-1043`) derives test ports from the test pid "so an aborted earlier run … or a parallel checkout cannot collide on fixed ports", and `testAddr` implements that - but the test "members and doctor reach a serving node over the wire" hardcodes `"127.0.0.1:17431"` instead of `testAddr(...)`.
 - **Impact:** A stale `serve` from an aborted run (the exact case the design exists for) or a concurrent checkout on the same machine binds 17431 → `tcpListen` fails → flaky test.
-- **Resolution:** Still open. Statically validated.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated.
 
 ## Status
 

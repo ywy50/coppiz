@@ -4,7 +4,7 @@
 
 - **What failed:** `zig build test` fails to compile the `src/root.zig` test root: `Hub.deinit` takes `(self, io)` but three test blocks call `hub.deinit()`.
 - **Impact:** The blocking CI gate is red; every unit test under `src/root.zig` (78 tests) is unreachable until fixed.
-- **Resolution:** Still open.
+- **Resolution:** Resolved, see *Status*. When first written: still open.
 
 ## Status
 

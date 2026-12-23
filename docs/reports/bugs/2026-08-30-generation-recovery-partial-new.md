@@ -74,7 +74,12 @@ which the loser re-truncates on its next divergence attempt - recoverable.
 
 ## Follow-up
 
-None.
+Comparing file counts closed this window and opened two others, found in
+December 2026. Both are fixed by looking at what the files hold instead
+([ADR 0014](../../adrs/0014-keep-the-generation-whose-records-reach-furthest.md)):
+
+- [a crash between two deletions of a compaction](2026-12-24-crash-during-compaction-deletes-the-complete-journal.md)
+- [a rewrite cut exactly behind a record](2026-12-24-rewrite-cut-behind-a-record-taken-for-complete.md)
 
 ## References
 

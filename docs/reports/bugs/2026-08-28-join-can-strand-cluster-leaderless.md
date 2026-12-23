@@ -4,7 +4,7 @@
 
 - **What failed:** `validateState` allows `leadership.mode = configured` with an empty `authorities` list when `member_count <= 1` (the n=1 exception), but `applyJoin` never re-validates the state against the new member count. After the second member joins, the folded state violates `EmptyAuthoritiesNeedsFallback` - and `election.leader` returns `null` under `fallback = stall`, so no epoch can ever open.
 - **Impact:** A cluster that was valid at n=1 silently becomes leaderless at n=2, and - because only the leader can author settings entries - unfixable once the founder is gone.
-- **Resolution:** Still open. Statically validated (medium confidence it is unintended).
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated (medium confidence it is unintended).
 
 ## Status
 

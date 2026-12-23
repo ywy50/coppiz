@@ -4,7 +4,7 @@
 
 - **What failed:** `checkAuthorSeq` accepts a byte-identical redelivery of an entry *below* the author's recorded `last_seq`, and `registerEntry` then unconditionally writes `authors.last_seq = en.author_seq` - lowering the high-water mark. With the floor lowered, a *different* entry at a seq between the lowered mark and the true last passes the seq check (which early-returns when `author_seq > last_seq`) without any dedup comparison and overwrites the original record.
 - **Impact:** The dedup promise in `checkAuthorSeq`'s docstring ("accepted only when it is a byte-identical redelivery") is weakened; a conflicting entry can replace an already-slotted record under a misbehaving/merged leader.
-- **Resolution:** Still open. Statically validated (low severity: trigger requires an adversarial author + slotting order).
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated (low severity: trigger requires an adversarial author + slotting order).
 
 ## Status
 

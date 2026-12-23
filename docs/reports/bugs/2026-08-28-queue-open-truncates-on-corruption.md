@@ -4,7 +4,7 @@
 
 - **What failed:** `Queue.open` breaks its record scan on *any* decode error and truncates the queue file. A single flipped byte in the middle of the file silently discards every later queued entry - acknowledged, fsynced writes - where the store refuses the identical situation as `Corrupt`.
 - **Impact:** Lost acknowledged appends under partial corruption; the queue's own doc comment ("torn tail = unacknowledged") is wrong for mid-file damage.
-- **Resolution:** Still open. Statically validated.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated.
 
 ## Status
 

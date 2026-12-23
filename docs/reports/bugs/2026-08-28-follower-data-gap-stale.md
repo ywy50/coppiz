@@ -4,7 +4,7 @@
 
 - **What failed:** The heartbeat gap-catchup requests a sync of the **control** journal only; data-journal heads are never exchanged. A dropped data broadcast makes every subsequent data record fail `BadPrevHash`, and the same-leader divergence is ignored as a "redelivery" - so the follower's data fold stays behind indefinitely.
 - **Impact:** Reads on that member silently omit entries forever (until a full partition + merge cycle happens to occur). There is no diagnostic.
-- **Resolution:** Still open. Statically validated.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated.
 
 ## Status
 

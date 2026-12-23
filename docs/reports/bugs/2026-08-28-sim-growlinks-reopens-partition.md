@@ -4,7 +4,7 @@
 
 - **What failed:** `World.growLinks` (called from `addMember`) fills the **entire** n×n link matrix with `true`, so every link that `partition` closed is silently reopened - while `partition_head`/`partition_sides` stay set.
 - **Impact:** The simulator's core state model contradicts its own contracts: after `partition` + `addMember`, the two sides can hear each other again and broadcasts cross the partition, so any scenario relying on isolation (message counting, `.lost` views, a stall side that must stay authority-less) sees a healed world.
-- **Resolution:** Still open. Reproduced dynamically.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Reproduced dynamically.
 
 ## Status
 

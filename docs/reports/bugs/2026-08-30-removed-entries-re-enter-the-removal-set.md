@@ -14,9 +14,10 @@
   payloads are already gone, and `checkpoint.pending_bytes` counts those
   reclaimed bytes as still pending. `FoldState.checkpoints` grows by 16
   bytes per emission and is never trimmed.
-- **Resolution:** open. The correct fix is small, but it changes behaviour
-  an e2e in `src/cluster/node.zig` currently depends on - see *Why it is
-  still open*.
+- **Resolution:** resolved. The section *Why it is still open* is the
+  state before the fix. The byte probe was left counting removed entries on
+  purpose, and that turned out to be a defect of its own:
+  [2026-12-24](2026-12-24-pending-bytes-counts-removed-entries.md).
 
 ## Status
 

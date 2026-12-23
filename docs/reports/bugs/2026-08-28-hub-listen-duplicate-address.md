@@ -4,7 +4,7 @@
 
 - **What failed:** `listen` uses `endpoints.put`, which *overwrites* an existing value. A second `listen` on the same address leaks the first endpoint and its key dupe, routes every dial to the newest endpoint, and leaves the first listener's accept loop blocked forever - while the comment claims "the map's first entry wins".
 - **Impact:** Test/simulator misconfiguration (two nodes on one address) silently misroutes connections and leaks memory; the first listener never accepts and never errors.
-- **Resolution:** Still open. Statically validated (std `put` semantics verified).
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated (std `put` semantics verified).
 
 ## Status
 

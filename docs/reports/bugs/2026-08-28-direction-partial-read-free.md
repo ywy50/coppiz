@@ -4,7 +4,7 @@
 
 - **What failed:** When a queued chunk is longer than the read destination, the remainder is stored back as an interior slice (`chunks.items[0] = chunk[n..]`); a later read that fully consumes it calls `allocator.free` on that interior pointer - an invalid free / heap corruption for any real allocator.
 - **Impact:** Latent: no current caller drives a partial read (`PipeConn.recvFrame` always reads with destinations exactly matching chunk sizes), but `Direction` is a `pub` API and the simulator's building block.
-- **Resolution:** Still open. Statically validated.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated.
 
 ## Status
 

@@ -4,7 +4,7 @@
 
 - **What failed:** `encodeChanges`/`encodeValue` write per-value and per-item lengths into u16 fields with unchecked `@intCast`; the sizes are computed in `usize`. Any settings value whose encoded form reaches 64 KiB panics in Debug/ReleaseSafe ("integer does not fit") and silently corrupts the payload in ReleaseFast/Small.
 - **Impact:** A leader crashes (debug builds - the default for `zig build run` and tests) on a settings change or genesis that the fold otherwise accepts. No encode-side cap exists; `journal.max_entry_bytes` (16 MiB) is far above the limit.
-- **Resolution:** Still open. Reproduced dynamically.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Reproduced dynamically.
 
 ## Status
 

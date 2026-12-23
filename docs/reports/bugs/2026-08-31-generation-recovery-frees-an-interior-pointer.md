@@ -1,4 +1,4 @@
-# Bug - the generation recovery re-slices its name list, so `deinit` frees an interior pointer (open)
+# Bug - the generation recovery re-slices its name list, so `deinit` frees an interior pointer
 
 ## TL;DR
 
@@ -11,13 +11,14 @@
 - **Impact:** heap corruption under a release allocator. The path is the one
   the recovery exists for: any open where a newer segment generation wins,
   i.e. after a crashed `compact` or `truncate`.
-- **Resolution:** **open.** Verified by reading; no fix and no regression test
-  in this change. See *Why this is open* for what a test needs.
+- **Resolution:** fixed in v0.1.0. There is no regression test; see *Why this
+  is open* for what one needs.
 
 ## Status
 
-Open. Found 2026-08-31 by reading, while working on the neighbouring error
-paths. Not observed in a run.
+Resolved in v0.1.0 (commit `4e20a68`, the port to Zig 0.17.1). The record was
+left open then; checked by reading the tree on 2026-12-24. Found 2026-08-31 by
+reading, while working on the neighbouring error paths. Not observed in a run.
 
 ## Symptom and impact
 
@@ -75,7 +76,10 @@ which only `deinit` reads.
 
 ## Resolution
 
-None yet. The fix is to keep the backing pointer where it is - shift the
+The recovery now takes the winning names as a separate slice
+(`winning_names`) and leaves the list alone, so the list frees the whole
+allocation it made. The proposal in this record was to keep the backing
+pointer where it is - shift the
 winning names to the front and set `names.items.len`, or copy the winner out
 and let the list free the whole allocation:
 
@@ -86,6 +90,8 @@ names.items.len = kept;
 ```
 
 ## Why this is open
+
+Written before the fix; it still explains why there is no test.
 
 A regression test needs an allocator that refuses a `free` of a pointer it did
 not hand out, since neither `std.testing.allocator` nor

@@ -4,7 +4,7 @@
 
 - **What failed:** The settings fold's documented atomicity ("On refusal, the fold is untouched") holds for *validation*, but the commit loop re-applies each change to the state via `set`, which clones and can fail on OOM mid-loop. A two-change entry that OOMs on its second `set` is refused *and* half-applied.
 - **Impact:** One member's settings state diverges from every other member's; all subsequent folds differ. For a replicated deterministic fold, that is the worst failure mode.
-- **Resolution:** Still open. Statically validated.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated.
 
 ## Status
 

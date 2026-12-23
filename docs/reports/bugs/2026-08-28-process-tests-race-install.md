@@ -4,7 +4,7 @@
 
 - **What failed:** The process-level tests in `src/main.zig` spawn the installed binary by relative path (`"zig-out/bin/coppiz"`), but `build.zig` wires the install step as a *sibling* of the run steps under `test`, not a dependency of them. The test binary can start before the exe is compiled and copied.
 - **Impact:** Spurious `zig build test` failures on fast machines/CI - the binary isn't found when the test spawns it. Latent today only because the suite is already red on the two compile errors.
-- **Resolution:** Still open. Statically validated (dependency-graph structure).
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated (dependency-graph structure).
 
 ## Status
 

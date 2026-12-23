@@ -37,17 +37,16 @@ have found both kinds: records whose named fix never existed in any commit,
 and records whose fix is in the tree and named in a code comment. Both look
 identical from the front matter.
 
-For any of the 29, read the code the Resolution names before acting on the
-status - `grep` for the symbol and `git log --all -S<symbol>` for the commit -
-and record what you checked in the record itself.
+For any record like these, read the code the Resolution names before acting on
+the status: `grep` for the symbol, `git log --all -S<symbol>` for the commit,
+and check that a caller can reach the change. Record what you checked in the
+record itself.
 
-Of the 29, as of 2026-08-31: five were confirmed false and genuinely fixed
-earlier that day; nine were verified present, unchanged, and now carry a
-*Verified in the tree* note naming the code; three were reopened and fixed
-(each keeps its original evidence and its false resolution verbatim, under a
-*Reopened - what was checked* heading). The remaining twelve were still being
-audited when this note was written - absence of a note on one of them means
-nobody has looked, not that it is fine.
+All 29 have been checked since. Nine were still live when they were marked
+resolved, twenty were fixed
+([research 0010](../research/0010-sweep-report-audit.md)). Of the older reports,
+22 also had a resolved status under a summary that said "Still open". On
+2026-12-24 their fixes were found in the tree and the summaries now say so.
 
 ## Inventory
 
@@ -148,7 +147,7 @@ nobody has looked, not that it is fine.
 - [2026-08-29 - an ordinary failover leaves `becomeLoser` truncating a committed suffix](bugs/2026-08-29-branch-facts-never-reset.md)
 - [2026-08-29 - `beginMerge` records a merge whose branch request never went out](bugs/2026-08-29-begin-merge-commits-on-a-dropped-sync.md)
 - [2026-08-29 - four `closeFn`s guard against a second close with a flag that lives in the allocation the first close freed (latent)](bugs/2026-08-29-close-guard-in-freed-allocation.md)
-- [2026-08-29 - `readerMain` reads the `conns` map from a pool thread while the loop thread mutates it (latent, not fixed)](bugs/2026-08-29-readermain-conns-map-race.md)
+- [2026-08-29 - `readerMain` reads the `conns` map from a pool thread while the loop thread mutates it (latent)](bugs/2026-08-29-readermain-conns-map-race.md)
 - [2026-08-30 - a segment file left shorter than its header panics `Store.open`](bugs/2026-08-30-segment-shorter-than-header-panics-open.md)
 - [2026-08-30 - a segment header naming another journal closes the file twice](bugs/2026-08-30-journal-id-mismatch-double-close.md)
 - [2026-08-30 - the removal-set fast path reads live settings, so turning TTL off strands expired entries forever](bugs/2026-08-30-removal-guard-reads-live-settings.md)
@@ -158,11 +157,11 @@ nobody has looked, not that it is fine.
 - [2026-08-30 - one `merge_offer` frame aborts a member that has not finished its first backfill](bugs/2026-08-30-chainless-merge-offer-panic.md)
 - [2026-08-30 - the survivor broadcasts its merge re-slots as live records, so every other member refuses them](bugs/2026-08-30-merge-data-broadcast-reslotted-false.md)
 - [2026-08-30 - shutting the loop down strands every host thread parked on it](bugs/2026-08-30-shutdown-strands-local-completions.md)
-- [2026-08-30 - a three-member merge strands the losing branch's follower (open)](bugs/2026-08-30-three-member-merge-strands-the-losing-follower.md)
+- [2026-08-30 - a three-member merge strands the losing branch's follower](bugs/2026-08-30-three-member-merge-strands-the-losing-follower.md)
 - [2026-08-30 - a scalar `coppiz.toml` value with unbalanced quotes is stored verbatim, quote included](bugs/2026-08-30-toml-scalar-unbalanced-quote.md)
 - [2026-08-30 - an allowlist-only `[[peers]]` entry is dialed forever at the empty address](bugs/2026-08-30-allowlist-only-peer-dialed-forever.md)
 - [2026-08-30 - a refused `Store.open` leaks the journal state it had already built](bugs/2026-08-30-store-open-refusal-leaks-journal-state.md)
-- [2026-08-30 - an already-removed entry re-enters every later removal set, so an idle journal emits a checkpoint per interval](bugs/2026-08-30-removed-entries-re-enter-the-removal-set.md) - **open**
+- [2026-08-30 - an already-removed entry re-enters every later removal set, so an idle journal emits a checkpoint per interval](bugs/2026-08-30-removed-entries-re-enter-the-removal-set.md)
 - [2026-08-31 - an allocation failure while judging an epoch is read as a partition](bugs/2026-08-31-epoch-oom-reads-as-disagreement.md)
 - [2026-08-31 - a merge re-slot on a data journal cannot be read back off disk](bugs/2026-08-31-data-reslot-cannot-be-replayed.md)
 - [2026-08-31 - a `merge_ack` that fails part-way strands the member silently](bugs/2026-08-31-merge-ack-fails-into-silence.md)
@@ -177,8 +176,8 @@ nobody has looked, not that it is fine.
 - [2026-08-31 - `changeSettings` unwraps a journal the chain names and the store lost](bugs/2026-08-31-change-settings-unwraps-a-missing-journal.md)
 - [2026-08-31 - a journal's fold leaks when the open is refused while building it](bugs/2026-08-31-journal-state-fold-leaks-before-the-put.md)
 - [2026-08-31 - a segment name leaks when the name list's growth fails](bugs/2026-08-31-segment-name-dupe-leaks-on-append.md)
-- [2026-08-31 - the generation recovery re-slices its name list, so `deinit` frees an interior pointer](bugs/2026-08-31-generation-recovery-frees-an-interior-pointer.md) - **open**
-- [2026-08-31 - the queue's `remove` renames the temp file before its bytes are durable, and leaks its handle](bugs/2026-08-31-queue-remove-publishes-before-durability.md) - **open**
+- [2026-08-31 - the generation recovery re-slices its name list, so `deinit` frees an interior pointer](bugs/2026-08-31-generation-recovery-frees-an-interior-pointer.md)
+- [2026-08-31 - the queue's `remove` renames the temp file before its bytes are durable, and leaks its handle](bugs/2026-08-31-queue-remove-publishes-before-durability.md) - **sync fixed, unreleased; handle leak open**
 - [2026-08-31 - a `join` entry's address length is added in its own u16, so a large value panics every member](bugs/2026-08-31-join-payload-len-overflow.md)
 - [2026-08-31 - a joiner heartbeats at the schema default, so a cluster with a short suspect window disconnects every member it admits](bugs/2026-08-31-heartbeat-schedule-stale-interval.md)
 - [2026-08-31 - a re-slotted `join` for a member the survivor already holds refuses `AlreadyMember`, and the heal can never complete](bugs/2026-08-31-reslotted-join-already-member.md)
@@ -194,6 +193,15 @@ nobody has looked, not that it is fine.
 - [2026-08-31 - a `Hub` listener is destroyed under an in-flight accept: `zig build test` segfaults in `acceptFn` about 1% of runs](bugs/2026-08-31-hub-listener-freed-under-accept.md)
 - [2026-12-16 - blocking cluster tasks can run on the event loop](bugs/2026-12-16-blocking-cluster-tasks-can-run-on-the-event-loop.md) - resolved
 - [2026-12-16 - redirected CLI output overwrites earlier writes](bugs/2026-12-16-redirected-cli-output-overwrites-earlier-writes.md) - resolved
+- [2026-12-24 - a crash while a compaction deletes the old files makes the next open delete the complete journal](bugs/2026-12-24-crash-during-compaction-deletes-the-complete-journal.md) - fixed, unreleased
+- [2026-12-24 - a rewrite cut off exactly behind a record is taken for complete, and the end of the journal is deleted](bugs/2026-12-24-rewrite-cut-behind-a-record-taken-for-complete.md) - fixed, unreleased
+- [2026-12-24 - files left by a failed rewrite are read as a second copy of their records](bugs/2026-12-24-leftovers-of-a-failed-rewrite-read-as-records.md) - fixed, unreleased
+- [2026-12-24 - with `ttl.retain = none`, removing a stale entry makes every later command fail with `UnknownTarget`](bugs/2026-12-24-erased-stale-target-blocks-every-open.md) - fixed, unreleased
+- [2026-12-24 - marking a settings entry, a mark or a checkpoint stale makes the journal unopenable after the next checkpoint](bugs/2026-12-24-marking-a-control-entry-stale-bricks-the-journal.md) - fixed, unreleased
+- [2026-12-24 - started without standard descriptors, `read` prints the journal into its own lock file](bugs/2026-12-24-closed-descriptors-print-into-the-cli-lock.md) - **open**
+- [2026-12-24 - `checkpoint.pending_bytes` counts entries that earlier checkpoints already removed](bugs/2026-12-24-pending-bytes-counts-removed-entries.md) - **open**
+- [2026-12-24 - a power loss while a group is written can leave a gap that refuses the open](bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md) - **open**
+- [2026-12-24 - an ordinary open accepts an entry that is not the one its slot was signed for](bugs/2026-12-24-open-accepts-an-entry-its-slot-does-not-name.md) - **open**
 
 ### Investigations
 

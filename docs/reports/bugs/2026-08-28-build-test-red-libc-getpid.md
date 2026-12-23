@@ -4,7 +4,7 @@
 
 - **What failed:** `zig build test` fails to compile the `src/main.zig` test root on a fresh checkout of `main`.
 - **Impact:** The one blocking CI entry point (`zig build test`, per the build script's own comment) is red for everyone.
-- **Resolution:** Still open.
+- **Resolution:** Resolved, see *Status*. When first written: still open.
 
 ## Status
 

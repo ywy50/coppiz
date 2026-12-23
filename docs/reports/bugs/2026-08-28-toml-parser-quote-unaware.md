@@ -4,7 +4,7 @@
 
 - **What failed:** `stripComment` cuts a line at the first `#` even inside a quoted string, and `parseStringArray` splits on every `,` even inside a quoted item. Legal TOML values are silently misparsed into wrong values with no error.
 - **Impact:** Operator-authored config (`coppiz.toml`) can silently produce a wrong `data_dir`/`listen` path or a wrong/broken `leadership.authorities` list. The failure surfaces only later, at open or join time, as a confusing symptom.
-- **Resolution:** Still open. The `#` case is reproduced dynamically; the `,` case is verified statically (same root cause).
+- **Resolution:** Resolved, see *Status*. When first written: still open. The `#` case is reproduced dynamically; the `,` case is verified statically (same root cause).
 
 ## Status
 

@@ -4,7 +4,7 @@
 
 - **What failed:** After a compaction, `sealHead` computes the next segment's file name from the segment *count*, which now collides with the journal's own first segment file and truncates it (`createFile` truncates by default). A second compaction has the same collision on its rewrite path.
 - **Impact:** Data loss of acknowledged, fsynced records; the store is left unopenable/corrupt. The routine production cycle - checkpoint → compact → keep appending until the head seals - is exactly the trigger.
-- **Resolution:** Still open. Reproduced dynamically with a failing test.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Reproduced dynamically with a failing test.
 
 ## Status
 

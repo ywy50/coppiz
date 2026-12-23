@@ -4,7 +4,7 @@
 
 - **What failed:** `HubListener.closeFn` sets `self.endpoint.closed = true` and posts the semaphore **without** `Endpoint.mutex`, while `pushConn`/`acceptConn` read `closed` under the mutex. Teardown of a listener racing an accept/dial is a data race (UB).
 - **Impact:** Latent: the shipped code stops loops before closing listeners, so nothing exercises the race today; but the hub is the test/simulator transport, and nothing enforces the ordering.
-- **Resolution:** Still open. Statically validated.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated.
 
 ## Status
 

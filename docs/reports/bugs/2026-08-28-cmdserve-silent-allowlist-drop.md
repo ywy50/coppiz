@@ -4,7 +4,7 @@
 
 - **What failed:** `cmdServe` builds the join allowlist with `if (hexKeyToBytes(hex)) |key| ...` - a `public_key` that isn't exactly 64 hex chars yields `null` and is silently skipped. The peer is still dialed as a seed, but its join is refused at hello with no diagnostic.
 - **Impact:** A typo'd or truncated key in `coppiz.toml` passes config parsing and produces a refused join with zero feedback - in a security-relevant list, where the config layer is deliberately strict everywhere else.
-- **Resolution:** Still open. Statically validated.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated.
 
 ## Status
 

@@ -4,7 +4,7 @@
 
 - **What failed:** Under `ttl.retain = none`, compaction rewrites removed entries as slot-only records. On reopen, the fold's scan callback skips those records *without advancing the chain head*, so the next full record fails the `prev_slot_hash` continuity check and `Node.open` errors.
 - **Impact:** A documented, e2e-tested storage mode (`ttl.retain = none`) makes every member unable to reopen its own store after legitimate operation (checkpoint → compact → restart).
-- **Resolution:** Still open. Mechanism validated dynamically at the store level; the fold failure follows directly from the scan callback.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Mechanism validated dynamically at the store level; the fold failure follows directly from the scan callback.
 
 ## Status
 

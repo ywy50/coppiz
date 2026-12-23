@@ -1,4 +1,4 @@
-# Bug - the queue's `remove` renames the temp file before its bytes are durable, and leaks its handle on every error path (open)
+# Bug - the queue's `remove` renames the temp file before its bytes are durable, and leaks its handle on every error path
 
 ## TL;DR
 
@@ -16,12 +16,17 @@
   defect leaks one descriptor per failed `remove`, and `applyReplicated`
   calls `remove` as `catch {}` on the replicated hot path, so the leak is
   silent.
-- **Resolution:** **open.** Verified by reading; no fix in this change.
+- **Resolution:** the missing sync is fixed and unreleased (`92b88e7`). The
+  leaked handle on an error path is still open.
 
 ## Status
 
-Open. Found 2026-08-31 by reading, while working on the neighbouring error
-paths. Not observed in a run.
+Partly fixed, unreleased, 2026-12-24: the rewritten file is synced before it
+takes the queue's name (`92b88e7`,
+[ADR 0015](../../adrs/0015-sync-the-rewritten-queue-before-it-takes-the-name.md)).
+The handle leak is open. Found 2026-08-31 by reading, while working on the
+neighbouring error paths. Neither half was observed in a run, and no power loss
+was reproduced.
 
 ## Symptom and impact
 
@@ -75,13 +80,20 @@ error path that releases the name but not the descriptor.
 
 ## Resolution
 
-None yet. The shapes are:
-
-- `try tmp.sync(self.io);` before the rename, gated on
-  `self.fsync != .never` so the knob still means what `append` makes it mean
+- **The barrier:** `remove` calls `tmp.sync` before the rename unless
+  `storage.fsync = never`, so the knob still means what `append` makes it mean
   (RFC 0003 Option A applies to *when* a barrier is taken, not to whether a
-  publish may outrun its data).
-- `errdefer tmp.close(self.io);` beside the existing unlink errdefer.
+  publish may outrun its data). Removing the last record in the file no longer
+  rewrites it at all: the file is cut, which never touches a record that stays.
+- **The handle:** not fixed. The shape is `errdefer tmp.close(self.io);`
+  beside the existing unlink errdefer.
+
+## Verification
+
+The test `removing from the middle syncs the new file before it takes the old
+one's place` in `src/journal/queue.zig` watches the calls under every value of
+`storage.fsync`: a sync under `every` and `batched`, none under `never`. It
+proves the call, not the outcome of a power loss.
 
 ## Follow-up
 

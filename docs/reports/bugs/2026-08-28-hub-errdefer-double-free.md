@@ -4,7 +4,7 @@
 
 - **What failed:** In `HubDialer.connectFn`, the `Pipe` is appended to `hub.pipes` *before* the two `PipeConn` allocations; the earlier errdefers stay armed, so an OOM in either `create` frees the pipe while the hub still owns it - `Hub.deinit` frees it again. `Hub.listen` has the same shape: the endpoint is put into the map before its later allocations, and an OOM in the `address` dupe destroys an endpoint the map still holds.
 - **Impact:** Double-free/UB on the allocation-failure path of the hub transport (the in-memory transport used by the tests, the examples, and the simulator). Debug/GeneralPurposeAllocator panics; release builds corrupt the heap.
-- **Resolution:** Still open. Statically validated.
+- **Resolution:** Resolved, see *Status*. When first written: still open. Statically validated.
 
 ## Status
 
