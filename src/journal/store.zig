@@ -1162,10 +1162,11 @@ pub const Store = struct {
     /// (G5); a byte flip fails the CRC at the offending position (G3).
     // Streaming writers keep one active data file. Older files stay in
     // place for ordinary cold reads and full audits.
+    /// `dir` must be freshly opened.
     fn segmentCount(self: *Store, dir: std.Io.Dir) !u64 {
         var count: u64 = 0;
         var highest: u64 = 0;
-        var it = dir.iterate();
+        var it = dir.iterateAssumeFirstIteration();
         while (try it.next(self.io)) |item| {
             if (!std.mem.startsWith(u8, item.name, "seg-")) continue;
             if (item.kind != .file) return error.BadArchive;
@@ -1187,9 +1188,9 @@ pub const Store = struct {
             if (item.kind != .directory) continue;
             const id = hexToJournalId(item.name) catch continue;
             count += 1;
-            const dir = try self.data_dir.openDir(self.io, item.name, .{ .iterate = true });
-            defer dir.close(self.io);
-            const file = try dir.openFile(self.io, "seg-00000001", .{});
+            var path_buf: [48]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buf, "{s}/seg-00000001", .{item.name});
+            const file = try self.data_dir.openFile(self.io, path, .{});
             defer file.close(self.io);
             // Locate genesis without reading any archived data payload.
             const offset = segment.header_len + segment.record_prefix_len + slot.encoded_len;
@@ -1197,6 +1198,8 @@ pub const Store = struct {
             if (try file.readPositionalAll(self.io, &kind, offset + 6) != kind.len) continue;
             if (std.mem.readInt(u16, &kind, .little) != @backingInt(entry.Kind.genesis))
                 continue;
+            const dir = try self.data_dir.openDir(self.io, item.name, .{ .iterate = true });
+            defer dir.close(self.io);
             if (try self.segmentCount(dir) != 1 or self.journals.count() != 0)
                 return error.UnsupportedHistory;
             // Validate before the ordinary loader can attempt tail recovery.
