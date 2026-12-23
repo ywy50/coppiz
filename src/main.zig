@@ -50,6 +50,8 @@ var safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{})
 // Static, so an untouched buffer costs no page: a stack array would be filled
 // with 0xaa in safe builds.
 var signal_stack: [1 << 18]u8 = undefined;
+var stdin_buf: [256 * 1024]u8 = undefined;
+var stdout_buf: [64 * 1024]u8 = undefined;
 
 fn attachCrashHandler() void {
     if (!std.debug.default_enable_segfault_handler) return;
@@ -585,8 +587,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     const stdin = std.mem.eql(u8, path, "-");
     const file = if (stdin) std.Io.File.stdin() else try std.Io.Dir.cwd().openFile(io, path, .{});
     defer if (!stdin) file.close(io);
-    var buf: [8192]u8 = undefined;
-    var input = file.readerStreaming(io, &buf);
+    var input = file.readerStreaming(io, &stdin_buf);
 
     const guard = try cliLock(io, dir);
     defer guard.close(io);
@@ -606,8 +607,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     if (ready) {
         if (!settings.getBool(schema.keyIndex("journal.allow_append").?))
             return error.JournalFrozen;
-        var out_buf: [4096]u8 = undefined;
-        var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
+        var out = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
         if (read_first) {
             var records = Records{
                 .writer = &out.interface,
@@ -635,7 +635,12 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         try out.interface.writeAll("READY\n");
         try out.interface.flush();
     }
+    // Holds a group, or one payload too large for the input buffer. A big
+    // one is given back rather than kept for the life of the stream.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
     while (true) {
+        defer _ = arena.reset(.{ .retain_with_limit = 1024 * 1024 });
         var prefix: [4]u8 = undefined;
         const n = try input.interface.readSliceShort(&prefix);
         if (n == 0) return finish();
@@ -646,7 +651,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
             continue;
         }
         if (group and len == 0xfffffffe) {
-            try readGroup(gpa, io, &input.interface, node, jid, max_bytes);
+            try readGroup(arena.allocator(), io, &input.interface, node, jid, max_bytes);
             if (checkpoint) last = forgetStreamEntries(node, jid);
             continue;
         }
@@ -655,11 +660,15 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
             continue;
         }
         if (len > max_bytes) return error.TooLarge;
-        const payload = input.interface.readAllocAll(gpa, len) catch |err| switch (err) {
+        // Usually borrowed from the input buffer: nothing reads the stream
+        // again before this append is done with it.
+        const payload = (if (len <= stdin_buf.len)
+            input.interface.take(len)
+        else
+            input.interface.readAllocAll(arena.allocator(), len)) catch |err| switch (err) {
             error.EndOfStream => return error.TruncatedBatchPayload,
             else => return err,
         };
-        defer gpa.free(payload);
         const id = try node.append(jid, payload, 0);
         if (checkpoint) last = forgetStreamEntries(node, jid);
         try writeAck(io, id);
@@ -667,7 +676,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
 }
 
 fn readGroup(
-    gpa: std.mem.Allocator,
+    alloc: std.mem.Allocator,
     io: std.Io,
     input: *std.Io.Reader,
     node: *journal.Node,
@@ -676,9 +685,6 @@ fn readGroup(
 ) !void {
     const count = try input.takeInt(u32, .big);
     if (count == 0 or count > 1024) return error.BadGroup;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const alloc = arena.allocator();
     const payloads = try alloc.alloc([]const u8, count);
     var remaining: usize = 16 * 1024 * 1024;
     for (payloads) |*payload| {
@@ -690,8 +696,12 @@ fn readGroup(
         payload.* = bytes;
     }
     const ids = try alloc.alloc(entry.Id, count);
+    const ack_len = 32 + 1 + 20 + 1; // hex author, colon, any u64, newline
+    var out = std.Io.File.stdout().writerStreaming(io, try alloc.alloc(u8, count * ack_len));
     try node.appendGroup(jid, payloads, ids);
-    for (ids) |id| try writeAck(io, id);
+    // The whole group became durable at once, so its IDs leave in one write.
+    for (ids) |id| try out.interface.print("{x}:{d}\n", .{ id.author, id.author_seq });
+    try out.interface.flush();
 }
 
 const Part = journal.store.PrefixSegment;
@@ -2942,4 +2952,81 @@ test "resumed writer captures full audit through a position before later writes"
         rest = rest[4 + size ..];
     }
     try std.testing.expectEqualStrings("\x00\x00\x00\x00VERIFIED 1:2\n", rest);
+}
+
+test "an acknowledgement never waits for the next frame, and a group's leave together" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    var child = try std.process.spawn(tio, .{
+        .argv = &.{
+            "zig-out/bin/coppiz", "append-batch", "--dir",          bt.dir, "--group",
+            "--journal",          "main",         "--payload-file", "-",
+        },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(tio);
+    const in = child.stdin.?;
+    var buf: [16384]u8 = undefined;
+    // Two whole frames and half of a third: both IDs arrive regardless.
+    try in.writeStreamingAll(tio, "\x00\x00\x00\x01a\x00\x00\x00\x01b\x00\x00\x00\x02c");
+    var n: usize = 0;
+    while (std.mem.count(u8, buf[0..n], "\n") < 2)
+        n += try child.stdout.?.readStreaming(tio, &.{buf[n..]});
+    try std.testing.expect(std.mem.endsWith(u8, buf[0..n], ":2\n"));
+    try in.writeStreamingAll(tio, "d");
+    n = try child.stdout.?.readStreaming(tio, &.{&buf});
+    try std.testing.expect(std.mem.endsWith(u8, buf[0..n], ":3\n"));
+    const empty: [4 * 256]u8 = @splat(0);
+    try in.writeStreamingAll(tio, "\xff\xff\xff\xfe\x00\x00\x01\x00" ++ empty);
+    n = try child.stdout.?.readStreaming(tio, &.{&buf});
+    try std.testing.expectEqual(256, std.mem.count(u8, buf[0..n], "\n"));
+    try std.testing.expect(std.mem.endsWith(u8, buf[0..n], ":259\n"));
+    in.close(tio);
+    child.stdin = null;
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(tio));
+}
+
+test "batch payloads straddle and exceed the input buffer intact" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const path = try std.fs.path.join(test_alloc, &.{ bt.dir, "input" });
+    defer test_alloc.free(path);
+    const sizes = [_]u32{ 100_000, 100_001, stdin_buf.len, 7, stdin_buf.len + 1, 99_999, 0 };
+    var input = std.ArrayListUnmanaged(u8).empty;
+    defer input.deinit(test_alloc);
+    var random = std.Random.DefaultPrng.init(1);
+    for ([_]bool{ false, true }) |group| {
+        if (group) try input.appendSlice(test_alloc, "\xff\xff\xff\xfe\x00\x00\x00\x07");
+        for (sizes) |size| {
+            var len: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len, size, .big);
+            try input.appendSlice(test_alloc, &len);
+            random.random().bytes(try input.addManyAsSlice(test_alloc, size));
+        }
+    }
+    try std.Io.Dir.cwd().writeFile(tio, .{ .sub_path = path, .data = input.items });
+    const acks = try bt.run(&.{
+        "append-batch", "--group", "--dir", bt.dir, "--journal", "main", "--payload-file", path,
+    });
+    defer test_alloc.free(acks);
+    try std.testing.expectEqual(2 * sizes.len, std.mem.count(u8, acks, "\n"));
+    const history = try bt.run(&.{
+        "read", "--dir", bt.dir, "--journal", "main", "--length-prefixed",
+    });
+    defer test_alloc.free(history);
+    var rest: []const u8 = history;
+    var sent: []const u8 = input.items;
+    for (0..2 * sizes.len) |i| {
+        if (i == sizes.len) sent = sent[8..];
+        const size = sizes[i % sizes.len];
+        const len = std.mem.readInt(u32, rest[0..4], .big);
+        try std.testing.expect(std.mem.endsWith(u8, rest[4..][0..len], sent[4..][0..size]));
+        rest = rest[4 + len ..];
+        sent = sent[4 + size ..];
+    }
+    try std.testing.expectEqual(0, rest.len);
 }
