@@ -25,7 +25,6 @@ const validate = @import("../settings/validate.zig");
 const settings_fold = @import("../settings/fold.zig");
 const expiry = @import("expiry.zig");
 const config = @import("../config/local.zig");
-pub const Parked = @import("parked.zig").Parked;
 
 /// How an entry is acknowledged. At n = 1 both coincide (the local member is
 /// the leader, so `local` and `slotted` resolve in one call); the split
