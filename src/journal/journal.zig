@@ -1124,6 +1124,9 @@ pub const Node = struct {
         const fold = self.foldOf(journal_id) orelse return;
         const start = from orelse slot.Position{ .epoch = 1, .seq = 1 };
         const end = to orelse fold.head orelse return;
+        // An idle cursor sits one past the head and names no record. Without
+        // this it would walk the whole journal to find nothing.
+        if (start.order(end) == .gt and self.store.hasJournal(journal_id)) return;
 
         const ScanCtx = struct {
             fold: *const chain.FoldState,
@@ -2461,6 +2464,32 @@ test "an open refused part-way through a journal's fold owns nothing" {
         node.deinit();
         break;
     }
+}
+
+test "a cursor past the head reads nothing, not the whole journal" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    const node = try openNode(&env);
+    defer node.deinit();
+    const jid = node.journalIdByName("main").?;
+    for (0..3) |_| _ = try node.append(jid, "x", 0);
+    const file = node.store.journals.get(jid).?.segments.items[0].file;
+    try file.setLength(tio, 100);
+    var seen: usize = 0;
+    const count = struct {
+        fn cb(c: *usize, _: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {
+            c.* += 1;
+        }
+    }.cb;
+    const past = slot.Position{ .epoch = 1, .seq = 4 };
+    try node.readRange(jid, past, null, true, true, &seen, count);
+    // A cursor at the head still reads, and so sees that the file is short.
+    const head_pos = slot.Position{ .epoch = 1, .seq = 3 };
+    const read = node.readRange(jid, head_pos, null, true, true, &seen, count);
+    try std.testing.expectError(error.Truncated, read);
+    try std.testing.expectEqual(0, seen);
 }
 
 test "a chainless node reports no epoch and refuses to slot instead of panicking" {
