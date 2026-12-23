@@ -406,6 +406,9 @@ pub const FoldState = struct {
         en: *const entry.Entry,
     ) ApplyError!void {
         try self.checkChainContinuity(sl);
+        // The leader signed the slot for one entry. Both signatures can hold
+        // on their own, so only this ties the two together.
+        const bound = std.mem.eql(u8, &sl.entry_hash, &entry.entryHash(en));
         if (en.kind == .genesis) {
             try self.applyGenesis(sl, en);
             return;
@@ -432,6 +435,7 @@ pub const FoldState = struct {
         const reslotted_epoch = en.kind == .epoch and sl.epoch == ep.number;
         const reslotted_entry = en.kind != .epoch and !std.mem.eql(u8, &en.author, &leader);
         if (reslotted_epoch or reslotted_entry) {
+            if (!bound) return error.BadSignature;
             try self.applyControlReslotted(sl, en);
             return;
         }
@@ -444,6 +448,7 @@ pub const FoldState = struct {
             // for the caller's liveness view — is checked by the caller
             // before offering the entry to the fold; a member that disagrees
             // keeps its previous view (that is a partition).
+            if (!bound) return error.BadSignature;
             try epoch.applyEpoch(self, sl, en);
             // The term the entry opened, kept for the data journals: their
             // records outlive the term that slotted them (bug
@@ -457,6 +462,7 @@ pub const FoldState = struct {
         const leader_member = self.memberById(leader) orelse return error.NotLeader;
         try verifySlotSignature(leader_member, sl);
         try checkEntrySignature(self, en);
+        if (!bound) return error.BadSignature;
         try self.checkAuthorSeq(en);
         switch (en.kind) {
             .create_journal => try self.applyCreateJournal(sl, en),
@@ -783,6 +789,7 @@ pub const FoldState = struct {
         if (!facts.verified) try verifySlotSignature(slot_leader, sl);
         if (!std.mem.eql(u8, &en.journal, &self.journal_id)) return error.WrongJournal;
         if (!facts.verified) try checkEntrySignature(cluster, en);
+        if (!std.mem.eql(u8, &sl.entry_hash, &facts.entry_hash)) return error.BadSignature;
         try self.checkAuthorSeq(en);
         const max_bytes = self.settings.getU64(k_max_entry_bytes);
         if (en.payload.len > max_bytes) return error.TooLarge;
@@ -1042,6 +1049,7 @@ pub const FoldState = struct {
             return error.BadGenesis;
         verifyEntry(pk, en) catch return error.BadSignature;
         verifySlot(pk, sl) catch return error.BadSignature;
+        if (!std.mem.eql(u8, &sl.entry_hash, &entry.entryHash(en))) return error.BadSignature;
         if (!std.mem.eql(u8, &en.payload_hash, &entry.payloadHash(en.payload))) {
             return error.BadPayloadHash;
         }

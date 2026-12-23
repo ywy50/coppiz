@@ -130,6 +130,7 @@ pub const Node = struct {
         const st = try store.Store.open(allocator, io, data_dir, .{
             .fsync = options.fsync,
             .streaming = options.streaming,
+            .queue_replays = !options.replay_forward,
         });
         errdefer st.deinit();
         const q_value = try queue.Queue.open(
@@ -2310,6 +2311,155 @@ test "a checkpoint only ever removes data, and the journal opens after it" {
             _ = try node.append(j, "more", 0);
         }
     }
+}
+
+const initJournal = init;
+
+/// A single member's journal as a power loss during its last group leaves it:
+/// the queue synced with the whole group, the segment not yet.
+const Outage = struct {
+    env: TestEnv,
+    path: [64]u8 = undefined,
+    path_len: usize = 0,
+    bytes: []u8,
+    /// Where the group starts in the segment.
+    start: usize,
+    /// Where the last record before it starts.
+    before: usize,
+    group: usize,
+
+    fn init(count: usize, size: usize) !Outage {
+        var self = Outage{ .env = .init(), .bytes = &.{}, .start = 0, .before = 0, .group = count };
+        errdefer self.env.deinit();
+        test_now = 1_700_000_000_000;
+        try init_(&self.env);
+        const node = try openNode(&self.env);
+        defer node.deinit();
+        const j = node.journalIdByName("main").?;
+        _ = try node.append(j, "acknowledged", 0);
+        const seg = &node.store.journals.get(j).?.segments.items[0];
+        self.before = segment.header_len + @as(usize, @intCast(seg.records_len));
+        _ = try node.append(j, "acknowledged last", 0);
+        self.start = segment.header_len + @as(usize, @intCast(seg.records_len));
+        const payload = try test_alloc.alloc(u8, size);
+        defer test_alloc.free(payload);
+        @memset(payload, 'g');
+        const payloads = try test_alloc.alloc([]const u8, count);
+        defer test_alloc.free(payloads);
+        @memset(payloads, payload);
+        const ids = try test_alloc.alloc(entry.Id, count);
+        defer test_alloc.free(ids);
+        try node.appendGroup(j, payloads, ids);
+        const end = segment.header_len + @as(usize, @intCast(seg.records_len));
+        self.bytes = try test_alloc.alloc(u8, end);
+        errdefer test_alloc.free(self.bytes);
+        _ = try seg.file.readPositionalAll(tio, self.bytes, 0);
+        const name = try std.fmt.bufPrint(&self.path, "data/{x}/seg-00000001", .{j});
+        self.path_len = name.len;
+        return self;
+    }
+
+    fn init_(env: *TestEnv) !void {
+        try initJournal(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    }
+
+    fn deinit(self: *Outage) void {
+        test_alloc.free(self.bytes);
+        self.env.deinit();
+    }
+
+    /// Puts the segment and the queue back, with these holes.
+    fn put(self: *Outage, holes: []const [2]usize) !void {
+        const file = try self.env.tmp.dir.createFile(tio, self.path[0..self.path_len], .{});
+        defer file.close(tio);
+        try file.writePositionalAll(tio, self.bytes, 0);
+        for (holes) |hole| {
+            const zeros: [4096]u8 = @splat(0);
+            try file.writePositionalAll(tio, zeros[0 .. hole[1] - hole[0]], hole[0]);
+        }
+        const dir = try self.env.dataDir();
+        defer dir.close(tio);
+        var q = try queue.Queue.open(test_alloc, tio, dir, 1 << 30, .never);
+        defer q.deinit();
+        try q.clear();
+        var off = self.start;
+        while (off < self.bytes.len) {
+            const rec = try segment.decodeRecord(self.bytes[off..]);
+            try q.append(&rec.entry.?);
+            off += rec.next_offset;
+        }
+    }
+
+    fn expectAll(self: *Outage) !void {
+        for (0..2) |_| {
+            // The state is made by hand, so nothing has to reach the disk.
+            const node = try Node.open(test_alloc, tio, try self.env.dataDir(), .{
+                .now = &fakeClock,
+                .fsync = .never,
+            });
+            defer node.deinit();
+            var seen: usize = 0;
+            const j = node.journalIdByName("main").?;
+            try node.readRange(j, null, null, true, true, &seen, struct {
+                fn cb(n: *usize, _: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                    if (en.?.kind == .data) n.* += 1;
+                }
+            }.cb);
+            try std.testing.expectEqual(2 + self.group, seen);
+        }
+    }
+};
+
+test "a hole that a power loss left in an unsynced group is filled from the queue" {
+    // One sync covers the group, and until it returns the disk may have any
+    // of its pages. The open took a record behind a hole for proof of damage
+    // and refused, with every entry of the group safe in the queue.
+    var outage = try Outage.init(9, 700);
+    defer outage.deinit();
+    const size = 512;
+    const count = (outage.bytes.len - outage.start + size - 1) / size;
+    for (0..count) |a| {
+        for (a..count) |b| {
+            if (b != a and (a * 7 + b) % 5 != 0) continue; // a fifth of the pairs
+            var holes: [2][2]usize = undefined;
+            for (&holes, [_]usize{ a, b }) |*hole, i| {
+                const from = outage.start + i * size;
+                hole.* = .{ from, @min(from + size, outage.bytes.len) };
+            }
+            try outage.put(&holes);
+            try outage.expectAll();
+        }
+    }
+}
+
+test "damage to an acknowledged record is refused whatever the queue holds" {
+    var outage = try Outage.init(4, 60);
+    defer outage.deinit();
+    // The last record before the group: cutting there would lose it.
+    try outage.put(&.{.{ outage.before + 200, outage.before + 210 }});
+    try std.testing.expectError(error.Corrupt, openNode(&outage.env));
+    // And one before that.
+    try outage.put(&.{.{ outage.before - 20, outage.before - 10 }});
+    try std.testing.expectError(error.Corrupt, openNode(&outage.env));
+    try outage.put(&.{});
+    try outage.expectAll();
+}
+
+test "an entry under a slot that was signed for another one is refused" {
+    // Both signatures hold on their own. Only the hash in the slot ties them
+    // together, and an ordinary open did not look at it.
+    var outage = try Outage.init(2, 60);
+    defer outage.deinit();
+    const first = try segment.decodeRecord(outage.bytes[outage.start..]);
+    const second = try segment.decodeRecord(outage.bytes[outage.start + first.next_offset ..]);
+    const swapped = try test_alloc.alloc(u8, outage.start + second.next_offset);
+    @memcpy(swapped[0..outage.start], outage.bytes[0..outage.start]);
+    segment.encodeRecord(&first.slot, &second.entry.?, swapped[outage.start..]);
+    const file = try outage.env.tmp.dir.createFile(tio, outage.path[0..outage.path_len], .{});
+    defer file.close(tio);
+    try file.writePositionalAll(tio, swapped, 0);
+    test_alloc.free(swapped);
+    try std.testing.expectError(error.BadSignature, openNode(&outage.env));
 }
 
 test "retain = none compaction leaves a journal that folds on reopen" {

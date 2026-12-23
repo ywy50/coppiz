@@ -436,6 +436,25 @@ pub const Queue = struct {
     }
 };
 
+/// The entries in the bytes of a queue file, which they borrow.
+pub const Records = struct {
+    rest: []const u8,
+
+    /// Null if this is no queue file.
+    pub fn of(bytes: []const u8) ?Records {
+        if (bytes.len < header_len or !std.mem.eql(u8, bytes[0..4], &magic)) return null;
+        if (std.mem.readInt(u16, bytes[4..6], .little) != version) return null;
+        return .{ .rest = bytes[header_len..] };
+    }
+
+    pub fn next(self: *Records) !?entry.Entry {
+        if (self.rest.len == 0) return null;
+        const len = try scanRecord(self.rest);
+        defer self.rest = self.rest[len..];
+        return try entry.decode(self.rest[record_prefix_len..len]);
+    }
+};
+
 fn writeHeader(buf: *[header_len]u8) void {
     buf[0..4].* = magic;
     std.mem.writeInt(u16, buf[4..6], version, .little);
