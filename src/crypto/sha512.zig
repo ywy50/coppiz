@@ -103,33 +103,39 @@ pub fn hashLanes(
         if (h.len + message.len > max_len) return null;
         if (!pad(@alignCast(block), h, message)) return null;
     }
-    const V = @Vector(width, u64);
-    var state: [8]V = undefined;
+    var state: [8]Lane = undefined;
     inline for (&state, iv) |*s, start| s.* = @splat(start);
     const words: *const [width][32]u64 = @ptrCast(&blocks);
-    for (0..2) |half| {
-        @setRuntimeSafety(false); // fixed sizes and wrapping arithmetic only
-        var w: [16]V = undefined;
-        var ready: [80]V = undefined;
-        inline for (0..80) |t| {
-            if (t < 16) {
-                var column: [width]u64 = undefined;
-                inline for (&column, words) |*lane, *message| lane.* = message[16 * half + t];
-                w[t] = @byteSwap(@as(V, column));
-            } else {
-                w[t % 16] +%= small0(w[(t + 1) % 16]) +% w[(t + 9) % 16] +%
-                    small1(w[(t + 14) % 16]);
-            }
-            ready[t] = w[t % 16] +% @as(V, @splat(round_constants[t]));
-        }
-        rounds(V, &state, &ready);
-    }
+    for (0..2) |half| compressLanes(&state, words, 16 * half);
     var out: [width]Digest = undefined;
     inline for (state, 0..) |v, i| {
         const lanes: [width]u64 = v;
         inline for (&out, lanes) |*digest, lane| digest[i] = lane;
     }
     return out;
+}
+
+const Lane = @Vector(width, u64);
+
+/// One block of every message, from word `first` on. Not inlined: the rounds
+/// are 20 KiB of code, and several lengths of head share them.
+noinline fn compressLanes(state: *[8]Lane, words: *const [width][32]u64, first: usize) void {
+    @setEvalBranchQuota(10_000);
+    @setRuntimeSafety(false); // fixed sizes and wrapping arithmetic only
+    var w: [16]Lane = undefined;
+    var ready: [80]Lane = undefined;
+    inline for (0..80) |t| {
+        if (t < 16) {
+            var column: [width]u64 = undefined;
+            inline for (&column, words) |*lane, *message| lane.* = message[first + t];
+            w[t] = @byteSwap(@as(Lane, column));
+        } else {
+            w[t % 16] +%= small0(w[(t + 1) % 16]) +% w[(t + 9) % 16] +%
+                small1(w[(t + 14) % 16]);
+        }
+        ready[t] = w[t % 16] +% @as(Lane, @splat(round_constants[t]));
+    }
+    rounds(Lane, state, &ready);
 }
 
 inline fn rounds(comptime T: type, state: *[8]T, ready: *const [80]T) void {
