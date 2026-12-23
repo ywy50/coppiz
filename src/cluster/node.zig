@@ -1015,10 +1015,13 @@ pub const ClusterNode = struct {
         if (!leads) return;
         if (!self.commit()) return; // what is not durable stays queued
         if (!refused) return self.node.queue.clear();
+        var slotted = std.ArrayListUnmanaged(entry.ScopedId).empty;
+        defer slotted.deinit(self.allocator);
         for (pending.items) |en| {
             if (!self.entryKnown(en.journal, en.id())) continue;
-            self.node.queue.remove(en.journal, en.id()) catch {};
+            try slotted.append(self.allocator, en.scopedId());
         }
+        self.node.queue.removeAll(slotted.items) catch {};
     }
 
     fn foldFor(self: *ClusterNode, journal_id: [16]u8) ?*chain.FoldState {
@@ -2690,15 +2693,24 @@ pub const ClusterNode = struct {
 
     /// Drops entries of mine from the queue now that their slots are durable.
     fn trimQueue(self: *ClusterNode, group: []const Staged) void {
+        if (self.node.queue.queued_bytes == 0) return;
+        var ids: [32]entry.ScopedId = undefined;
+        var n: usize = 0;
         for (group) |item| switch (item.origin) {
             // The leader does not queue its own writes (`writeOwn`), and
             // drops what an earlier term left there as a whole.
             .client, .local, .queue => {},
             .forward, .slot, .page => {
                 if (!std.mem.eql(u8, &item.id.id.author, &self.node.member_id)) continue;
-                self.node.queue.remove(item.id.journal, item.id.id) catch {};
+                if (n == ids.len) {
+                    self.node.queue.removeAll(&ids) catch {};
+                    n = 0;
+                }
+                ids[n] = item.id;
+                n += 1;
             },
         };
+        self.node.queue.removeAll(ids[0..n]) catch {};
     }
 
     /// Tells whoever wrote an entry what became of it.

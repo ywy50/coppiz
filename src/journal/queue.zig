@@ -269,6 +269,66 @@ pub const Queue = struct {
         self.queued_bytes = @intCast(kept.items.len);
     }
 
+    /// `remove` for several entries, with one read and at most one rewrite of
+    /// the file. The file ends up as the single removals would leave it.
+    pub fn removeAll(self: *Queue, ids: []const entry.ScopedId) !void {
+        if (self.queued_bytes == 0 or ids.len == 0) return;
+        const len = try self.file.length(self.io);
+        const bytes = try self.allocator.alloc(u8, @intCast(len));
+        defer self.allocator.free(bytes);
+        const records = bytes[header_len..];
+        if (try self.file.readPositionalAll(self.io, records, header_len) != records.len)
+            return error.Truncated;
+        var kept: usize = 0;
+        var moved = false;
+        var off: usize = 0;
+        while (off < records.len) {
+            const rec_len = try scanRecord(records[off..]);
+            const en = try entry.decode(records[off + record_prefix_len .. off + rec_len]);
+            const goes = for (ids) |id| {
+                if (std.meta.eql(id, en.scopedId())) break true;
+            } else false;
+            if (!goes) {
+                if (kept != off) {
+                    moved = true;
+                    @memmove(records[kept..][0..rec_len], records[off..][0..rec_len]);
+                }
+                kept += rec_len;
+            }
+            off += rec_len;
+        }
+        if (kept == records.len) return;
+        if (!moved) {
+            // Only the end of the file goes; see `clear`.
+            try self.file.setLength(self.io, header_len + kept);
+            self.queued_bytes = kept;
+            return;
+        }
+        // By rename, for the reason `remove` gives.
+        writeHeader(bytes[0..header_len]);
+        const tmp = try self.dir.createFile(self.io, "unslotted.queue.tmp", .{
+            .read = true,
+            .truncate = true,
+            .permissions = store.data_file_perm,
+        });
+        errdefer {
+            tmp.close(self.io);
+            self.dir.deleteFile(self.io, "unslotted.queue.tmp") catch {};
+        }
+        try tmp.writePositionalAll(self.io, bytes[0 .. header_len + kept], 0);
+        try std.Io.Dir.rename(
+            self.dir,
+            "unslotted.queue.tmp",
+            self.dir,
+            "unslotted.queue",
+            self.io,
+        );
+        const old = self.file;
+        self.file = tmp;
+        old.close(self.io);
+        self.queued_bytes = kept;
+    }
+
     /// Empties the queue (all queued entries have been slotted).
     pub fn clear(self: *Queue) !void {
         // No sync (RFC 0003, Option A): the entry is removed from the queue
@@ -609,4 +669,40 @@ test "a queue record length near max u32 is Truncated, not a wrap-around slice" 
     var q = try Queue.open(test_alloc, tio, env.tmp.dir, 1 << 20, .every);
     defer q.deinit();
     try std.testing.expectEqual(@as(u64, 0), q.queued_bytes);
+}
+
+test "removing several entries at once leaves the file that single removals leave" {
+    const jid = "0123456789abcdef".*;
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    for (0..60) |_| {
+        var files: [2][]u8 = undefined;
+        const count = 1 + random.uintLessThan(usize, 9);
+        const gone = random.int(u16);
+        for (&files, 0..) |*file, at_once| {
+            var env = TestEnv.init();
+            defer env.deinit();
+            var queue = try Queue.open(test_alloc, tio, env.tmp.dir, 1 << 20, .never);
+            defer queue.deinit();
+            var ids: [10]entry.ScopedId = undefined;
+            var n: usize = 0;
+            for (0..count + 1) |i| {
+                var en = testEntry(("payloads" ++ "differ")[0 .. i % 14]);
+                en.author_seq = i;
+                // The last one is asked for but was never queued.
+                if (i < count) try queue.append(&en);
+                if (i == count or gone >> @intCast(i) & 1 == 1) {
+                    ids[n] = en.scopedId();
+                    n += 1;
+                }
+            }
+            if (at_once == 1) {
+                try queue.removeAll(ids[0..n]);
+            } else for (ids[0..n]) |id| try queue.remove(jid, id.id);
+            file.* = try env.tmp.dir.readFileAlloc(tio, "unslotted.queue", test_alloc, .unlimited);
+            try std.testing.expectEqual(file.len - header_len, queue.queued_bytes);
+        }
+        defer for (files) |file| test_alloc.free(file);
+        try std.testing.expectEqualSlices(u8, files[0], files[1]);
+    }
 }
