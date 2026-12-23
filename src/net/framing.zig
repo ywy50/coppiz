@@ -60,6 +60,17 @@ pub const read_chunk_bytes: usize = 64 * 1024;
 /// larger than the first chunk or twice the delivery, and a large body costs a
 /// handful of steps rather than one per chunk.
 pub fn readFrame(allocator: std.mem.Allocator, reader: *std.Io.Reader) ReadError![]u8 {
+    return readFrameExpecting(allocator, reader, read_chunk_bytes);
+}
+
+/// `readFrame` for a reader that asked for up to `expected` bytes: it makes
+/// room for that many at once, since the size is its own choice rather than the
+/// peer's claim. A longer body is still committed as it arrives.
+pub fn readFrameExpecting(
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    expected: usize,
+) ReadError![]u8 {
     var hdr: [len_bytes]u8 = undefined;
     reader.readSliceAll(&hdr) catch |err| switch (err) {
         error.EndOfStream => return error.EndOfStream,
@@ -67,7 +78,7 @@ pub fn readFrame(allocator: std.mem.Allocator, reader: *std.Io.Reader) ReadError
     };
     const len = std.mem.readInt(u32, &hdr, .little);
     if (len > max_body_bytes) return error.OversizedFrame;
-    var body = try allocUnfilled(allocator, @min(len, read_chunk_bytes));
+    var body = try allocUnfilled(allocator, @min(len, @max(expected, read_chunk_bytes)));
     errdefer allocator.free(body);
     var got: usize = 0;
     while (true) {

@@ -22,16 +22,17 @@ pub const Conn = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
     ) RecvError![]u8,
-    send_frame: *const fn (ctx: *anyopaque, io: std.Io, body: []const u8) SendError!void,
-    shutdown_fn: *const fn (ctx: *anyopaque, io: std.Io) void,
-    close_fn: *const fn (ctx: *anyopaque, io: std.Io) void,
     /// See `recvUntil`; an implementation that cannot bound a read leaves it out.
     recv_until_fn: ?*const fn (
         ctx: *anyopaque,
         io: std.Io,
         allocator: std.mem.Allocator,
         deadline: std.Io.Timeout,
+        expected: usize,
     ) RecvUntilError!?[]u8 = null,
+    send_frame: *const fn (ctx: *anyopaque, io: std.Io, body: []const u8) SendError!void,
+    shutdown_fn: *const fn (ctx: *anyopaque, io: std.Io) void,
+    close_fn: *const fn (ctx: *anyopaque, io: std.Io) void,
 
     pub fn recv(self: *const Conn, io: std.Io, allocator: std.mem.Allocator) RecvError![]u8 {
         return self.recv_frame(self.ctx, io, allocator);
@@ -43,15 +44,17 @@ pub const Conn = struct {
     /// is delivered. Null, with nothing read, when this connection or this
     /// `Io` cannot bound a read; the caller then needs a second task. A
     /// timeout can leave part of a frame consumed, so the connection is of no
-    /// further use.
+    /// further use. `expected` is the size of reply the caller asked for, see
+    /// `framing.readFrameExpecting`; zero when it did not ask for one.
     pub fn recvUntil(
         self: *const Conn,
         io: std.Io,
         allocator: std.mem.Allocator,
         deadline: std.Io.Timeout,
+        expected: usize,
     ) RecvUntilError!?[]u8 {
         const recv_until = self.recv_until_fn orelse return null;
-        return recv_until(self.ctx, io, allocator, deadline);
+        return recv_until(self.ctx, io, allocator, deadline, expected);
     }
 
     pub fn send(self: *const Conn, io: std.Io, body: []const u8) SendError!void {
@@ -257,6 +260,7 @@ pub const TcpConn = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         deadline: std.Io.Timeout,
+        expected: usize,
     ) RecvUntilError!?[]u8 {
         if (!TcpReader.canTime(io)) return null;
         const self: *TcpConn = @ptrCast(@alignCast(ctx));
@@ -265,7 +269,7 @@ pub const TcpConn = struct {
         reader.deadline = deadline;
         defer reader.deadline = .none;
         reader.stopped = null;
-        return framing.readFrame(allocator, &reader.interface) catch |err| {
+        return framing.readFrameExpecting(allocator, &reader.interface, expected) catch |err| {
             if (err == error.ReadFailed) if (reader.stopped) |stopped| return stopped;
             return err;
         };
@@ -302,10 +306,10 @@ pub const TcpConn = struct {
         return .{
             .ctx = self,
             .recv_frame = recvFrame,
+            .recv_until_fn = recvFrameUntil,
             .send_frame = sendFrame,
             .shutdown_fn = shutdownFn,
             .close_fn = closeFn,
-            .recv_until_fn = recvFrameUntil,
         };
     }
 };
@@ -1651,7 +1655,7 @@ test "a deadline bounds the whole frame, not each read of it" {
     const start = std.Io.Clock.awake.now(tio);
     try std.testing.expectError(
         error.Timeout,
-        pair.near.recvUntil(tio, test_alloc, afterMs(100)),
+        pair.near.recvUntil(tio, test_alloc, afterMs(100), 0),
     );
     const took = start.durationTo(std.Io.Clock.awake.now(tio)).toMilliseconds();
     try std.testing.expect(took >= 90 and took < 3_000);
@@ -1665,7 +1669,7 @@ test "a frame that trickles in before the deadline is delivered" {
     try group.concurrent(tio, trickle, .{ pair.far, "\x06\x00\x00\x00slowly", 5 });
     // Null would mean the threaded `Io` no longer takes the timed path, and
     // that every CLI command is back to a second thread per reply.
-    const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(20_000))).?;
+    const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(20_000), 0)).?;
     defer test_alloc.free(body);
     try std.testing.expectEqualStrings("slowly", body);
     try group.await(tio);
@@ -1675,12 +1679,12 @@ test "a frame already queued is delivered even past the deadline" {
     const pair = try TcpPair.open();
     defer pair.close();
     try pair.far.send(tio, "in time");
-    const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(-50))).?;
+    const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(-50), 0)).?;
     defer test_alloc.free(body);
     try std.testing.expectEqualStrings("in time", body);
     try std.testing.expectError(
         error.Timeout,
-        pair.near.recvUntil(tio, test_alloc, afterMs(-50)),
+        pair.near.recvUntil(tio, test_alloc, afterMs(-50), 0),
     );
 }
 
@@ -1693,12 +1697,12 @@ test "a read under a deadline reports a close and an oversized frame by name" {
     try writer.interface.writeAll(&prefix);
     try std.testing.expectError(
         error.OversizedFrame,
-        pair.near.recvUntil(tio, test_alloc, afterMs(20_000)),
+        pair.near.recvUntil(tio, test_alloc, afterMs(20_000), 0),
     );
     pair.far.shutdown(tio);
     try std.testing.expectError(
         error.EndOfStream,
-        pair.near.recvUntil(tio, test_alloc, afterMs(20_000)),
+        pair.near.recvUntil(tio, test_alloc, afterMs(20_000), 0),
     );
 }
 
