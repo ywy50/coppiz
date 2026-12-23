@@ -27,6 +27,7 @@ const std = @import("std");
 const crypto = std.crypto;
 const journal = @import("../journal/journal.zig");
 const chain = @import("../journal/chain.zig");
+const expiry = @import("../journal/expiry.zig");
 const entry = @import("../journal/entry.zig");
 const slot = @import("../journal/slot.zig");
 const segment = @import("../journal/segment.zig");
@@ -200,6 +201,8 @@ const Mailbox = struct {
     /// given it: whoever posts first after that instant queues it before its
     /// own event, and the loop's own sleep ends then when nobody posts.
     tick_at: u64 = never,
+    /// The first tick passed over since the last one; see `skipTicksUntil`.
+    skipped_from: u64 = never,
     /// The distance between two ticks; the loop recomputes it from settings.
     tick_ms: *const std.atomic.Value(u32),
 
@@ -221,6 +224,7 @@ const Mailbox = struct {
     fn tickIfDue(self: *Mailbox, now: u64) void {
         if (now < self.tick_at) return;
         self.tick_at = now + self.tick_ms.load(.acquire);
+        self.skipped_from = never;
         self.events.append(self.allocator, .tick) catch {};
     }
 
@@ -247,6 +251,32 @@ const Mailbox = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.tick_at = at;
+    }
+
+    /// Passes over the ticks before `due`, keeping the later ones where they
+    /// were. The first one passed over is kept in `skipped_from`.
+    fn skipTicksUntil(self: *Mailbox, io: std.Io, due: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (due <= self.tick_at) return;
+        self.skipped_from = @min(self.skipped_from, self.tick_at);
+        self.tick_at = if (due == never) never else self.gridAt(due);
+    }
+
+    /// Takes back what `skipTicksUntil` passed over and has not come yet.
+    fn resumeTicks(self: *Mailbox, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.skipped_from == never) return;
+        self.tick_at = @min(self.tick_at, self.gridAt(monotonicMs(io)));
+        self.skipped_from = never;
+    }
+
+    /// The first tick at or after `at`, had none been passed over.
+    fn gridAt(self: *Mailbox, at: u64) u64 {
+        const tick = self.tick_ms.load(.acquire);
+        const late = at -| self.skipped_from;
+        return self.skipped_from +| (late / tick + @intFromBool(late % tick != 0)) *| tick;
     }
 
     /// Sleeps until something is posted or the next tick is due.
@@ -325,6 +355,8 @@ const Origin = union(enum) {
     client: u64,
     /// An embedded host's append.
     local: *LocalCompletion,
+    /// An entry of mine from the queue, whose writer may still be waiting.
+    queue,
     /// A follower's forward; the broadcast is its answer.
     forward: u64,
     /// The leader's live broadcast.
@@ -436,6 +468,10 @@ pub const ClusterNode = struct {
     /// requestSync is a silent no-op while the flag is set (bug
     /// 2026-08-30-sync-in-flight-stuck).
     sync_started_at_ms: u64 = 0,
+    /// Whether the last page a backfill applied was full, so that the loop
+    /// asks for the next one at once. The first and the last request of each
+    /// journal still wait for a tick.
+    page_was_full: bool = false,
     /// Whether this member is backfilling (never leader-eligible). Atomic
     /// because the suite's waits observe it from the test thread while the
     /// node loop writes it, and a plain `bool` made that a data race - UB,
@@ -497,6 +533,12 @@ pub const ClusterNode = struct {
     /// payloads.
     merge_pending_leaves: std.ArrayListUnmanaged(entry.Entry) = .empty,
 
+    /// Journals whose store is known to end at the fold's head. It can end
+    /// later: the losing side of a partition folds back to the common prefix
+    /// before its data records are gone. So a walk has to have come back
+    /// empty once, and `refold` forgets it (`seek`).
+    tails: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
+
     /// Seed addresses not yet connected to any member, with the next
     /// retry time (the admitter may not be listening when a joiner starts).
     seed_retry: std.StringHashMapUnmanaged(u64) = .empty,
@@ -507,6 +549,9 @@ pub const ClusterNode = struct {
     next_checkpoint_ms: std.AutoHashMapUnmanaged([16]u8, u64) = .empty,
     last_scan_head: std.AutoHashMapUnmanaged([16]u8, slot.Position) = .empty,
 
+    /// Whether anything has happened since the last tick that a tick could
+    /// act on, other than time passing (`nextTick`).
+    stirred: bool = true,
     /// Set by the running loop, which ends every group it opens. Whoever
     /// drives the handlers directly gets each entry synced on its own.
     grouping: bool = false,
@@ -565,6 +610,7 @@ pub const ClusterNode = struct {
         self.releaseLocalWaiters();
         self.pending_locals.deinit(self.allocator);
         self.sync_cursors.deinit(self.allocator);
+        self.tails.deinit(self.allocator);
         self.my_seq.deinit(self.allocator);
         var bit = self.merge_buffers.valueIterator();
         while (bit.next()) |buf| buf.deinit(self.allocator);
@@ -903,6 +949,13 @@ pub const ClusterNode = struct {
                 try c.pending.append(c.self.allocator, copy);
             }
         }.cb);
+        // As the leader every entry is slotted here, so the queue is dropped
+        // as a whole at the end instead of being rewritten for each. A crash
+        // before that finds slotted entries in it, which are skipped.
+        const leads = self.isLeader();
+        self.node.keep_queued = leads;
+        defer self.node.keep_queued = false;
+        var refused = false;
         for (pending.items) |en| {
             if (self.entryKnown(en.journal, en.id())) {
                 // The slot landed while this member was backfilling or
@@ -910,30 +963,28 @@ pub const ClusterNode = struct {
                 // on this entry is resolved here, before the queue drops it
                 // (bug 2026-08-28-localappend-completion-lost).
                 self.completePendingFor(&en);
-                self.node.queue.remove(en.journal, en.id()) catch {};
+                if (!leads) self.node.queue.remove(en.journal, en.id()) catch {};
                 continue;
             }
-            if (self.isLeader()) {
-                _ = self.slotAndBroadcast(&en, false) catch |err| {
+            if (leads) {
+                self.slotData(&en, .queue) catch |err| {
+                    refused = true;
                     // The embedded host's completion and the wire client's
                     // ack are resolved on both outcomes, with the refusal on
                     // the error path — otherwise the host hangs (bug
                     // 2026-08-29-reforward-queue-loses-local-completion).
-                    if (self.pending_clients.fetchRemove(en.scopedId())) |kv| {
-                        self.ackClient(kv.value, en.scopedId(), clientRefusalName(err)) catch {};
-                    }
-                    if (self.pending_locals.fetchRemove(en.scopedId())) |kv| {
-                        completeLocal(kv.value, self.io, undefined, clientRefusalName(err));
-                    }
-                    continue;
+                    self.refusePending(en.scopedId(), clientRefusalName(err));
                 };
-                self.completePendingFor(&en);
-                if (self.pending_clients.fetchRemove(en.scopedId())) |kv| {
-                    self.ackClient(kv.value, en.scopedId(), "") catch {};
-                }
             } else {
                 self.sendForward(&en) catch continue;
             }
+        }
+        if (!leads) return;
+        if (!self.commit()) return; // what is not durable stays queued
+        if (!refused) return self.node.queue.clear();
+        for (pending.items) |en| {
+            if (!self.entryKnown(en.journal, en.id())) continue;
+            self.node.queue.remove(en.journal, en.id()) catch {};
         }
     }
 
@@ -969,7 +1020,12 @@ pub const ClusterNode = struct {
         self.mailbox.setTick(self.io, monotonicMs(self.io) + self.tick_ms.load(.acquire));
         self.bootstrapDial();
         self.grouping = true;
+        var skipping = false;
         while (true) {
+            if (skipping and self.stirred) {
+                skipping = false;
+                self.mailbox.resumeTicks(self.io);
+            }
             const ev = self.mailbox.pop() orelse ev: {
                 if (self.mailbox.take(self.io)) continue;
                 // Nobody else is waiting to share the sync.
@@ -979,7 +1035,14 @@ pub const ClusterNode = struct {
             if (!staysInGroup(ev)) _ = self.commit();
             switch (ev) {
                 .stop => return,
-                .tick => self.onTick() catch self.fatal(),
+                .tick => {
+                    self.onTick() catch self.fatal();
+                    // A harness's clock says nothing about when to wake up.
+                    skipping = self.options.elapsed_clock.read_fn == monotonicElapsedMs;
+                    if (skipping) if (self.nextTick()) |due| {
+                        self.mailbox.skipTicksUntil(self.io, due);
+                    };
+                },
                 .local_append => |a| self.onLocalAppend(a),
                 .local_read => |r| self.onLocalRead(r),
                 .conn_ready => |ready| self.onConnReady(
@@ -991,6 +1054,10 @@ pub const ClusterNode = struct {
                     // Operator refusals are acked inside the handler. Anything
                     // that still errors here isolates the peer, not the loop.
                     self.onFrame(f.conn_id, f.body) catch self.closeConn(f.conn_id);
+                    if (self.page_was_full) {
+                        self.page_was_full = false;
+                        self.driveBackfill() catch self.fatal();
+                    }
                 },
                 .peer_gone => |conn_id| self.onPeerGone(conn_id),
                 .dial_failed => |address| {
@@ -1194,6 +1261,7 @@ pub const ClusterNode = struct {
     // -- events --------------------------------------------------------------
 
     fn onConnReady(self: *ClusterNode, conn: net.transport.Conn, outbound: bool) !void {
+        self.stirred = true;
         const conn_id = self.next_conn_id;
         self.next_conn_id += 1;
         errdefer conn.close(self.io);
@@ -1206,6 +1274,7 @@ pub const ClusterNode = struct {
     }
 
     fn onPeerGone(self: *ClusterNode, conn_id: u64) void {
+        self.stirred = true;
         // A dead conn can strand an in-flight sync or a merge; release both.
         self.sync_in_flight = false;
         if (self.merging_to == conn_id) self.merging_to = null;
@@ -1237,6 +1306,7 @@ pub const ClusterNode = struct {
     }
 
     fn onDialFailed(self: *ClusterNode, address: []const u8) void {
+        self.stirred = true;
         var mit = self.members.valueIterator();
         while (mit.next()) |ms| {
             if (std.mem.eql(u8, ms.address, address)) {
@@ -1286,6 +1356,11 @@ pub const ClusterNode = struct {
             return;
         }
         switch (msg) {
+            // `onHeartbeat` decides for itself.
+            .heartbeat, .read_req, .members_req => {},
+            else => self.stirred = true,
+        }
+        switch (msg) {
             .hello => |h| try self.onHello(conn_id, h),
             .hello_ack => |a| try self.onHelloAck(conn_id, a),
             .append => |a| try self.onAppend(conn_id, a),
@@ -1322,7 +1397,76 @@ pub const ClusterNode = struct {
         };
     }
 
+    /// When the next tick can do anything, given that nothing happens before
+    /// it: a tick only compares the time with what the last one and the
+    /// events since then left behind. Null when it has to be the next one,
+    /// because work is under way that ticks drive or retry. `Mailbox.never`
+    /// when only an event can give it something to do.
+    ///
+    /// Every reading of the clock in `onTick` has its line here.
+    pub fn nextTick(self: *ClusterNode) ?u64 {
+        if (self.stirred or self.isSyncing() or self.sync_in_flight) return null;
+        var due: u64 = Mailbox.never;
+        const suspect_after = self.settingU64("cluster.suspect_after_ms", 5000);
+        const evict_after = self.settingU64("membership.evict_after_ms", 0);
+        if (self.isLeader()) {
+            // Refused entries are tried again on each tick.
+            if (self.node.queue.queued_bytes != 0) return null;
+            // The checkpoint cadence runs on the wall clock, which can step.
+            var it = self.node.journals.valueIterator();
+            while (it.next()) |js| if (cleanupEnabled(&js.*.fold)) return null;
+        }
+        var mit = self.members.iterator();
+        while (mit.next()) |kv| {
+            const ms = kv.value_ptr;
+            if (ms.state != .lost and ms.last_heard_ms != 0) {
+                due = @min(due, ms.last_heard_ms +| suspect_after);
+            }
+            if (ms.conn_id != null) {
+                due = @min(due, ms.next_heartbeat_ms);
+            } else if (ms.dial_at_ms != 0) {
+                due = @min(due, ms.dial_at_ms);
+            }
+            if (self.evictable(kv.key_ptr.*, ms, evict_after)) {
+                due = @min(due, ms.last_heard_ms +| evict_after);
+            }
+        }
+        var sit = self.seed_retry.iterator();
+        while (sit.next()) |seed| {
+            if (!self.connectedTo(seed.key_ptr.*)) due = @min(due, seed.value_ptr.*);
+        }
+        return due;
+    }
+
+    /// Whether the leader has this member to evict once it has been lost for
+    /// `evict_after`. One the fold no longer holds has left already.
+    fn evictable(
+        self: *ClusterNode,
+        id: [16]u8,
+        ms: *const MemberState,
+        evict_after: u64,
+    ) bool {
+        return evict_after > 0 and self.isLeader() and ms.state == .lost and
+            ms.last_heard_ms != 0 and self.node.control.memberById(id) != null;
+    }
+
+    fn connectedTo(self: *ClusterNode, address: []const u8) bool {
+        var it = self.members.valueIterator();
+        while (it.next()) |ms| {
+            if (ms.conn_id != null and std.mem.eql(u8, ms.address, address)) return true;
+        }
+        return false;
+    }
+
+    /// Whether checkpoints can remove anything from this journal.
+    fn cleanupEnabled(fold: *const chain.FoldState) bool {
+        const ttl = fold.settings.getEnum(schema.keyIndex("ttl.enforce").?);
+        const stale = fold.settings.getEnum(schema.keyIndex("stale.enforce").?);
+        return !std.mem.eql(u8, ttl, "off") or !std.mem.eql(u8, stale, "off");
+    }
+
     fn onTick(self: *ClusterNode) !void {
+        self.stirred = false;
         const now = self.elapsedMs();
         self.updateTick();
         const heartbeat_ms = self.settingU64("cluster.heartbeat_ms", 1000);
@@ -1341,6 +1485,7 @@ pub const ClusterNode = struct {
 
         // Reconcile membership (joins folded), heartbeats, failure detection.
         try self.syncMembersFromFold();
+        var beat: ?[2 + message.heartbeat_len]u8 = null;
         var mit = self.members.keyIterator();
         while (mit.next()) |id| {
             const ms = self.members.getPtr(id.*) orelse continue;
@@ -1381,7 +1526,10 @@ pub const ClusterNode = struct {
                 // live lowering of the interval had the same lag.
                 const waiting = ms.next_heartbeat_ms -| now;
                 if (now >= ms.next_heartbeat_ms or waiting > heartbeat_ms) {
-                    self.sendHeartbeat(ms) catch {};
+                    if (beat == null) beat = self.heartbeatFrame();
+                    if (self.conns.getPtr(ms.conn_id.?)) |cs| {
+                        cs.conn.send(self.io, &beat.?) catch {};
+                    }
                     ms.next_heartbeat_ms = now + heartbeat_ms;
                 }
             } else if (ms.dial_at_ms != 0 and now >= ms.dial_at_ms) {
@@ -1397,8 +1545,8 @@ pub const ClusterNode = struct {
             defer targets.deinit(self.allocator);
             var kit = self.members.keyIterator();
             while (kit.next()) |id| {
-                const ms = self.members.get(id.*) orelse continue;
-                if (ms.state == .lost and ms.last_heard_ms != 0 and
+                const ms = self.members.getPtr(id.*) orelse continue;
+                if (self.evictable(id.*, ms, evict_after) and
                     now -| ms.last_heard_ms >= evict_after)
                 {
                     try targets.append(self.allocator, id.*);
@@ -1429,15 +1577,7 @@ pub const ClusterNode = struct {
         var sit = self.seed_retry.iterator();
         while (sit.next()) |seed_entry| {
             if (now < seed_entry.value_ptr.*) continue;
-            var connected = false;
-            var cmit = self.members.valueIterator();
-            while (cmit.next()) |ms| {
-                if (ms.conn_id != null and std.mem.eql(u8, ms.address, seed_entry.key_ptr.*)) {
-                    connected = true;
-                    break;
-                }
-            }
-            if (connected) continue;
+            if (self.connectedTo(seed_entry.key_ptr.*)) continue;
             self.spawnDial(self.allocator.dupe(u8, seed_entry.key_ptr.*) catch continue);
             seed_entry.value_ptr.* = now + 2000;
         }
@@ -1536,12 +1676,7 @@ pub const ClusterNode = struct {
                     // `reforwardQueue`'s branch acks the waiters and moves
                     // on; both queue-drain paths now do (bug
                     // 2026-08-28-sweep3-slotqueued-refusal-fatal).
-                    if (c.self.pending_clients.fetchRemove(en.scopedId())) |kv| {
-                        c.self.ackClient(kv.value, en.scopedId(), clientRefusalName(err)) catch {};
-                    }
-                    if (c.self.pending_locals.fetchRemove(en.scopedId())) |kv| {
-                        completeLocal(kv.value, c.self.io, undefined, clientRefusalName(err));
-                    }
+                    c.self.refusePending(en.scopedId(), clientRefusalName(err));
                     return;
                 };
                 if (c.self.pending_clients.fetchRemove(en.scopedId())) |kv| {
@@ -1570,11 +1705,7 @@ pub const ClusterNode = struct {
             const jid = entry_kv.key_ptr.*;
             const js = self.node.journals.get(jid) orelse continue;
             const fold = &js.fold;
-            const enforce = fold.settings.getEnum(schema.keyIndex("ttl.enforce").?);
-            const stale_enforce = fold.settings.getEnum(schema.keyIndex("stale.enforce").?);
-            const cleanup_enabled = !std.mem.eql(u8, enforce, "off") or
-                !std.mem.eql(u8, stale_enforce, "off");
-            if (!cleanup_enabled) continue;
+            if (!cleanupEnabled(fold)) continue;
             const head = fold.head orelse continue;
 
             const every = fold.settings.getU64(schema.keyIndex("checkpoint.every_ms").?);
@@ -1596,11 +1727,7 @@ pub const ClusterNode = struct {
                     true;
                 if (!dirty) continue;
                 try self.last_scan_head.put(self.allocator, jid, head);
-                const removed =
-                    self.node.checkpointRemovalSet(jid, head, @intCast(now)) catch continue;
-                const pending = removableBytes(removed, fold);
-                self.allocator.free(removed);
-                emit = pending >= pending_cap;
+                emit = removableReaches(fold, now, pending_cap);
             }
             if (!emit) continue;
 
@@ -1628,17 +1755,33 @@ pub const ClusterNode = struct {
         }
     }
 
-    /// The payload bytes a removal set would reclaim (PRD 0002
-    /// `checkpoint.pending_bytes`).
-    fn removableBytes(
-        removed: []const entry.Id,
-        fold: *const chain.FoldState,
-    ) u64 {
+    /// Whether a checkpoint at the head, stamped `now`, would reclaim at
+    /// least `cap` payload bytes (PRD 0002 `checkpoint.pending_bytes`). The
+    /// rule is `expiry.removalSet`'s with nothing skipped, applied to the
+    /// entries in place and only until the answer is known: building the set
+    /// copies every entry of the journal, on each tick that saw new data.
+    fn removableReaches(fold: *const chain.FoldState, now: u64, cap: u64) bool {
         var total: u64 = 0;
-        for (removed) |id| {
-            if (fold.entries.get(id)) |info| total +|= info.payload_len;
+        if (total >= cap) return true;
+        if (!expiry.canRemoveAnything(
+            &fold.settings,
+            fold.may_expire_delete,
+            fold.may_remove_stale,
+        )) return false;
+        const cleanup = fold.settings.getEnum(schema.keyIndex("stale.cleanup").?);
+        const stale_goes = std.mem.eql(u8, cleanup, "delete");
+        var it = fold.entries.valueIterator();
+        while (it.next()) |info| {
+            const past = info.expires_at_ms != null and info.expires_at_ms.? <= now;
+            const goes = switch (info.ttl_action) {
+                .delete => past or (stale_goes and info.stale_marked),
+                .mark_stale => stale_goes and (past or info.stale_marked),
+            };
+            if (!goes) continue;
+            total +|= info.payload_len;
+            if (total >= cap) return true;
         }
-        return total;
+        return false;
     }
 
     /// The connection to sync from: any connected member (the admitter
@@ -1685,11 +1828,97 @@ pub const ClusterNode = struct {
     ) error{ StopServing, OutOfMemory }!void {
         const size = segment.recordSize(sl, en);
         if (bytes.* > 0 and bytes.* + size > @as(usize, max_bytes)) return error.StopServing;
-        const buf = try self.allocator.alloc(u8, size);
-        defer self.allocator.free(buf);
-        segment.encodeRecord(sl, en, buf);
-        try records.appendSlice(self.allocator, buf);
+        // Four steps to a full page rather than one per half again; never more
+        // room than the page may use, unless this one record needs it.
+        const need = records.items.len + size;
+        if (need > records.capacity) try records.ensureTotalCapacityPrecise(
+            self.allocator,
+            @max(need, @min(records.capacity *| 4, max_bytes)),
+        );
+        segment.encodeRecord(sl, en, records.addManyAsSliceAssumeCapacity(size));
         bytes.* += size;
+    }
+
+    /// A page of records under construction, already the body of the frame
+    /// that will carry it: `head_len` bytes for the caller to fill in, then
+    /// the records.
+    const Page = struct {
+        self: *ClusterNode,
+        body: std.ArrayListUnmanaged(u8) = .empty,
+        /// Of records, in `body`.
+        bytes: usize = 0,
+        max_bytes: u32,
+        /// Just past the last record on the page.
+        next: slot.Position,
+
+        fn init(self: *ClusterNode, head_len: usize, max_bytes: u32, next: slot.Position) !Page {
+            const max = @min(max_bytes, net.framing.max_body_bytes);
+            var page = Page{ .self = self, .max_bytes = max, .next = next };
+            try page.body.ensureTotalCapacityPrecise(self.allocator, head_len + 2);
+            page.body.items.len = head_len;
+            return page;
+        }
+
+        /// A `retain = none` compacted record has no entry, but its slot is
+        /// still a link in the chain: the next full record chains to this
+        /// slot's hash. Dropping it from a sync page left the requester
+        /// unable to chain that record to its own head, so `onSyncPage`
+        /// treated it as a divergence and never advanced the cursor - the
+        /// same window was re-requested on every tick and the backfill never
+        /// terminated (bug 2026-08-28-sweep3-backfill-compacted-chain-loop).
+        /// The wire read serves the same marker, so it matches the local
+        /// read's (removed) row (bug 2026-08-29-wire-read-drops-compacted-slots).
+        fn add(page: *Page, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+            if (en) |e| {
+                try page.self.encodeRecordIntoPage(
+                    &page.body,
+                    sl,
+                    e,
+                    &page.bytes,
+                    page.max_bytes,
+                );
+            } else {
+                const size = segment.slotOnlyRecordSize();
+                if (page.bytes > 0 and page.bytes + size > @as(usize, page.max_bytes))
+                    return error.StopServing;
+                const out = try page.body.addManyAsSlice(page.self.allocator, size);
+                segment.encodeSlotOnlyRecord(sl, out);
+                page.bytes += size;
+            }
+            page.next = sl.position().next();
+        }
+    };
+
+    /// Sends a page whose frame has been completed.
+    fn sendPage(self: *ClusterNode, conn_id: u64, page: *const Page) !void {
+        _ = self.commit();
+        const cs = self.conns.get(conn_id) orelse return error.NoConn;
+        try cs.conn.send(self.io, page.body.items);
+    }
+
+    /// Where a walk of a journal from `from` finds its first record, or null
+    /// when nothing is stored at or after `from`. The store itself only finds
+    /// a position it holds, and otherwise reads the whole journal to pass the
+    /// records before it. That was every poll of a follower that has caught
+    /// up, and the last page of every backfill.
+    ///
+    /// Slots are dense: an epoch's are 1, 2, 3, ..., and the next epoch starts
+    /// at 1 again (`chain.checkChainContinuity`). So the record after a gap is
+    /// the first one of a later epoch.
+    fn seek(self: *ClusterNode, journal_id: [16]u8, from: slot.Position) ?slot.Position {
+        const jd = self.node.store.journals.get(journal_id) orelse return from;
+        if (jd.index.get(from) != null) return from;
+        const head = self.headFor(journal_id);
+        if (slot.Position.order(from, head) == .gt) {
+            return if (self.tails.contains(journal_id)) null else from;
+        }
+        var at: slot.Position = .{ .epoch = from.epoch, .seq = 1 };
+        if (from.seq == 0 and jd.index.get(at) != null) return at;
+        while (at.epoch < head.epoch) {
+            at.epoch += 1;
+            if (jd.index.get(at) != null) return at;
+        }
+        return from;
     }
 
     fn broadcastToMembers(self: *ClusterNode, m: message.Message) void {
@@ -1708,12 +1937,10 @@ pub const ClusterNode = struct {
         }
     }
 
-    fn sendHeartbeat(self: *ClusterNode, ms: *MemberState) !void {
-        const conn_id = ms.conn_id orelse return;
-        const cs = self.conns.get(conn_id) orelse return error.NoConn;
-        // The heartbeat body is fixed-size; a stack buffer avoids a heap
-        // allocation per member per heartbeat interval (the most frequent
-        // steady-state message in a cluster).
+    /// The heartbeat of one round, the same for every member. Its body is
+    /// fixed-size; returning it by value avoids a heap allocation for the
+    /// most frequent steady-state message in a cluster.
+    fn heartbeatFrame(self: *ClusterNode) [2 + message.heartbeat_len]u8 {
         var body: [2 + message.heartbeat_len]u8 = undefined;
         message.encode(.{ .heartbeat = .{
             .member_id = self.node.member_id,
@@ -1721,7 +1948,7 @@ pub const ClusterNode = struct {
             .head = self.node.control.head orelse .{ .epoch = 0, .seq = 0 },
             .last_ack = self.node.control.head orelse .{ .epoch = 0, .seq = 0 },
         } }, &body);
-        try cs.conn.send(self.io, &body);
+        return body;
     }
 
     /// Closes a connection, marking its member lost and scheduling a redial.
@@ -1730,6 +1957,7 @@ pub const ClusterNode = struct {
     /// never frees a conn its reader may still be using.
     fn closeConn(self: *ClusterNode, conn_id: u64) void {
         _ = self.commit();
+        self.stirred = true;
         const cs = self.conns.getPtr(conn_id) orelse return;
         if (cs.closing) return;
         cs.closing = true;
@@ -2120,6 +2348,7 @@ pub const ClusterNode = struct {
     /// durably, then slot as leader or forward. The completion is posted
     /// exactly once on every path — a refusal or the slotted entry id.
     fn onLocalAppend(self: *ClusterNode, a: LocalAppend) void {
+        self.stirred = true;
         const refuse = struct {
             fn go(c: *ClusterNode, completion: *LocalCompletion, refusal: []const u8) void {
                 completeLocal(completion, c.io, undefined, refusal);
@@ -2222,7 +2451,7 @@ pub const ClusterNode = struct {
         const sl = try self.node.slotFor(fold, en);
         const body = try self.slotFrame(&sl, en, false);
         errdefer self.allocator.free(body);
-        try self.applyStaged(&sl, en, body[slot_record_at..]);
+        try self.applyStaged(en.journal, &sl, en, body[slot_record_at..]);
         self.slots.appendAssumeCapacity(.{ .id = en.scopedId(), .origin = origin, .body = body });
     }
 
@@ -2260,17 +2489,19 @@ pub const ClusterNode = struct {
     /// the queue `commit` removes after that sync.
     fn applyStaged(
         self: *ClusterNode,
+        journal_id: [16]u8,
         sl: *const slot.Slot,
         en: *const entry.Entry,
         record: []const u8,
     ) !void {
         self.node.store.fsync = .batched;
+        const kept = self.node.keep_queued;
         self.node.keep_queued = true;
         defer {
             self.node.store.fsync = .every;
-            self.node.keep_queued = false;
+            self.node.keep_queued = kept;
         }
-        try self.node.applyReplicated(en.journal, sl, en, false, record);
+        try self.node.applyReplicated(journal_id, sl, en, false, record);
     }
 
     /// Makes everything staged durable, then sends what waited for that, in
@@ -2370,8 +2601,9 @@ pub const ClusterNode = struct {
     /// Drops entries of mine from the queue now that their slots are durable.
     fn trimQueue(self: *ClusterNode, group: []const Staged) void {
         for (group) |item| switch (item.origin) {
-            // The leader does not queue its own writes; see `writeOwn`.
-            .client, .local => {},
+            // The leader does not queue its own writes (`writeOwn`), and
+            // drops what an earlier term left there as a whole.
+            .client, .local, .queue => {},
             .forward, .slot, .page => {
                 if (!std.mem.eql(u8, &item.id.id.author, &self.node.member_id)) continue;
                 self.node.queue.remove(item.id.journal, item.id.id) catch {};
@@ -2391,6 +2623,7 @@ pub const ClusterNode = struct {
                 completeLocal(completion, self.io, id.id, "")
             else
                 completeLocal(completion, self.io, undefined, "failed"),
+            .queue => if (ok) self.completePending(id) else self.refusePending(id, "failed"),
             .forward => |conn_id| if (!ok) self.closeConn(conn_id),
             .slot, .page => |conn_id| {
                 if (ok) return self.completePending(id);
@@ -2637,6 +2870,7 @@ pub const ClusterNode = struct {
         reslotted: bool,
     ) !slot.Slot {
         _ = self.commit();
+        self.stirred = true;
         const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
         const sl = try self.node.slotFor(fold, en);
         // Branch facts use the pre-apply epoch number: the fold's epoch
@@ -2716,6 +2950,7 @@ pub const ClusterNode = struct {
     /// else. `appendEpoch` is the first shape; a mode change is the second
     /// (PRD 0003 *Live reconfiguration*).
     fn appendEpochFor(self: *ClusterNode, reason: epoch.Reason, new_leader: [16]u8) !void {
+        self.stirred = true;
         const fold = &self.node.control;
         const number = fold.epoch.?.number + 1;
         var payload: [epoch.epoch_payload_len]u8 = undefined;
@@ -2890,7 +3125,7 @@ pub const ClusterNode = struct {
             try self.slots.ensureUnusedCapacity(self.allocator, 1);
         } else _ = self.commit();
         const applied = if (staged)
-            self.applyStaged(&m.sl, &en, m.record)
+            self.applyStaged(jid, &m.sl, &en, m.record)
         else
             self.node.applyReplicated(jid, &m.sl, &en, m.reslotted, m.record);
         applied catch |err| switch (err) {
@@ -2973,6 +3208,15 @@ pub const ClusterNode = struct {
         self.completePending(en.scopedId());
     }
 
+    fn refusePending(self: *ClusterNode, id: entry.ScopedId, refusal: []const u8) void {
+        if (self.pending_clients.fetchRemove(id)) |kv| {
+            self.ackClient(kv.value, id, refusal) catch {};
+        }
+        if (self.pending_locals.fetchRemove(id)) |kv| {
+            completeLocal(kv.value, self.io, undefined, refusal);
+        }
+    }
+
     fn completePending(self: *ClusterNode, id: entry.ScopedId) void {
         if (!std.mem.eql(u8, &id.id.author, &self.node.member_id)) return;
         if (self.pending_clients.fetchRemove(id)) |kv| {
@@ -2981,6 +3225,10 @@ pub const ClusterNode = struct {
         if (self.pending_locals.fetchRemove(id)) |kv| {
             completeLocal(kv.value, self.io, id.id, "");
         }
+    }
+
+    fn closing(self: *ClusterNode, conn_id: u64) bool {
+        return if (self.conns.getPtr(conn_id)) |cs| cs.closing else false;
     }
 
     fn isSyncing(self: *const ClusterNode) bool {
@@ -3000,10 +3248,15 @@ pub const ClusterNode = struct {
         const expected = cs.member_id orelse return;
         if (!std.mem.eql(u8, &hb.member_id, &expected)) return;
         const ms = self.members.getPtr(hb.member_id) orelse return;
+        const before = ms.*;
         ms.last_heard_ms = self.elapsedMs();
         ms.head = hb.head;
         const my_head = self.node.control.head orelse slot.Position{ .epoch = 0, .seq = 0 };
         ms.state = if (slot.Position.order(hb.head, my_head) != .lt) .member else .syncing;
+        // One that only says its sender is still there puts off the time by
+        // which it must be heard from, and changes nothing else a tick reads.
+        if (before.state != ms.state or before.last_heard_ms == 0 or
+            slot.Position.order(before.head, hb.head) != .eq) self.stirred = true;
         // Gap catch-up: the peer is ahead of me.
         if (slot.Position.order(hb.head, my_head) == .gt) {
             const conn = ms.conn_id orelse return;
@@ -3090,63 +3343,39 @@ pub const ClusterNode = struct {
             } });
             return;
         }
-        var records = std.ArrayListUnmanaged(u8).empty;
-        defer records.deinit(self.allocator);
-        const Ctx = struct {
-            self: *ClusterNode,
-            from: slot.Position,
-            records: *std.ArrayListUnmanaged(u8),
-            next: slot.Position,
-            bytes: usize,
-            max_bytes: u32,
-        };
-        var ctx = Ctx{
-            .self = self,
-            .from = r.from,
-            .records = &records,
-            .next = r.from,
-            .bytes = 0,
-            .max_bytes = @min(r.max_bytes, net.framing.max_body_bytes),
-        };
-        self.node.store.scanFrom(journal_id, r.from, &ctx, struct {
-            fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-                if (slot.Position.order(sl.position(), c.from) == .lt) return;
-                const e = en orelse {
-                    // A `retain = none` compacted record has no entry, but
-                    // its slot is still a link in the chain: the next full
-                    // record chains to this slot's hash. Dropping it from
-                    // the page left the requester unable to chain that
-                    // record to its own head, so `onSyncPage` treated it as
-                    // a divergence and never advanced the cursor - the same
-                    // window was re-requested on every tick and the
-                    // backfill never terminated (bug
-                    // 2026-08-28-sweep3-backfill-compacted-chain-loop).
-                    // The wire read serves the same marker for the same
-                    // reason (bug 2026-08-29-wire-read-drops-compacted-slots).
-                    const size = segment.slotOnlyRecordSize();
-                    if (c.bytes > 0 and c.bytes + size > @as(usize, c.max_bytes)) {
-                        return error.StopServing;
-                    }
-                    const buf = try c.self.allocator.alloc(u8, size);
-                    defer c.self.allocator.free(buf);
-                    segment.encodeSlotOnlyRecord(sl, buf);
-                    try c.records.appendSlice(c.self.allocator, buf);
-                    c.bytes += size;
-                    c.next = sl.position().next();
-                    return;
-                };
-                try c.self.encodeRecordIntoPage(c.records, sl, e, &c.bytes, c.max_bytes);
-                c.next = sl.position().next();
+        const head_len = 2 + 16 + 16 + 4;
+        var page = try Page.init(self, head_len, r.max_bytes, r.from);
+        defer page.body.deinit(self.allocator);
+        if (self.seek(journal_id, r.from)) |first| {
+            const Ctx = struct { page: *Page, from: slot.Position };
+            var ctx = Ctx{ .page = &page, .from = r.from };
+            self.node.store.scanFrom(journal_id, first, &ctx, struct {
+                fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                    if (slot.Position.order(sl.position(), c.from) == .lt) return;
+                    try c.page.add(sl, en);
+                }
+            }.cb) catch |err| switch (err) {
+                error.StopServing => {},
+                else => return err,
+            };
+            // Nothing stored after the fold's head: remember it.
+            const head = self.headFor(journal_id);
+            if (page.bytes == 0 and
+                slot.Position.order(r.from, head.next()) == .eq)
+            {
+                try self.tails.put(self.allocator, journal_id, {});
             }
-        }.cb) catch |err| switch (err) {
-            error.StopServing => {},
-            else => return err,
-        };
-        try self.sendMessage(conn_id, .{ .sync_page = .{
-            .journal_id = journal_id,
-            .next = ctx.next,
-            .records = records.items,
-        } });
+        }
+        const body = page.body.items;
+        message.encode(.{
+            .sync_page = .{
+                .journal_id = journal_id,
+                .next = page.next,
+                .records = &.{}, // already in place; their length goes last
+            },
+        }, body[0..head_len]);
+        std.mem.writeInt(u32, body[head_len - 4 ..][0..4], @intCast(page.bytes), .little);
+        try self.sendPage(conn_id, &page);
     }
 
     fn onSyncPage(self: *ClusterNode, conn_id: u64, p: message.SyncPage) !void {
@@ -3230,10 +3459,25 @@ pub const ClusterNode = struct {
             const raw = p.records[off .. off + rec.next_offset];
             const prev_control_head = self.node.control.head;
             const prev_epoch_number = if (self.node.control.epoch) |ep| ep.number else 0;
-            self.node.applyReplicated(p.journal_id, &rec.slot, &e, false, raw) catch {
+            // Most of a page is entries that can share their syncs.
+            const staged = e.kind == .data and self.joinGroup(p.journal_id, false);
+            if (!staged) _ = self.commit();
+            if (self.closing(conn_id)) return; // that sync failed
+            const applied = if (staged) applied: {
+                self.slots.ensureUnusedCapacity(self.allocator, 1) catch |err|
+                    break :applied err;
+                break :applied self.applyStaged(p.journal_id, &rec.slot, &e, raw);
+            } else self.node.applyReplicated(p.journal_id, &rec.slot, &e, false, raw);
+            applied catch {
                 self.closeConn(conn_id);
                 return;
             };
+            if (staged) {
+                const origin: Origin = .{ .page = conn_id };
+                self.slots.appendAssumeCapacity(.{ .id = e.scopedId(), .origin = origin });
+                off += rec.next_offset;
+                continue;
+            }
             if (e.kind == .epoch and
                 std.mem.eql(u8, &p.journal_id, &self.node.control.journal_id))
             {
@@ -3250,6 +3494,7 @@ pub const ClusterNode = struct {
             self.completePendingFor(&e);
             off += rec.next_offset;
         }
+        if (!self.commit() or self.closing(conn_id)) return;
         if (self.isSyncing()) {
             // Advance the cursor; a page that served nothing marks the
             // journal done.
@@ -3271,6 +3516,8 @@ pub const ClusterNode = struct {
                     }
                 }
                 try self.sync_cursors.put(self.allocator, p.journal_id, p.next);
+                // A page this full has more behind it.
+                self.page_was_full = p.records.len >= provisional_page_bytes / 2;
             } else {
                 _ = self.sync_cursors.remove(p.journal_id);
                 // The control chain is done: the fold now knows the data
@@ -3307,6 +3554,7 @@ pub const ClusterNode = struct {
         sl: *const slot.Slot,
         record: []const u8,
     ) !bool {
+        _ = self.commit();
         const fold = self.foldFor(journal_id) orelse return error.UnknownJournal;
         if (slot.Position.order(sl.position(), self.headFor(journal_id)) != .gt) return true;
         if (!std.mem.eql(u8, &sl.prev_slot_hash, &self.headHashFor(journal_id))) return false;
@@ -3433,6 +3681,7 @@ pub const ClusterNode = struct {
         // silently keeping the branch would leave the survivor merging a
         // chain this side never truncated.
         try self.node.store.truncate(self.node.control.journal_id, self.common_tail.?);
+        self.tails.clearRetainingCapacity();
         try self.node.refold();
         try self.resetMySeq();
         // My head just dropped below the survivor's; a peer whose advertised
@@ -3469,6 +3718,7 @@ pub const ClusterNode = struct {
                 slot.Position{ .epoch = 0, .seq = 0 };
             try self.node.store.truncate(jid, pos);
         }
+        self.tails.clearRetainingCapacity();
         try self.node.refold();
         try self.resetMySeq();
         self.setSyncing(true);
@@ -3871,63 +4121,36 @@ pub const ClusterNode = struct {
             } });
             return;
         };
-        var records = std.ArrayListUnmanaged(u8).empty;
-        defer records.deinit(self.allocator);
+        const head_len = 2 + 16 + 4;
+        const tail_len = 2; // an empty refusal
+        const end: slot.Position = .{ .epoch = 0, .seq = 0 };
+        var page = try Page.init(self, head_len, r.max_bytes, end);
+        defer page.body.deinit(self.allocator);
         const from: ?slot.Position = if (r.from.epoch == 0 and r.from.seq == 0) null else r.from;
-        const Ctx = struct {
-            self: *ClusterNode,
-            records: *std.ArrayListUnmanaged(u8),
-            next: slot.Position,
-            bytes: usize,
-            stopped: bool,
-            max_bytes: u32,
-        };
-        var ctx = Ctx{
-            .self = self,
-            .records = &records,
-            .next = .{ .epoch = 0, .seq = 0 },
-            .bytes = 0,
-            .stopped = false,
-            .max_bytes = @min(r.max_bytes, net.framing.max_body_bytes),
-        };
-        self.node.readRange(jid, from, null, r.include_stale, r.include_expired, &ctx, struct {
-            fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-                const e = en orelse {
-                    // A retain=none compacted slot has no entry: emit the
-                    // slot-only marker so the wire read matches the local
-                    // read's (removed) row instead of silently dropping the
-                    // position (bug 2026-08-29-wire-read-drops-compacted-slots).
-                    const size = segment.slotOnlyRecordSize();
-                    if (c.bytes > 0 and c.bytes + size > @as(usize, c.max_bytes)) {
-                        c.stopped = true;
-                        return;
-                    }
-                    const buf = try c.self.allocator.alloc(u8, size);
-                    defer c.self.allocator.free(buf);
-                    segment.encodeSlotOnlyRecord(sl, buf);
-                    try c.records.appendSlice(c.self.allocator, buf);
-                    c.bytes += size;
-                    c.next = sl.position().next();
-                    return;
-                };
-                c.self.encodeRecordIntoPage(c.records, sl, e, &c.bytes, c.max_bytes) catch |err| {
-                    if (err == error.StopServing) c.stopped = true;
-                    return err;
-                };
-                c.next = sl.position().next();
-            }
-        }.cb) catch |err| switch (err) {
-            error.StopServing => {},
+        // A read ends at the fold's head, whatever the store holds after it.
+        const head = self.headFor(jid);
+        const done = if (from) |f| slot.Position.order(f, head) == .gt else false;
+        const first = if (from) |f| if (done) f else self.seek(jid, f) orelse f else null;
+        var stopped = false;
+        if (!done) self.node.readRange(
+            jid,
+            first,
+            null,
+            r.include_stale,
+            r.include_expired,
+            &page,
+            Page.add,
+        ) catch |err| switch (err) {
+            error.StopServing => stopped = true,
             else => return err,
         };
-        const next: slot.Position = if (ctx.stopped)
-            ctx.next
-        else
-            .{ .epoch = 0, .seq = 0 };
-        try self.sendMessage(conn_id, .{ .read_page = .{
-            .next = next,
-            .records = records.items,
-        } });
+        var empty: [head_len + tail_len]u8 = undefined;
+        const next = if (stopped) page.next else end;
+        message.encode(.{ .read_page = .{ .next = next, .records = &.{} } }, &empty);
+        std.mem.writeInt(u32, empty[head_len - 4 ..][0..4], @intCast(page.bytes), .little);
+        page.body.items[0..head_len].* = empty[0..head_len].*;
+        try page.body.appendSlice(self.allocator, empty[head_len..]);
+        try self.sendPage(conn_id, &page);
     }
 
     /// The member listing (`coppiz members` over the wire): the control

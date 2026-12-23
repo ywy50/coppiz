@@ -1328,6 +1328,8 @@ pub const LoopWorld = struct {
     /// which is every pre-existing scenario's behaviour: no cadence comes
     /// due on its own.
     tick_advance_ms: u64 = 0,
+    /// How many ticks a running loop would have slept through.
+    skipped_ticks: usize = 0,
 
     /// A real node has been up for a while by the time anything cuts a
     /// link, and the loop's windows are subtractions against `now`. Starting
@@ -1562,9 +1564,30 @@ pub const LoopWorld = struct {
     pub fn tick(self: *LoopWorld) !void {
         self.advance(self.tick_advance_ms);
         for (self.nodes.items) |*n| n.cn.simClearRedials();
-        for (self.nodes.items) |*n| try n.cn.simTick();
+        for (self.nodes.items, 0..) |*n, i| {
+            // The running loop sleeps through a tick that `nextTick` says has
+            // nothing to do. Here every tick runs, so that is checked: such a
+            // tick must send nothing and leave the state alone.
+            const due = n.cn.nextTick();
+            const skipped = due != null and due.? > self.elapsed_ms;
+            const sent = self.framesFrom(i);
+            const before = if (skipped) try n.cn.node.control.hash(self.allocator) else undefined;
+            try n.cn.simTick();
+            if (!skipped) continue;
+            const after = try n.cn.node.control.hash(self.allocator);
+            try std.testing.expectEqualSlices(u8, &before, &after);
+            try std.testing.expectEqual(sent, self.framesFrom(i));
+            try std.testing.expectEqual(due, n.cn.nextTick());
+            self.skipped_ticks += 1;
+        }
         try self.pump();
         self.reapClosedConns();
+    }
+
+    fn framesFrom(self: *LoopWorld, from: usize) usize {
+        var n: usize = 0;
+        for (0..self.size) |to| n += self.wires.items[self.wireIndex(from, to)].frames.items.len;
+        return n;
     }
 
     /// A connection the loop shut down is destroyed by its reader's
@@ -1920,6 +1943,8 @@ test "LoopWorld: the failure detector and eviction run on the world's clock" {
     try std.testing.expectEqual(@as(usize, 1), world.memberCount(0));
     // The founder still leads, now of a one-member cluster.
     try std.testing.expectEqualSlices(u8, &world.memberId(0), &world.leaderOf(0).?);
+    // A running loop would have slept through part of this (`tick`).
+    try std.testing.expect(world.skipped_ticks > 0);
 }
 
 test "LoopWorld: a joiner adopts the cluster's heartbeat cadence before it is suspected" {
