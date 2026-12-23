@@ -65,16 +65,10 @@ pub const Sha256 = struct {
         finish(&d.s, d.buf[0..d.buf_len], d.total_len, out);
     }
 
-    /// Pads and hashes the last `tail.len < 64` bytes.
     fn finish(state: *[8]u32, tail: []const u8, total: u64, out: *[32]u8) void {
-        var last: [128]u8 = @splat(0);
-        @memcpy(last[0..tail.len], tail);
-        last[tail.len] = 0x80;
-        const end: usize = if (tail.len < 56) 64 else 128;
-        std.mem.writeInt(u64, last[0..end][end - 8 ..][0..8], total *% 8, .big);
-        compress(state, last[0..end]);
-        const words: @Vector(8, u32) = state.*;
-        out.* = @bitCast(std.mem.nativeToBig(@Vector(8, u32), words));
+        var last: [128]u8 = undefined;
+        compress(state, padTail(&last, tail, total));
+        out.* = digestOf(state);
     }
 
     pub fn finalResult(d: *Sha256) [32]u8 {
@@ -87,9 +81,99 @@ pub const Sha256 = struct {
 /// `blocks.len` is a nonzero multiple of 64.
 inline fn compress(state: *[8]u32, blocks: []const u8) void {
     if (has_asm and (arch == .x86_64 or arch == .aarch64)) {
-        if (features().sha256) return compressCpu(state, blocks);
+        if (features().sha256) return compressCpu(1, .{state}, .{blocks});
     }
     compressStd(state, blocks);
+}
+
+/// out[i] = the SHA-256 of messages[i]. The CPU's instructions take several
+/// cycles to deliver but start one another sooner, so two messages side by
+/// side finish in little more time than one.
+pub fn sha256Many(messages: []const []const u8, out: [][32]u8) void {
+    std.debug.assert(messages.len == out.len);
+    var next: usize = 0;
+    if (has_asm and (arch == .x86_64 or arch == .aarch64)) {
+        if (features().sha256 and messages.len > 1) {
+            var streams: [2]Stream = undefined;
+            for (&streams) |*stream| {
+                stream.start(messages[next], &out[next]);
+                next += 1;
+            }
+            while (true) {
+                const n = @min(streams[0].blocks.len, streams[1].blocks.len);
+                compressCpu(2, .{ &streams[0].state, &streams[1].state }, .{
+                    streams[0].blocks[0..n],
+                    streams[1].blocks[0..n],
+                });
+                for (&streams, 0..) |*stream, i| if (stream.advance(n)) {
+                    if (next == messages.len) {
+                        const other = &streams[1 - i];
+                        if (i == 0 and other.advance(n)) return;
+                        while (true) {
+                            const rest = other.blocks.len;
+                            compressCpu(1, .{&other.state}, .{other.blocks});
+                            if (other.advance(rest)) return;
+                        }
+                    }
+                    stream.start(messages[next], &out[next]);
+                    next += 1;
+                };
+            }
+        }
+    }
+    for (messages[next..], out[next..]) |message, *digest| Sha256.hash(message, digest, .{});
+}
+
+/// One message on its way through `sha256Many`.
+const Stream = struct {
+    state: [8]u32,
+    /// What to hash next: whole blocks of the message, then the padding.
+    blocks: []const u8,
+    message: []const u8,
+    padded: bool,
+    padding: [128]u8,
+    out: *[32]u8,
+
+    fn start(s: *Stream, message: []const u8, out: *[32]u8) void {
+        s.state = Sha256.init(.{}).s;
+        s.message = message;
+        s.out = out;
+        s.blocks = message[0 .. message.len & ~@as(usize, 63)];
+        s.padded = false;
+        if (s.blocks.len == 0) s.pad();
+    }
+
+    fn pad(s: *Stream) void {
+        const whole = s.message.len & ~@as(usize, 63);
+        s.blocks = padTail(&s.padding, s.message[whole..], s.message.len);
+        s.padded = true;
+    }
+
+    /// Accounts for `n` bytes of `blocks`. True once the digest is written.
+    fn advance(s: *Stream, n: usize) bool {
+        s.blocks = s.blocks[n..];
+        if (s.blocks.len != 0) return false;
+        if (!s.padded) {
+            s.pad();
+            return false;
+        }
+        s.out.* = digestOf(&s.state);
+        return true;
+    }
+};
+
+/// The last `tail.len < 64` bytes of a message with their padding.
+fn padTail(buf: *[128]u8, tail: []const u8, total: u64) []const u8 {
+    buf.* = @splat(0);
+    @memcpy(buf[0..tail.len], tail);
+    buf[tail.len] = 0x80;
+    const end: usize = if (tail.len < 56) 64 else 128;
+    std.mem.writeInt(u64, buf[0..end][end - 8 ..][0..8], total *% 8, .big);
+    return buf[0..end];
+}
+
+inline fn digestOf(state: *const [8]u32) [32]u8 {
+    return @bitCast(std.mem.nativeToBig(@Vector(8, u32), state.*));
 }
 
 fn compressStd(state: *[8]u32, blocks: []const u8) void {
@@ -120,7 +204,9 @@ const round_constants: [16]V4 = @bitCast([64]u32{
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 });
 
-fn compressShaNi(state: *[8]u32, blocks: []const u8) void {
+/// Runs `n` equally long streams of blocks through their states, a round of
+/// one after the same round of the other.
+fn compressShaNi(comptime n: usize, states: [n]*[8]u32, blocks: [n][]const u8) void {
     const ni = struct {
         inline fn swap(v: V4) V4 {
             const order: V4 = .{ 0x00010203, 0x04050607, 0x08090a0b, 0x0c0d0e0f };
@@ -161,35 +247,42 @@ fn compressShaNi(state: *[8]u32, blocks: []const u8) void {
             );
         }
     };
-    var abef: V4 = .{ state[5], state[4], state[1], state[0] };
-    var cdgh: V4 = .{ state[7], state[6], state[3], state[2] };
+    var abef: [n]V4 = undefined;
+    var cdgh: [n]V4 = undefined;
+    inline for (&abef, &cdgh, states) |*a, *c, state| {
+        a.* = .{ state[5], state[4], state[1], state[0] };
+        c.* = .{ state[7], state[6], state[3], state[2] };
+    }
     var at: usize = 0;
-    while (at < blocks.len) : (at += 64) {
-        const block = blocks[at..][0..64];
+    while (at < blocks[0].len) : (at += 64) {
         const abef_in = abef;
         const cdgh_in = cdgh;
-        var w: [4]V4 = undefined;
-        inline for (0..16) |i| {
+        var w: [n][4]V4 = undefined;
+        inline for (0..16) |i| inline for (&w, &abef, &cdgh, blocks) |*words, *a, *c, stream| {
             const v = if (i < 4)
-                ni.swap(load(V4, block[16 * i ..][0..16]))
+                ni.swap(load(V4, stream[at..][16 * i ..][0..16]))
             else next: {
-                // w[i % 4] is W[i-4]; the three after it are W[i-3..i].
-                const c = w[(i + 2) % 4];
-                const d = w[(i + 3) % 4];
-                break :next ni.msg2(ni.msg1(w[i % 4], w[(i + 1) % 4]) +% ni.mid(c, d), d);
+                // words[i % 4] is W[i-4]; the three after it are W[i-3..i].
+                const second = words[(i + 2) % 4];
+                const last = words[(i + 3) % 4];
+                const sum = ni.msg1(words[i % 4], words[(i + 1) % 4]) +% ni.mid(second, last);
+                break :next ni.msg2(sum, last);
             };
-            w[i % 4] = v;
+            words[i % 4] = v;
             const wk = v +% round_constants[i];
-            cdgh = ni.rounds(cdgh, abef, wk);
-            abef = ni.rounds(abef, cdgh, @shuffle(u32, wk, undefined, [4]i32{ 2, 3, 2, 3 }));
+            c.* = ni.rounds(c.*, a.*, wk);
+            a.* = ni.rounds(a.*, c.*, @shuffle(u32, wk, undefined, [4]i32{ 2, 3, 2, 3 }));
+        };
+        inline for (&abef, &cdgh, abef_in, cdgh_in) |*a, *c, a_in, c_in| {
+            a.* +%= a_in;
+            c.* +%= c_in;
         }
-        abef +%= abef_in;
-        cdgh +%= cdgh_in;
     }
-    state.* = .{ abef[3], abef[2], cdgh[3], cdgh[2], abef[1], abef[0], cdgh[1], cdgh[0] };
+    inline for (abef, cdgh, states) |a, c, state|
+        state.* = .{ a[3], a[2], c[3], c[2], a[1], a[0], c[1], c[0] };
 }
 
-fn compressArm(state: *[8]u32, blocks: []const u8) void {
+fn compressArm(comptime n: usize, states: [n]*[8]u32, blocks: [n][]const u8) void {
     const ce = struct {
         const ext = ".arch_extension sha2\n";
         inline fn hash(abcd: V4, efgh: V4, wk: V4) V4 {
@@ -224,30 +317,41 @@ fn compressArm(state: *[8]u32, blocks: []const u8) void {
             );
         }
     };
-    var abcd: V4 = state[0..4].*;
-    var efgh: V4 = state[4..8].*;
+    var abcd: [n]V4 = undefined;
+    var efgh: [n]V4 = undefined;
+    inline for (&abcd, &efgh, states) |*a, *e, state| {
+        a.* = state[0..4].*;
+        e.* = state[4..8].*;
+    }
     var at: usize = 0;
-    while (at < blocks.len) : (at += 64) {
-        const block = blocks[at..][0..64];
+    while (at < blocks[0].len) : (at += 64) {
         const abcd_in = abcd;
         const efgh_in = efgh;
-        var w: [4]V4 = undefined;
-        inline for (0..16) |i| {
+        var w: [n][4]V4 = undefined;
+        inline for (0..16) |i| inline for (&w, &abcd, &efgh, blocks) |*words, *a, *e, stream| {
             const v = if (i < 4)
-                @byteSwap(load(V4, block[16 * i ..][0..16]))
+                @byteSwap(load(V4, stream[at..][16 * i ..][0..16]))
             else
-                ce.su1(ce.su0(w[i % 4], w[(i + 1) % 4]), w[(i + 2) % 4], w[(i + 3) % 4]);
-            w[i % 4] = v;
+                ce.su1(
+                    ce.su0(words[i % 4], words[(i + 1) % 4]),
+                    words[(i + 2) % 4],
+                    words[(i + 3) % 4],
+                );
+            words[i % 4] = v;
             const wk = v +% round_constants[i];
-            const before = abcd;
-            abcd = ce.hash(abcd, efgh, wk);
-            efgh = ce.hash2(efgh, before, wk);
+            const before = a.*;
+            a.* = ce.hash(a.*, e.*, wk);
+            e.* = ce.hash2(e.*, before, wk);
+        };
+        inline for (&abcd, &efgh, abcd_in, efgh_in) |*a, *e, a_in, e_in| {
+            a.* +%= a_in;
+            e.* +%= e_in;
         }
-        abcd +%= abcd_in;
-        efgh +%= efgh_in;
     }
-    state[0..4].* = abcd;
-    state[4..8].* = efgh;
+    inline for (abcd, efgh, states) |a, e, state| {
+        state[0..4].* = a;
+        state[4..8].* = e;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -256,10 +360,18 @@ fn compressArm(state: *[8]u32, blocks: []const u8) void {
 
 /// CRC-32/ISO-HDLC, the same value as `std.hash.Crc32.hash`.
 pub fn crc32(bytes: []const u8) u32 {
+    return crc32From(0, bytes);
+}
+
+/// The CRC of some earlier bytes followed by `bytes`, from the CRC of the
+/// earlier ones.
+pub fn crc32From(before: u32, bytes: []const u8) u32 {
     if (has_asm and (arch == .x86_64 or arch == .aarch64)) {
-        if (bytes.len >= 16 and features().crc32) return crc32Cpu(bytes);
+        if (bytes.len >= 16 and features().crc32) return crc32Cpu(~before, bytes);
     }
-    return StdCrc32.hash(bytes);
+    var crc: StdCrc32 = .{ .crc = ~before };
+    crc.update(bytes);
+    return crc.final();
 }
 
 const crc32Cpu = if (arch == .aarch64) crc32Arm else crc32Clmul;
@@ -278,7 +390,7 @@ fn foldBy(comptime n: usize) u64 {
 /// Folds 64 bytes a step, then 16, then reduces 128 bits to 32 (Gopal et
 /// al., "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ").
 /// Needs `bytes.len >= 16`.
-fn crc32Clmul(bytes: []const u8) u32 {
+fn crc32Clmul(state: u32, bytes: []const u8) u32 {
     const op = struct {
         inline fn mul(a: V2, b: V2, comptime halves: []const u8) V2 {
             return asm ("pclmulqdq $" ++ halves ++ ", %[b], %[out]"
@@ -296,7 +408,7 @@ fn crc32Clmul(bytes: []const u8) u32 {
 
     // The odd bytes go first, through the table, so the rest is whole blocks.
     const odd = bytes.len % 16;
-    var head = StdCrc32.init();
+    var head: StdCrc32 = .{ .crc = state };
     head.update(bytes[0..odd]);
     var rest = bytes[odd..];
 
@@ -326,8 +438,8 @@ fn crc32Clmul(bytes: []const u8) u32 {
     return ~@as(u32, @truncate(x[0] >> 32));
 }
 
-fn crc32Arm(bytes: []const u8) u32 {
-    var crc: u32 = 0xffff_ffff;
+fn crc32Arm(state: u32, bytes: []const u8) u32 {
+    var crc = state;
     var rest = bytes;
     while (rest.len >= 8) : (rest = rest[8..]) {
         crc = asm (
@@ -370,7 +482,9 @@ test "crc32 matches std at every length and alignment, on each path" {
         const bytes = buf[off..][0..len];
         const want = StdCrc32.hash(bytes);
         try testing.expectEqual(want, crc32(bytes));
-        if (len >= 16 and features().crc32) try testing.expectEqual(want, crc32Cpu(bytes));
+        if (len >= 16 and features().crc32)
+            try testing.expectEqual(want, crc32Cpu(0xffff_ffff, bytes));
+        try testing.expectEqual(want, crc32From(crc32(bytes[0 .. len / 3]), bytes[len / 3 ..]));
     };
     try testing.expectEqual(@as(u32, 0xcbf43926), crc32("123456789"));
 }
@@ -431,8 +545,35 @@ test "sha256 block functions agree: the CPU's and the portable one" {
         try testing.expectEqual(want.s, portable);
         if (features().sha256) {
             var accelerated = Sha256.init(.{}).s;
-            compressCpu(&accelerated, buf[0 .. 64 * blocks]);
+            compressCpu(1, .{&accelerated}, .{buf[0 .. 64 * blocks]});
             try testing.expectEqual(want.s, accelerated);
+        }
+    }
+}
+
+test "many digests at once are the digests one by one" {
+    var buf: [9000]u8 = undefined;
+    testBytes(&buf, 5);
+    var prng = std.Random.DefaultPrng.init(6);
+    const random = prng.random();
+    var messages: [9][]const u8 = undefined;
+    var got: [9][32]u8 = undefined;
+    for (0..3000) |round| {
+        const n = round % 10;
+        for (messages[0..n], 0..) |*message, i| {
+            // Equal lengths, nearly equal ones, and very different ones.
+            const len = switch (round % 3) {
+                0 => round / 10,
+                1 => round / 10 + i,
+                else => random.uintLessThan(usize, @as(usize, 1) << random.uintAtMost(u6, 13)),
+            };
+            message.* = buf[random.uintLessThan(usize, 64)..][0..len];
+        }
+        sha256Many(messages[0..n], got[0..n]);
+        for (messages[0..n], got[0..n]) |message, digest| {
+            var want: [32]u8 = undefined;
+            StdSha256.hash(message, &want, .{});
+            try testing.expectEqual(want, digest);
         }
     }
 }

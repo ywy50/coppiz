@@ -380,12 +380,14 @@ pub const Node = struct {
         ttl_ms: u64,
         author_seq: u64,
     ) !entry.Entry {
-        var en = self.unsignedData(journal_id, payload, ttl_ms, author_seq);
+        var en = self.unsealedData(journal_id, payload, ttl_ms, author_seq);
+        en.payload_hash = entry.payloadHash(payload);
         en.signature = (try entry.signWith(&self.signer, &en)).toBytes();
         return en;
     }
 
-    fn unsignedData(
+    /// A data entry that still lacks its payload hash and signature.
+    fn unsealedData(
         self: *Node,
         journal_id: [16]u8,
         payload: []const u8,
@@ -399,7 +401,7 @@ pub const Node = struct {
             .author_seq = author_seq,
             .author_ts_ms = @intCast(@max(@as(i64, 0), self.now(self.io))),
             .ttl_ms = ttl_ms,
-            .payload_hash = entry.payloadHash(payload),
+            .payload_hash = undefined,
             .payload_len = @intCast(payload.len),
             .payload_omitted = false,
             .signature = undefined,
@@ -431,9 +433,9 @@ pub const Node = struct {
         const first = self.nextAuthorSeq(fold);
         for (payloads, entries, 0..) |payload, *en, i| {
             if (payload.len > limit) return error.TooLarge;
-            en.* = self.unsignedData(jid, payload, 0, try std.math.add(u64, first, i));
+            en.* = self.unsealedData(jid, payload, 0, try std.math.add(u64, first, i));
         }
-        try entry.signMany(&self.signer, entries);
+        try entry.sealMany(&self.signer, entries);
         const records = try self.allocator.alloc(@import("segment.zig").Record, ids.len);
         defer self.allocator.free(records);
         var cursor = SlotCursor.from(fold);
