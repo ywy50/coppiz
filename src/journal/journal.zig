@@ -19,6 +19,7 @@ pub const entry = @import("entry.zig");
 pub const slot = @import("slot.zig");
 pub const store = @import("store.zig");
 const chain = @import("chain.zig");
+const membership = @import("../cluster/membership.zig");
 pub const signing = @import("../crypto/sign.zig");
 const queue = @import("queue.zig");
 const segment = @import("segment.zig");
@@ -2414,6 +2415,52 @@ test "a hole that a power loss left in an unsynced group is filled from the queu
             try outage.expectAll();
         }
     }
+}
+
+test "repairing a hole does not make the open miss the other journals" {
+    var outage = try Outage.init(4, 700);
+    defer outage.deinit();
+    var ids: [12][16]u8 = undefined;
+    {
+        const node = try openNode(&outage.env);
+        defer node.deinit();
+        for (&ids, 0..) |*id, i| {
+            var name: [8]u8 = undefined;
+            id.* = try node.createJournal(try std.fmt.bufPrint(&name, "more{d}", .{i}), &.{});
+        }
+    }
+    try outage.put(&.{.{ outage.start + 512, outage.start + 1024 }});
+    const node = try openNode(&outage.env);
+    defer node.deinit();
+    for (ids) |id| try std.testing.expect(node.journals.contains(id));
+    try std.testing.expectEqual(@as(usize, 13), node.journals.count());
+}
+
+test "a hole is not repaired in a journal that another member may hold" {
+    // Slotting the queue again signs new slots. A second member, even one
+    // that has left, may have the old ones for the same positions.
+    var outage = try Outage.init(4, 700);
+    defer outage.deinit();
+    const holes = [_][2]usize{.{ outage.start + 512, outage.start + 1024 }};
+    {
+        const node = try openNode(&outage.env);
+        defer node.deinit();
+        const pair = try crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
+        const payload = membership.JoinPayload{
+            .member_id = chain.deriveMemberId(pair.public_key.toBytes()),
+            .public_key = pair.public_key.toBytes(),
+            .address = "127.0.0.1:1",
+        };
+        var buf: [128]u8 = undefined;
+        const bytes = buf[0..membership.joinPayloadLen(payload)];
+        membership.encodeJoinPayload(payload, bytes);
+        try node.appendControl(.join, bytes, &node.control);
+    }
+    try outage.put(&holes);
+    try std.testing.expectError(error.Corrupt, openNode(&outage.env));
+    // Nothing was cut: with the page back, every record is there.
+    try outage.put(&.{});
+    try outage.expectAll();
 }
 
 test "damage to an acknowledged record is refused whatever the queue holds" {
