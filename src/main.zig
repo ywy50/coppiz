@@ -659,7 +659,10 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     if (ready) {
         if (!settings.getBool(schema.keyIndex("journal.allow_append").?))
             return error.JournalFrozen;
-        var out = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
+        // A checkpoint stream is verified while it is written, so the buffer
+        // decides how much history precedes a refusal: that size is kept.
+        const out_buf = if (checkpoint) stdout_buf[0..4096] else &stdout_buf;
+        var out = std.Io.File.stdout().writerStreaming(io, out_buf);
         if (read_first) {
             var records = Records{
                 .writer = &out.interface,
