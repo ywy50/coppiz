@@ -27,6 +27,7 @@ const validate = @import("../settings/validate.zig");
 const settings_fold = @import("../settings/fold.zig");
 const expiry = @import("expiry.zig");
 const config = @import("../config/local.zig");
+pub const Parked = @import("parked.zig").Parked;
 
 /// How an entry is acknowledged. At n = 1 both coincide (the local member is
 /// the leader, so `local` and `slotted` resolve in one call); the split
@@ -1177,12 +1178,61 @@ pub const Node = struct {
         );
     }
 
+    /// `readRange` for a caller that is done with a payload when `on_entry`
+    /// returns, which spares it a whole segment of memory.
+    pub fn streamRange(
+        self: *Node,
+        journal_id: [16]u8,
+        from: ?slot.Position,
+        include_stale: bool,
+        include_expired: bool,
+        ctx: anytype,
+        comptime on_entry: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
+    ) !void {
+        return self.walk(
+            .streamFrom,
+            journal_id,
+            from,
+            null,
+            .{},
+            include_stale,
+            include_expired,
+            ctx,
+            on_entry,
+        );
+    }
+
     /// The one read walk: slot window, then `filter`, then the fold's
     /// visibility. `readRange`, `readByAuthor` and `readByKind` are all this
     /// with a different `filter`, so there is one place where "what a read
     /// hides" is decided.
     pub fn readWhere(
         self: *Node,
+        journal_id: [16]u8,
+        from: ?slot.Position,
+        to: ?slot.Position,
+        filter: Filter,
+        include_stale: bool,
+        include_expired: bool,
+        ctx: anytype,
+        comptime on_entry: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
+    ) !void {
+        return self.walk(
+            .scanFrom,
+            journal_id,
+            from,
+            to,
+            filter,
+            include_stale,
+            include_expired,
+            ctx,
+            on_entry,
+        );
+    }
+
+    fn walk(
+        self: *Node,
+        comptime source: enum { scanFrom, streamFrom },
         journal_id: [16]u8,
         from: ?slot.Position,
         to: ?slot.Position,
@@ -1206,6 +1256,7 @@ pub const Node = struct {
             filter: Filter,
             include_stale: bool,
             include_expired: bool,
+            all_visible: bool,
             user_ctx: @TypeOf(ctx),
         };
         var c = ScanCtx{
@@ -1216,6 +1267,12 @@ pub const Node = struct {
             .filter = filter,
             .include_stale = include_stale,
             .include_expired = include_expired,
+            // Only a stamped expiry or a stale mark can hide an entry or have
+            // a checkpoint remove it, and the fold remembers if it ever saw
+            // one. As many entries as records means that none was skipped,
+            // for a record adds one entry at most.
+            .all_visible = fold.lean or (!fold.may_expire_delete and !fold.may_remove_stale and
+                fold.entries.count() == self.store.recordCount(journal_id)),
             .user_ctx = ctx,
         };
         const Dispatch = struct {
@@ -1234,7 +1291,7 @@ pub const Node = struct {
                 if (cc.filter.kind) |k| {
                     if (e.kind != k) return;
                 }
-                if (!cc.fold.lean) {
+                if (!cc.all_visible) {
                     const info = cc.fold.entries.get(e.id()) orelse return;
                     if (!visible(cc.fold, info, cc.now, cc.include_stale, cc.include_expired))
                         return;
@@ -1242,7 +1299,13 @@ pub const Node = struct {
                 try on_entry(cc.user_ctx, sl, en);
             }
         };
-        self.store.scanFrom(journal_id, start, &c, Dispatch.cb) catch |err| switch (err) {
+        @field(store.Store, @tagName(source))(
+            self.store,
+            journal_id,
+            start,
+            &c,
+            Dispatch.cb,
+        ) catch |err| switch (err) {
             error.EndOfRange => {},
             else => return err,
         };
@@ -3223,6 +3286,79 @@ test "an open refused part-way through a journal's fold owns nothing" {
         node.deinit();
         break;
     }
+}
+
+test "a read that needs no visibility check returns what the check would" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    const node = try openNode(&env);
+    defer node.deinit();
+    const jid = node.journalIdByName("main").?;
+    const Seen = struct {
+        seqs: [8]u64 = @splat(0),
+        n: usize = 0,
+
+        fn cb(c: *@This(), sl: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {
+            c.seqs[c.n] = sl.seq;
+            c.n += 1;
+        }
+    };
+    const expect = struct {
+        fn seqs(n: *Node, id: [16]u8, want: []const u64) !void {
+            var seen = Seen{};
+            try n.readRange(id, null, null, false, false, &seen, Seen.cb);
+            try std.testing.expectEqualSlices(u64, want, seen.seqs[0..seen.n]);
+        }
+    };
+    const first = try node.append(jid, "a", 0);
+    _ = try node.append(jid, "b", 0);
+    try expect.seqs(node, jid, &.{ 1, 2 });
+    // An entry the fold does not know stays hidden, as before.
+    const fold = &node.journals.get(jid).?.fold;
+    const info = fold.entries.fetchRemove(first).?.value;
+    try expect.seqs(node, jid, &.{2});
+    try fold.entries.put(first, info);
+    const key = schema.keyIndex("stale.enforce").?;
+    const value = schema.enumValue(key, "author").?;
+    try node.changeSettings(jid, &.{.{ .key = key, .value = .{ .enum_value = value } }});
+    try expect.seqs(node, jid, &.{ 1, 2, 3 });
+    try node.markStale(jid, first);
+    try expect.seqs(node, jid, &.{ 2, 3, 4 });
+    const ttl = schema.keyIndex("ttl.enforce").?;
+    const per_entry = schema.enumValue(ttl, "per_entry").?;
+    try node.changeSettings(jid, &.{.{ .key = ttl, .value = .{ .enum_value = per_entry } }});
+    _ = try node.append(jid, "brief", 10);
+    try expect.seqs(node, jid, &.{ 2, 3, 4, 5, 6 });
+    test_now += 10;
+    try expect.seqs(node, jid, &.{ 2, 3, 4, 5 });
+}
+
+test "a cursor past the head still walks the journal and refuses damage" {
+    // This is how a follower of a serving node learns that old data went bad:
+    // the node holds no other check of it once it is open.
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    const node = try openNode(&env);
+    defer node.deinit();
+    const jid = node.journalIdByName("main").?;
+    for (0..3) |_| _ = try node.append(jid, "x", 0);
+    var seen: usize = 0;
+    const count = struct {
+        fn cb(c: *usize, _: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {
+            c.* += 1;
+        }
+    }.cb;
+    const past = slot.Position{ .epoch = 1, .seq = 4 };
+    try node.readRange(jid, past, null, true, true, &seen, count);
+    const file = node.store.journals.get(jid).?.segments.items[0].file;
+    try file.writePositionalAll(tio, "?", 100);
+    const read = node.readRange(jid, past, null, true, true, &seen, count);
+    try std.testing.expectError(error.BadCrc, read);
+    try std.testing.expectEqual(0, seen);
 }
 
 test "a chainless node reports no epoch and refuses to slot instead of panicking" {

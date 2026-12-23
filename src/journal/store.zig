@@ -88,6 +88,17 @@ pub fn writeRecord(
     try file.writePositionalAll(io, payload[n - head.len ..], offset + n);
 }
 
+/// The window of `streamFrom`.
+const walk_len = 256 * 1024;
+
+/// Bytes about to be overwritten by a file read. `alloc` would first fill
+/// them with 0xaa in a safe build, which costs as much as the read.
+fn rawBytes(allocator: std.mem.Allocator, len: u64) error{OutOfMemory}![]u8 {
+    if (len == 0) return &.{};
+    const n = std.math.cast(usize, len) orelse return error.OutOfMemory;
+    return (allocator.rawAlloc(n, .@"1", @returnAddress()) orelse return error.OutOfMemory)[0..n];
+}
+
 /// One open segment file.
 const Segment = struct {
     file: std.Io.File,
@@ -421,6 +432,8 @@ pub const Store = struct {
     fsync: Fsync,
     seal_threshold: u64,
     lock_file: std.Io.File,
+    /// No file is open any more: see `detach`.
+    detached: bool = false,
     journals: std.AutoHashMap([16]u8, *JournalDir),
     /// Tests shrink this to put a window's edge inside every record.
     window: u64 = segment_window,
@@ -496,10 +509,10 @@ pub const Store = struct {
         var it = self.journals.valueIterator();
         while (it.next()) |jd_ptr| {
             const jd = jd_ptr.*;
-            for (jd.segments.items) |seg| seg.file.close(self.io);
+            if (!self.detached) for (jd.segments.items) |seg| seg.file.close(self.io);
             jd.segments.deinit(self.allocator);
             jd.index.deinit();
-            jd.dir.close(self.io);
+            if (!self.detached) jd.dir.close(self.io);
             self.allocator.destroy(jd);
         }
         self.journals.deinit();
@@ -507,10 +520,44 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store) void {
         self.destroyJournals();
+        if (!self.detached) {
+            self.lock_file.unlock(self.io);
+            self.lock_file.close(self.io);
+            self.data_dir.close(self.io);
+        }
+        self.allocator.destroy(self);
+    }
+
+    /// Indexes records that another process appended to the head segment. On
+    /// an error the store has to be opened again.
+    pub fn acceptTail(self: *Store, journal_id: [16]u8, records: []const u8) !void {
+        const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        var off: usize = 0;
+        while (off < records.len) {
+            const rec = try segment.decodeRecord(records[off..]);
+            try jd.index.put(rec.slot.position(), .{
+                .segment = jd.segments.items.len - 1,
+                .offset = segment.header_len + jd.head_records_len + off,
+            });
+            off += rec.next_offset;
+        }
+        jd.head_records_len += records.len;
+        jd.segments.items[jd.segments.items.len - 1].records_len = jd.head_records_len;
+    }
+
+    /// Closes every file and releases the directory lock, but keeps what is
+    /// known about the journals. Until `deinit`, a segment can only be read
+    /// after its file has been set again.
+    pub fn detach(self: *Store) void {
+        var it = self.journals.valueIterator();
+        while (it.next()) |jd| {
+            for (jd.*.segments.items) |seg| seg.file.close(self.io);
+            jd.*.dir.close(self.io);
+        }
         self.lock_file.unlock(self.io);
         self.lock_file.close(self.io);
         self.data_dir.close(self.io);
-        self.allocator.destroy(self);
+        self.detached = true;
     }
 
     pub fn hasJournal(self: *const Store, journal_id: [16]u8) bool {
@@ -521,6 +568,11 @@ pub const Store = struct {
     /// a fresh data directory from one that has already been bootstrapped.
     pub fn journalCount(self: *const Store) usize {
         return self.journals.count();
+    }
+
+    /// How many records a journal's index knows; 0 for an unknown journal.
+    pub fn recordCount(self: *const Store, journal_id: [16]u8) usize {
+        return if (self.journals.get(journal_id)) |jd| jd.index.count() else 0;
     }
 
     /// Every journal id the store holds, for the node's open fold.
@@ -996,6 +1048,90 @@ pub const Store = struct {
         }
     }
 
+    /// `scanFrom` for a caller that is done with a payload when `on_record`
+    /// returns: it holds one bounded window, or one record when that is
+    /// larger, instead of a segment of up to 64 MiB.
+    pub fn streamFrom(
+        self: *const Store,
+        journal_id: [16]u8,
+        from: slot.Position,
+        ctx: anytype,
+        comptime on_record: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
+    ) !void {
+        const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        const start: IndexEntry = jd.index.get(from) orelse
+            .{ .segment = 0, .offset = segment.header_len };
+        for (jd.segments.items[start.segment..], start.segment..) |seg, i| {
+            const offset = if (i == start.segment) start.offset else segment.header_len;
+            try self.streamSegment(&seg, offset, ctx, on_record);
+        }
+    }
+
+    fn streamSegment(
+        self: *const Store,
+        seg: *const Segment,
+        offset: u64,
+        ctx: anytype,
+        comptime on_record: fn (@TypeOf(ctx), *const slot.Slot, ?*const entry.Entry) anyerror!void,
+    ) !void {
+        var pos = offset;
+        const end = segment.header_len + seg.records_len;
+        if (pos == end) return;
+        var buf = try rawBytes(self.allocator, @min(walk_len, end - pos));
+        defer self.allocator.rawFree(buf, .@"1", @returnAddress());
+        // Every byte has to be readable before the first record is handed
+        // out, as when the segment is held whole.
+        if (end - pos > buf.len) try self.readThrough(seg.file, buf, pos, end);
+        var off: usize = 0; // buf[off..have] is read but not decoded
+        var have: usize = 0;
+        while (off != have or pos != end) {
+            const tail = buf[off..have];
+            const need = if (tail.len < segment.record_prefix_len)
+                segment.record_prefix_len
+            else
+                @as(usize, std.mem.readInt(u32, tail[0..4], .little)) + segment.record_prefix_len;
+            // A record that claims more than the segment holds is refused by
+            // the decoder, without making room for its claim.
+            const left = tail.len + (end - pos);
+            if (tail.len < need and need <= left) {
+                if (need > buf.len) {
+                    const bigger = try rawBytes(self.allocator, @min(left, need * 2));
+                    @memcpy(bigger[0..tail.len], tail);
+                    self.allocator.rawFree(buf, .@"1", @returnAddress());
+                    buf = bigger;
+                } else @memmove(buf[0..tail.len], tail);
+                have = tail.len;
+                off = 0;
+                const fresh = buf[have..][0..@intCast(@min(buf.len - have, end - pos))];
+                if (try seg.file.readPositionalAll(self.io, fresh, pos) != fresh.len)
+                    return error.Truncated;
+                have += fresh.len;
+                pos += fresh.len;
+                continue;
+            }
+            const rec = try segment.decodeRecord(tail);
+            try on_record(ctx, &rec.slot, if (rec.entry) |*en| en else null);
+            off += rec.next_offset;
+        }
+    }
+
+    /// Reads a range for nothing but the errors, eight buffers per call that
+    /// are all the same one.
+    fn readThrough(self: *const Store, file: std.Io.File, buf: []u8, from: u64, end: u64) !void {
+        var pos = from;
+        while (pos != end) {
+            var parts: [8][]u8 = undefined;
+            var left = end - pos;
+            for (&parts) |*part| {
+                part.* = buf[0..@intCast(@min(buf.len, left))];
+                left -= part.len;
+            }
+            const n = try file.readPositional(self.io, &parts, pos);
+            if (n == 0) return error.Truncated;
+            pos += n;
+        }
+    }
+
     /// The kind of a journal's first record (null when the journal holds no
     /// records). The open fold's control-journal discovery needs only the
     /// first record — a genesis — to tell the control journal from data
@@ -1310,7 +1446,7 @@ pub const Store = struct {
         offset: u64,
         len: u64,
     ) ![]u8 {
-        const buf = try self.allocator.alloc(u8, @intCast(len));
+        const buf = try rawBytes(self.allocator, len);
         errdefer self.allocator.free(buf);
         const n = try seg.file.readPositionalAll(
             self.io,
@@ -2608,6 +2744,126 @@ test "scanFrom starts at an indexed position" {
         }
     }.cb);
     try std.testing.expectEqualSlices(u64, &.{ 2, 3 }, seen.items);
+}
+
+test "a stream hands out what a scan does" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    const journal_id = "0123456789abcdef".*;
+    const store = try env.openStore();
+    defer store.deinit();
+    store.fsync = .never;
+    store.seal_threshold = 3 * walk_len;
+    try store.createJournal(journal_id, @as([32]u8, @splat(0)));
+    // Around both read sizes, several windows long, and enough small ones to
+    // put a record across every kind of boundary.
+    const head = segment.record_prefix_len + slot.encoded_len + entry.header_len;
+    const sizes = [_]usize{
+        0,                     1,             255,                  256,
+        64 * 1024 - head,      8192,          64 * 1024 - head + 1, 77_777,
+        walk_len - head,       1,             walk_len - head + 1,  0,
+        5 * walk_len + 12_345, 256,           2 * walk_len,         64 * 1024,
+        walk_len - 1,          3 * 64 * 1024, 100_003,              9,
+    };
+    const count = 6 * sizes.len;
+    const bytes = try test_alloc.alloc(u8, 6 * walk_len);
+    defer test_alloc.free(bytes);
+    for (bytes, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 8));
+    for (1..count + 1) |seq| {
+        const sl = testSlot(seq);
+        const en = testEntry(seq, bytes[seq..][0..sizes[seq % sizes.len]]);
+        try store.append(journal_id, &sl, &en);
+    }
+    try std.testing.expect(store.journals.get(journal_id).?.segments.items.len > 3);
+
+    const Walk = struct {
+        next: u64,
+        stop: u64,
+        bytes: []const u8,
+
+        fn cb(c: *@This(), sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+            if (c.next == c.stop) return error.Stop;
+            try std.testing.expectEqual(c.next, sl.seq);
+            const want = c.bytes[c.next..][0..sizes[c.next % sizes.len]];
+            try std.testing.expect(std.mem.eql(u8, want, en.?.payload));
+            c.next += 1;
+        }
+    };
+    var all = Walk{ .next = 1, .stop = 0, .bytes = bytes };
+    // {0, 0} names no record: from the start, like `scan`.
+    try store.streamFrom(journal_id, .{ .epoch = 0, .seq = 0 }, &all, Walk.cb);
+    try std.testing.expectEqual(count + 1, all.next);
+    for (1..count + 1) |seq| {
+        const from = slot.Position{ .epoch = 1, .seq = seq };
+        var tail = Walk{ .next = seq, .stop = 0, .bytes = bytes };
+        try store.streamFrom(journal_id, from, &tail, Walk.cb);
+        try std.testing.expectEqual(count + 1, tail.next);
+        var one = Walk{ .next = seq, .stop = seq + 1, .bytes = bytes };
+        const stopped = store.streamFrom(journal_id, from, &one, Walk.cb);
+        if (seq == count) try stopped else try std.testing.expectError(error.Stop, stopped);
+    }
+}
+
+test "a stream of a long segment keeps to its window" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    const journal_id = "0123456789abcdef".*;
+    const store = try env.openStore();
+    defer store.deinit();
+    store.fsync = .never;
+    try store.createJournal(journal_id, @as([32]u8, @splat(0)));
+    const payload: [64 * 1024]u8 = @splat('x');
+    var en = testEntry(1, &payload);
+    const sl = testSlot(1);
+    const count = 70 * walk_len / payload.len;
+    for (0..count) |_| try store.append(journal_id, &sl, &en);
+    // Room for one window and nothing else.
+    const Walk = struct {
+        fn cb(c: *usize, _: *const slot.Slot, e: ?*const entry.Entry) anyerror!void {
+            try std.testing.expectEqual(64 * 1024, e.?.payload.len);
+            c.* += 1;
+        }
+    };
+    const room = try test_alloc.alloc(u8, walk_len);
+    defer test_alloc.free(room);
+    var fixed = std.heap.FixedBufferAllocator.init(room);
+    store.allocator = fixed.allocator();
+    defer store.allocator = test_alloc;
+    var seen: usize = 0;
+    try store.streamFrom(journal_id, .{ .epoch = 0, .seq = 0 }, &seen, Walk.cb);
+    try std.testing.expectEqual(count, seen);
+}
+
+test "a stream refuses a shortened segment before its first record" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    const journal_id = "0123456789abcdef".*;
+    const store = try env.openStore();
+    defer store.deinit();
+    try store.createJournal(journal_id, @as([32]u8, @splat(0)));
+    const payload: [30_000]u8 = @splat('x');
+    for (1..21) |seq| {
+        const sl = testSlot(seq);
+        const en = testEntry(seq, &payload);
+        try store.append(journal_id, &sl, &en);
+    }
+    const file = store.journals.get(journal_id).?.segments.items[0].file;
+    const len = try file.length(tio);
+    const start = slot.Position{ .epoch = 1, .seq = 1 };
+    var seen: usize = 0;
+    const count = struct {
+        fn cb(c: *usize, _: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {
+            c.* += 1;
+        }
+    }.cb;
+    // A damaged record is refused at its turn, after the ones before it.
+    try file.writePositionalAll(tio, "?", len - 1);
+    try std.testing.expectError(error.BadCrc, store.streamFrom(journal_id, start, &seen, count));
+    try std.testing.expectEqual(19, seen);
+    try file.setLength(tio, len - 1);
+    seen = 0;
+    try std.testing.expectError(error.Truncated, store.streamFrom(journal_id, start, &seen, count));
+    try std.testing.expectEqual(0, seen);
 }
 
 test "an indexed record with a bad CRC is Corrupt, not missing" {

@@ -97,6 +97,8 @@ test "all public declarations analyze" {
     std.testing.refAllDecls(@import("settings/render.zig"));
     std.testing.refAllDecls(@import("config/local.zig"));
     std.testing.refAllDecls(@import("journal/journal.zig"));
+    std.testing.refAllDecls(@import("journal/parked.zig"));
+    std.testing.refAllDecls(@import("crypto/mac.zig"));
     std.testing.refAllDecls(@import("cluster/membership.zig"));
     std.testing.refAllDecls(@import("cluster/election.zig"));
     std.testing.refAllDecls(@import("cluster/epoch.zig"));

@@ -58,6 +58,8 @@ pub const Queue = struct {
     /// drain would otherwise map and fault in a queue's worth of fresh pages
     /// for every entry that leaves.
     scratch: []u8 = &.{},
+    /// `file` is closed: see `Store.detach`.
+    detached: bool = false,
 
     /// Opens (or creates) the queue file and recovers a torn tail.
     pub fn open(
@@ -149,7 +151,7 @@ pub const Queue = struct {
 
     pub fn deinit(self: *Queue) void {
         self.dropScratch();
-        self.file.close(self.io);
+        if (!self.detached) self.file.close(self.io);
         self.* = undefined;
     }
 

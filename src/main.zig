@@ -630,7 +630,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
                 try tail.start(node, resume_file);
                 last = tail.last;
             } else {
-                try node.readRange(jid, null, null, true, true, &records, Records.emit);
+                try node.streamRange(jid, null, true, true, &records, Records.emit);
             }
             // Every read frame contains at least a position, even for an
             // empty payload. Zero unambiguously ends the history.
@@ -923,10 +923,13 @@ const PrefixReader = struct {
 
     // Replay from read-only files. Store.open would contend for LOCK and
     // its torn-tail recovery must never run against a live writer.
+    // A prefix of one segment stays in `kept`, so that printing it needs no
+    // second read. More than one would be more than one segment of memory.
     fn replay(
         self: PrefixReader,
         boundary: Boundary,
         control: ?*const coppiz.chain.FoldState,
+        kept: *?[]u8,
     ) !coppiz.chain.FoldState {
         var fold = try coppiz.chain.FoldState.init(self.allocator, control == null, boundary.id);
         errdefer fold.deinit();
@@ -936,9 +939,10 @@ const PrefixReader = struct {
             if (part.ordinal <= previous) return error.BadPrefix;
             previous = part.ordinal;
             const bytes = try part.read(self.allocator, self.io, self.dir, boundary.id);
-            defer self.allocator.free(bytes);
+            defer if (kept.* == null) self.allocator.free(bytes);
             if (control) |cluster| {
                 try fold.replayData(cluster, Part.records(bytes), .prefix);
+                if (boundary.parts.len == 1) kept.* = bytes;
                 continue;
             }
             var records = Part.records(bytes);
@@ -956,12 +960,13 @@ const PrefixReader = struct {
     }
 
     // The final fold determines which entries have been removed. Check
-    // each immutable byte range again before emitting its framed history.
+    // each byte range read again before emitting its framed history.
     fn emit(
         self: PrefixReader,
         boundary: Boundary,
         fold: *const coppiz.chain.FoldState,
         out: *std.Io.Writer,
+        kept: ?[]const u8,
     ) !void {
         var frames = Records{
             .writer = out,
@@ -970,8 +975,9 @@ const PrefixReader = struct {
             .remaining = std.math.maxInt(u64),
         };
         for (boundary.parts) |part| {
-            const bytes = try part.read(self.allocator, self.io, self.dir, boundary.id);
-            defer self.allocator.free(bytes);
+            const bytes = kept orelse
+                try part.read(self.allocator, self.io, self.dir, boundary.id);
+            defer if (kept == null) self.allocator.free(bytes);
             var records = Part.records(bytes);
             while (records.len != 0) {
                 const rec = try Part.decode(records);
@@ -1005,13 +1011,16 @@ fn cmdVerifyPrefix(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8)
         .dir = try std.Io.Dir.cwd().openDir(io, dir, .{}),
     };
     defer reader.dir.close(io);
-    var control = try reader.replay(token.control, null);
+    var kept: ?[]u8 = null;
+    defer if (kept) |bytes| gpa.free(bytes);
+    var control = try reader.replay(token.control, null, &kept);
     defer control.deinit();
     if (control.members.items.len != 1 or control.epoch == null) return error.BadPrefix;
     const meta = control.journals.get(token.data.id) orelse return error.UnknownJournal;
     if (!std.mem.eql(u8, meta.name, name)) return error.UnknownJournal;
-    var out_buf: [4096]u8 = undefined;
-    var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    // An archive is printed while it is verified, a plain prefix afterwards.
+    const buffer = if (token.archive != null) stdout_buf[0..unsettled_buf_len] else &stdout_buf;
+    var out = std.Io.File.stdout().writerStreaming(io, buffer);
     if (token.archive) |archive| {
         if (token.data.parts.len != 1 or control.epoch.?.number != 1) return error.BadPrefix;
         var fold = try coppiz.chain.FoldState.init(gpa, false, token.data.id);
@@ -1031,11 +1040,11 @@ fn cmdVerifyPrefix(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8)
         const end = fold.head orelse slot.Position{ .epoch = 0, .seq = 0 };
         if (end.order(token.through) != .eq) return error.BadPrefix;
     } else {
-        var data = try reader.replay(token.data, &control);
+        var data = try reader.replay(token.data, &control, &kept);
         defer data.deinit();
         const end = data.head orelse slot.Position{ .epoch = 0, .seq = 0 };
         if (end.order(token.through) != .eq) return error.BadPrefix;
-        try reader.emit(token.data, &data, &out.interface);
+        try reader.emit(token.data, &data, &out.interface, kept);
     }
     try out.interface.writeInt(u32, 0, .big);
     try out.interface.print("VERIFIED {f}\n", .{token.through});
@@ -1079,8 +1088,7 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow:
     const include_expired = hasFlag(argv, "--include-expired");
     const name = getArg(argv, "--journal") orelse return error.MissingJournal;
 
-    var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     var records = Records{
         .writer = &stdout_writer.interface,
         .framed = hasFlag(argv, "--length-prefixed"),
@@ -1090,8 +1098,11 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow:
         else
             std.math.maxInt(u64),
     };
+    var kept: ?journal.Parked = if (follow) try .init(gpa, io, dir) else null;
+    defer if (kept) |*parked| parked.deinit();
+    const keep = if (kept) |*parked| parked else null;
     while (records.remaining != 0) {
-        records.scan(gpa, io, dir, name, include_stale, include_expired) catch |err| {
+        records.scan(gpa, io, dir, name, include_stale, include_expired, keep) catch |err| {
             if (err != error.LimitReached) return err;
         };
         try records.writer.flush();
@@ -1099,6 +1110,11 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow:
         try std.Io.sleep(io, .fromMilliseconds(100), .awake);
     }
 }
+
+/// How much of it to use while records are printed before all of them are
+/// verified or received. A refusal drops what is still buffered, so this size
+/// is part of what such a command prints.
+const unsettled_buf_len = 4096;
 
 const Records = struct {
     writer: *std.Io.Writer,
@@ -1114,36 +1130,75 @@ const Records = struct {
         name: []const u8,
         stale: bool,
         expired: bool,
+        keep: ?*journal.Parked,
     ) !void {
         const guard = try cliLock(io, dir);
         defer guard.close(io);
-        const node = openNode(gpa, io, dir) catch |err| switch (err) {
+        // Started without a stdout, the lock file has its descriptor and gets
+        // what a small buffer pushes out. Leave that as it always was.
+        const no_stdout = guard.handle == std.Io.File.stdout().handle;
+        if (keep) |parked| switch (parked.wake()) {
+            .idle => return,
+            .ready => {
+                const node = parked.node.?;
+                try node.streamRange(parked.journal_id, self.next, stale, expired, self, emit);
+                return parked.release();
+            },
+            .gone => if (!no_stdout) parked.note(),
+        };
+        // `follow` keeps the node, and entries that expire may still arrive.
+        const node = openBatchNode(gpa, io, dir, false, keep != null) catch |err| switch (err) {
             error.AlreadyOpen => {
+                if (keep) |parked| parked.taken = true;
+                self.writer.buffer = stdout_buf[0..unsettled_buf_len];
                 var session = try wireHello(gpa, io, dir);
                 defer session.client.deinit();
                 return session.client.read(name, self.next, stale, expired, self, emit);
             },
             else => return err,
         };
-        defer node.deinit();
+        var kept = false;
+        defer if (!kept) node.deinit();
+        self.writer.buffer = stdout_buf[0..if (no_stdout) unsettled_buf_len else stdout_buf.len];
         const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
-        try node.readRange(jid, self.next, null, stale, expired, self, emit);
+        try node.streamRange(jid, self.next, stale, expired, self, emit);
+        if (keep) |parked| kept = parked.keep(node, jid);
     }
 
+    /// The longest head of a record: position, id and kind.
+    const max_head = (20 + 1 + 20 + 1) + (32 + 1 + 20 + 1) + (14 + 1);
+
     fn emit(self: *Records, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-        var buf: [256]u8 = undefined;
-        var header = std.Io.Writer.fixed(&buf);
-        try header.print("{f} ", .{sl.position()});
+        var head: [max_head]u8 = undefined;
+        var n = std.fmt.printInt(&head, sl.epoch, 10, .lower, .{});
+        head[n] = ':';
+        n += 1;
+        n += std.fmt.printInt(head[n..], sl.seq, 10, .lower, .{});
+        head[n] = ' ';
+        n += 1;
         const payload = if (en) |e| blk: {
-            try header.print("{x}:{d} {s} ", .{ e.author, e.author_seq, e.kind.name() });
+            head[n..][0..32].* = std.fmt.bytesToHex(e.author, .lower);
+            n += 32;
+            head[n] = ':';
+            n += 1;
+            n += std.fmt.printInt(head[n..], e.author_seq, 10, .lower, .{});
+            head[n] = ' ';
+            n += 1;
+            const kind = e.kind.name();
+            @memcpy(head[n..][0..kind.len], kind);
+            n += kind.len;
+            head[n] = ' ';
+            n += 1;
             break :blk e.payload;
         } else "(removed)";
+        // How the output is split into calls decides how much of it is
+        // already out when a later record is refused. Keep these four.
         if (self.framed) {
-            const len = std.math.cast(u32, header.end + payload.len) orelse
+            const len = std.math.cast(u32, n + payload.len) orelse
                 return error.RecordTooLarge;
             try self.writer.writeInt(u32, len, .big);
         }
-        try self.writer.writeAll(header.buffered());
+        try self.writer.writeAll(head[0..n]);
         try self.writer.writeAll(payload);
         if (!self.framed) try self.writer.writeByte('\n');
         self.next = .{ .epoch = sl.epoch, .seq = sl.seq +| 1 };
@@ -1255,8 +1310,7 @@ fn cmdStatus(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
 /// Local when the node is not serving; over the wire otherwise (OQ 47).
 fn cmdMembers(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const dir = getArg(argv, "--dir") orelse return error.MissingDir;
-    var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const writer = &stdout_writer.interface;
 
     const node = openNode(gpa, io, dir) catch |err| switch (err) {
@@ -1330,8 +1384,7 @@ const Doctor = struct {
 /// `read` does. Exits nonzero when any check fails; warnings do not.
 fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const dir = getArg(argv, "--dir") orelse return error.MissingDir;
-    var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     var doc = Doctor{ .writer = &stdout_writer.interface };
     defer stdout_writer.interface.flush() catch {};
 
@@ -1681,6 +1734,118 @@ test "flag helpers pick values and presence" {
     try std.testing.expect(getArg(&argv, "--journal") == null);
     try std.testing.expect(hasFlag(&argv, "--include-stale"));
     try std.testing.expect(!hasFlag(&argv, "--include-expired"));
+}
+
+test "records print the bytes the generic formatter would" {
+    const Check = struct {
+        fn one(framed: bool, epoch: u64, seq: u64, kind: ?entry.Kind, payload: []const u8) !void {
+            const sl = slot.Slot{
+                .epoch = epoch,
+                .seq = seq,
+                .slot_ts_ms = 0,
+                .entry_hash = @splat(0),
+                .prev_slot_hash = @splat(0),
+                .leader = @splat(0),
+                .signature = @splat(0),
+            };
+            const en = entry.Entry{
+                .kind = kind orelse .data,
+                .journal = @splat(0),
+                .author = "\x00\x01\x0f\x10\x7f\x80\x9a\xa9\xab\xcd\xef\xf0\xfe\xff 0".*,
+                .author_seq = seq ^ epoch,
+                .author_ts_ms = 0,
+                .ttl_ms = 0,
+                .payload_hash = @splat(0),
+                .payload_len = @intCast(payload.len),
+                .payload_omitted = false,
+                .signature = @splat(0),
+                .payload = payload,
+            };
+            var want: std.Io.Writer.Allocating = .init(test_alloc);
+            defer want.deinit();
+            const w = &want.writer;
+            if (framed) try w.writeInt(u32, 0, .big);
+            try w.print("{d}:{d} ", .{ epoch, seq });
+            if (kind) |k| {
+                try w.print("{x}:{d} {s} ", .{ en.author, en.author_seq, k.name() });
+                try w.writeAll(payload);
+            } else try w.writeAll("(removed)");
+            if (framed) {
+                const len: u32 = @intCast(w.buffered().len - 4);
+                std.mem.writeInt(u32, w.buffered()[0..4], len, .big);
+            } else try w.writeByte('\n');
+
+            var got: std.Io.Writer.Allocating = .init(test_alloc);
+            defer got.deinit();
+            var records = Records{
+                .writer = &got.writer,
+                .framed = framed,
+                .next = null,
+                .remaining = 2,
+            };
+            try records.emit(&sl, if (kind != null) &en else null);
+            try std.testing.expectEqualSlices(u8, want.written(), got.written());
+            const next = slot.Position{ .epoch = epoch, .seq = seq +| 1 };
+            try std.testing.expectEqual(next, records.next.?);
+            try std.testing.expectError(error.LimitReached, records.emit(&sl, null));
+        }
+    };
+    const max = std.math.maxInt(u64);
+    for ([_]bool{ false, true }) |framed| {
+        for ([_]u64{ 0, 1, 9, 10, 99, 100, 12_345, max }) |a| {
+            for ([_]u64{ 0, 7, 1_000_000, max }) |b| {
+                for (std.enums.values(entry.Kind)) |kind| try Check.one(framed, a, b, kind, "p\n");
+                try Check.one(framed, a, b, null, "");
+                try Check.one(framed, a, b, .data, "");
+            }
+        }
+    }
+}
+
+test "a refusal part-way leaves the same bytes printed as plain writer calls" {
+    // What a full buffer pushes out depends on where each call ends. The
+    // reference is the sequence every release has made.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload: [9000]u8 = @splat('p');
+    for ([_]bool{ false, true }) |framed| {
+        for ([_]usize{ 0, 64, 255, 1000, 4096, 8192 }) |size| {
+            const want = try tmp.dir.createFile(tio, "want", .{ .read = true });
+            defer want.close(tio);
+            const got = try tmp.dir.createFile(tio, "got", .{ .read = true });
+            defer got.close(tio);
+            var want_buf: [unsettled_buf_len]u8 = undefined;
+            var got_buf: [unsettled_buf_len]u8 = undefined;
+            var reference = want.writerStreaming(tio, &want_buf);
+            var writer = got.writerStreaming(tio, &got_buf);
+            var records = Records{
+                .writer = &writer.interface,
+                .framed = framed,
+                .next = null,
+                .remaining = std.math.maxInt(u64),
+            };
+            for (1..200) |seq| {
+                const bytes = payload[0 .. size + seq % 7];
+                var en = std.mem.zeroInit(entry.Entry, .{ .kind = .data, .payload = bytes });
+                en.author_seq = seq;
+                var sl = std.mem.zeroes(slot.Slot);
+                sl.epoch = 1;
+                sl.seq = seq;
+                try records.emit(&sl, &en);
+
+                var buf: [256]u8 = undefined;
+                const head = try std.fmt.bufPrint(&buf, "1:{d} {x}:{d} data ", .{
+                    seq, en.author, seq,
+                });
+                const w = &reference.interface;
+                if (framed) try w.writeInt(u32, @intCast(head.len + bytes.len), .big);
+                try w.writeAll(head);
+                try w.writeAll(bytes);
+                if (!framed) try w.writeByte('\n');
+                try std.testing.expectEqual(try want.length(tio), try got.length(tio));
+            }
+        }
+    }
 }
 
 test "hex key parsing round-trips" {
@@ -2522,6 +2687,61 @@ test "offline status, framed records and bounded follow" {
         try std.testing.expect(std.mem.startsWith(u8, out[4..], "1:2 "));
         try std.testing.expect(std.mem.endsWith(u8, out, " a\nb"));
     }
+}
+
+/// Ends a child that never closes its output, so that waiting for it fails.
+fn killAfter(io: std.Io, id: std.process.Child.Id, milliseconds: i64) void {
+    std.Io.sleep(io, .fromMilliseconds(milliseconds), .awake) catch return;
+    std.posix.kill(id, .KILL) catch {};
+}
+
+test "follow delivers what other processes append and then reports damage" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const Append = struct {
+        fn one(b: *BinTest, payload: []const u8) !void {
+            test_alloc.free(try b.run(&.{
+                "append", "--dir", b.dir, "--journal", "main", "--payload", payload,
+            }));
+        }
+    };
+    try Append.one(&bt, "zero");
+    var child = try std.process.spawn(tio, .{
+        .argv = &.{ "zig-out/bin/coppiz", "follow", "--dir", bt.dir, "--journal", "main" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(tio);
+    var deadline = try tio.concurrent(killAfter, .{ tio, child.id.?, 60_000 });
+    defer deadline.cancel(tio);
+    var buf: [512]u8 = undefined;
+    var n: usize = 0;
+    for ([_][]const u8{ "zero", "one", "two", "three" }, 0..) |payload, i| {
+        if (i != 0) try Append.one(&bt, payload);
+        while (std.mem.count(u8, buf[0..n], "\n") <= i)
+            n += try child.stdout.?.readStreaming(tio, &.{buf[n..]});
+        try std.testing.expect(std.mem.endsWith(u8, buf[0 .. n - 1], payload));
+    }
+    // The first record, long since printed, no longer matches its CRC.
+    const jid = blk: {
+        const guard = try cliLock(tio, bt.dir);
+        defer guard.close(tio);
+        const node = try openNode(test_alloc, tio, bt.dir);
+        defer node.deinit();
+        break :blk node.journalIdByName("main").?;
+    };
+    const name = try std.fmt.allocPrint(test_alloc, "{s}/{x}/seg-00000001", .{ bt.dir, jid });
+    defer test_alloc.free(name);
+    const file = try std.Io.Dir.cwd().openFile(tio, name, .{ .mode = .read_write });
+    defer file.close(tio);
+    try file.writePositionalAll(tio, "Z", 54 + 8 + 168 + 164);
+    try std.testing.expectError(
+        error.EndOfStream,
+        child.stdout.?.readStreaming(tio, &.{buf[n..]}),
+    );
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, try child.wait(tio));
 }
 
 fn checkRetention(bt: *BinTest) !void {
