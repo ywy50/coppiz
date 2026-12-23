@@ -134,7 +134,13 @@ fn run(comptime copy: type, key: *const Key, messages: []const []const u8, out: 
 /// The encoding of [s]B for s < 2^253.
 fn encodeMultiple(s: u256) [32]u8 {
     var out: [1][32]u8 = undefined;
-    basemul.encodeMultiples(&table, &.{s}, &out);
+    const found = cpu.features();
+    if (found.ifma)
+        kernel_ifma.basemul.encodeMultiples(&table, &.{s}, &out)
+    else if (found.bmi2)
+        kernel_bmi2.basemul.encodeMultiples(&table, &.{s}, &out)
+    else
+        basemul.encodeMultiples(&table, &.{s}, &out);
     return out[0];
 }
 
