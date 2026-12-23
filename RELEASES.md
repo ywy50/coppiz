@@ -88,6 +88,15 @@ uv run --no-project scripts/project-kit.py docs-check
 uv run --no-project python -B scripts/release.py rehearse "$work/artifacts"
 ```
 
+Compare the rehearsed x86-64 file with the last published one. The script lets
+both extend each other's journals and compares every answer, so it catches a
+change of format or behaviour that the tests do not expect. It needs `perf`,
+`strace` and GNU `time`. Download the last release to `./coppiz-old` first.
+
+```sh
+uv run --no-project scripts/compare-builds.py ./coppiz-old "$work"/artifacts/coppiz_*_linux_amd64
+```
+
 The [workflow](.github/workflows/release.yml) runs on pull requests and
 version tags. The smoke jobs download the same files on each native runner,
 verify every checksum and run the CLI. Each test checks the version and

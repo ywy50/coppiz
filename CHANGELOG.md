@@ -5,6 +5,84 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+Journals, wire format, commands, flags and output are compatible with v0.12.0 in
+both directions. An open now refuses in two cases that v0.12.0 let pass: an entry
+its slot does not name, and leftover segment files it cannot delete.
+
+### Fixed
+
+Losing or locking a journal:
+
+- A crash while a compaction deleted the old segment files made the next open
+  delete the new, complete ones. Journals of two or more segments that compact
+  could lose most of their records.
+- A compaction or truncation killed at the wrong moment could be taken for
+  complete, and every record after the last one written was lost.
+- Files left behind by a failed compaction, for example on a full disk, could
+  make a later open refuse the journal with `BadPrevHash`.
+- With `ttl.retain = none` and `stale.cleanup = delete`, every command ended in
+  `UnknownTarget` once a checkpoint had removed a stale entry. Directories in that
+  state open again.
+- Marking a journal's setting, stale mark or checkpoint as stale made the journal
+  unopenable after the next checkpoint. Checkpoints now remove data entries only.
+  A journal that is already damaged this way is not repaired. In a cluster of both
+  versions, a v0.12.0 member still removes such an entry.
+- A power loss during `append-batch --group` could leave a hole in the segment that
+  the next open refused as `Corrupt`. A single member now fills it from its queue.
+- Taking an entry out of the middle of the unslotted queue replaced the file
+  before the new one was on the disk. A power loss could empty the queue.
+
+Checking:
+
+- An entry stored under a slot that was signed for another entry is refused with
+  `BadSignature`. v0.12.0 compared the two only in `verify-prefix` and in checkpoint
+  mode.
+
+### Changed
+
+- **Checking signatures costs far less.** Commands that open a long journal take
+  about 110 times fewer instructions on a processor with AVX-512 IFMA and about 9
+  times fewer without any special instructions. Verdicts and errors are the same.
+- **Downloads use the processor they run on.** SHA-256, CRC-32, AES and AVX-512 code
+  is chosen at run time. Signatures and hashes are byte for byte the same.
+- `append-batch --group` writes a group in a few large calls and returns all of its
+  IDs in one write. Ordinary frames are still acknowledged one by one.
+- `follow` compares all bytes of the directory at every look and verifies only new
+  records. Damage to an old record still ends it at the next look.
+- Opening, compacting and printing a journal hold a few MiB instead of whole
+  segments. Reading 50,000 entries needs about 9 MiB instead of 43.
+- Checking threads start at 512 small records and last for a whole open instead of
+  one window.
+- Client commands against a serving node no longer start a thread, and small frames
+  between nodes leave at once instead of waiting for an acknowledgement.
+- A cluster leader no longer walks the whole journal on every tick with new data
+  when entries can expire.
+
+New refusals and costs:
+
+- An open is refused if it cannot delete segment files that an interrupted
+  compaction left behind. v0.12.0 ignored that.
+- `coppiz init` makes nine syncs instead of five, and each new segment and each
+  compaction one more: the names of new files are now synced too.
+- Executables are larger, by 73% for x86-64 Linux and 33% for Arm64 Linux.
+- Commands on a small journal need 3 to 4 MiB of memory instead of 1, where Linux
+  hands out transparent huge pages by default.
+- On x86-64, a build that compiles `src/root.zig` without coppiz's `build.zig` must
+  supply the modules `kernel_bmi2` and `kernel_ifma`. PRD 0005 has the steps.
+  Fetching coppiz as a dependency is not affected.
+
+### Added
+
+- `OpenOptions.keep_entries = false` opens a `Node` without its table of entries, for
+  hosts that only append and read ranges.
+- `Node.streamRange` reads a range in bounded memory for callbacks that are done with
+  a payload when they return.
+- `Node.key`, `journal.signing` and the `signWith` functions sign with a key that is
+  expanded once.
+- `FoldState.applyAccepted` folds a record the leader accepted earlier, and
+  `EntryInfo.kind` says what an entry is.
+- `net.message.decodeBorrowed` decodes a frame without copying its parts.
+
 ## [0.12.0] - 2026-12-16
 
 ### Added

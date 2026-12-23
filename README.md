@@ -51,9 +51,10 @@ const coppiz = @import("coppiz");
 const gpa = std.heap.page_allocator;
 var io_state = std.Io.Threaded.init(gpa, .{});
 const io = io_state.io();
-const data_dir = try std.Io.Dir.cwd().openDir(io, "data/coppiz", .{ .iterate = true });
+var data_dir = try std.Io.Dir.cwd().openDir(io, "data/coppiz", .{ .iterate = true });
 
 try coppiz.journal.init(gpa, io, data_dir, &.{}, "events", coppiz.journal.wallClock);
+data_dir = try std.Io.Dir.cwd().openDir(io, "data/coppiz", .{ .iterate = true });
 const node = try coppiz.journal.Node.open(gpa, io, data_dir, .{});
 defer node.deinit();
 
@@ -68,6 +69,9 @@ try node.readRange(events, null, null, false, false, &found, struct {
 }.on);
 ```
 
+The directory `data/coppiz` has to exist. `init` runs once per directory. Both
+`init` and `open` take over the handle and close it, so each gets its own.
+
 In a cluster, a host writes through the loop of its own member -
 `cluster.ClusterNode.localAppend` queues, forwards to the leader and blocks
 until the slot folds back - and reads the same way
@@ -75,8 +79,7 @@ until the slot folds back - and reads the same way
 over the wire as a client to the local member, while the loop runs. The
 four host shapes are `examples/`, built and tested by `zig build examples`.
 
-`zig build docs` regenerates `docs/configuration.md` from the settings schema.
-Read the design, in order, with `cat docs/README.md`. Everything below is
+The design starts at [docs/README.md](docs/README.md). Everything below is
 detail.
 
 ## Using coppiz from another language
@@ -130,7 +133,9 @@ checking that a server is ready.
 
 To stream the journal created in the quick start, run the following command.
 It starts at the beginning, prints existing records, and then checks for new
-ones every 100 ms. It closes the node between scans so a local writer can run.
+ones every 100 ms. Between two looks it holds no lock, so a local writer can run.
+Each look compares every byte of the directory with what it verified before and
+checks only new records, so damage to an old record still ends the command.
 Interrupt it to stop, or pass `--limit N` to exit after N records.
 
 ```sh
@@ -193,7 +198,7 @@ for IDs. Control requests are only valid between groups.
 
 The writer validates all input, syncs the queued group, slots the entries
 in order and syncs the journal before returning one ID per line in input
-order. Ordinary frames outside a group still commit individually. For a
+order. All IDs of a group leave in one write. Ordinary frames outside a group still commit individually. For a
 time-sensitive grant, drain all preceding replies, sample a fresh clock
 and send the grant as an ordinary frame.
 
@@ -203,7 +208,9 @@ After a write failure or lost reply, stop the writer and reopen so queue
 replay finishes. Read from the last confirmed position and compare IDs,
 order and payloads against the proposed sequence. Resume only after an
 exact prefix match, sending just the missing suffix. Stop on a mismatch
-or a failed read. Even zero replies can mean the full group landed.
+or a failed read. Even zero replies can mean the full group landed. Reopening
+also repairs a segment in which a power loss left a hole, as long as the queue
+still holds everything from the hole on.
 
 ### Waiting for a writer to open
 
@@ -314,16 +321,37 @@ comparison. A checkpoint is neither a backup nor a host state snapshot.
 
 ### Verification on multicore machines
 
-When reopening a single-member journal, checking a live prefix or
-processing a group, Coppiz verifies up to 1,024 data journal records
-at a time. At 64 records or more it can split signature and payload
-checks across up to eight threads including the caller. If no workers
-can start, the caller completes all checks itself.
+Every open checks two signatures and the payload hash of each record. For a long
+journal of a single member, coppiz spreads that over up to eight threads, the
+caller included. The same goes for a live prefix check, a resumed writer and a
+large group.
 
-Only the caller advances the chain. It applies results in journal order
-and rechecks any failed pair at its turn so the first error stays the
-same. Control records remain sequential. Group replies still wait for
-the durable journal and a live check still stops at the captured end.
+- A record counts as two signatures, and each 4 KiB of payload as one more. A
+  second thread starts at 1,024 signatures, which is 512 small records, and one
+  more for every further 512. Shorter journals use one thread.
+- The threads last for that one open or group and are gone before the command
+  goes on. If none can start, the caller checks everything itself.
+- Only the caller advances the chain, record by record. It checks a failed
+  record again at its turn, so the first error is always the same one.
+- Control records and the journals of a cluster are checked by one thread.
+
+Group replies still wait for the durable journal, and a live check still stops
+at the captured end.
+
+**What a command costs.** Counted against the v0.12.0 download on a processor
+with AVX-512 IFMA, and with all special instructions switched off:
+
+| Command | v0.12.0 | Now | Without special instructions |
+|---|---|---|---|
+| `head`, journal of 10,000 x 256 B | 28,022 M instructions | 242 M | 3,031 M |
+| `read`, 50,000 x 256 B | 140,385 M, 43 MiB | 1,252 M, about 9 MiB | 15,271 M, about 9 MiB |
+| 10,000 x 256 B in groups | 51,673 M, 23,903 system calls | 794 M, 583 calls | 6,241 M, 593 calls |
+
+These are counts, not times, and they do not include the wait for the disk: a
+single append still waits for two syncs, a group for two in all. A short command
+needs 3 to 4 MiB of memory where it used to need 1. All workloads,
+the commands to repeat them, and the place for wall-clock times are in
+[research 0011](docs/research/0011-cost-of-a-command.md).
 
 ### Retention
 
@@ -377,6 +405,11 @@ writes through its member's loop. Not yet: federation
 first host integration, and the service API. The full narrative is in
 *[Status and where things are](#status-and-where-things-are)* below, and
 what ships in what order in [docs/ROADMAP.md](docs/ROADMAP.md).
+
+Known defects are in the [reports](docs/reports/README.md). One concerns
+durability: on macOS a sync may stop at the drive's cache, so a power loss there
+may lose acknowledged entries
+([report](docs/reports/bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md)).
 
 ## Overview
 
@@ -470,10 +503,11 @@ It is general-purpose: not built for any one host.
 
 ## Build and test
 
-`zig build test` is today's merge gate ([OQ 45](docs/rfcs/0036-ci-toolchain-pin.md)): it
+`zig build test` is the merge gate ([ADR 0010](docs/adrs/0010-verify-packaged-executables-on-each-release-platform.md)): it
 builds and runs the unit tests plus the analysis gates - formatting (`zig fmt
 --check --ast-check`), the 100-column cap, test registration and forced
-declaration analysis, and gate-coverage completeness:
+declaration analysis, and gate-coverage completeness. The tests of the AVX-512 and
+AES code run in extra builds, on processors that have those instructions:
 
 ```bash
 zig build test
@@ -483,6 +517,31 @@ Run the analysis gates alone:
 
 ```bash
 zig build lint
+```
+
+Check the documentation: links, headings, paragraph length and the index. This
+needs `python3`:
+
+```bash
+zig build docs-check
+```
+
+Regenerate `docs/configuration.md` after a change to the settings schema, and
+`docs/INDEX.md` after a change to a record:
+
+```bash
+zig build docs
+scripts/docs-index.sh
+```
+
+Compare two executables after a change that must not alter behaviour. The script
+counts instructions, system calls, syncs and memory, then lets each build extend
+a journal the other wrote and compares every answer. It needs Linux with `perf`,
+`strace` and GNU `time`. Put the older executable at `./coppiz-old` first:
+
+```bash
+zig build -Doptimize=ReleaseSafe
+uv run --no-project scripts/compare-builds.py ./coppiz-old zig-out/bin/coppiz
 ```
 
 ## Status and where things are
@@ -511,10 +570,10 @@ writes through its member's loop (`cluster.ClusterNode.localAppend`), and
 `examples/` - `embed-single`, `embed-cluster`, `sidecar`, `short-process` -
 builds and tests each host shape ([PRD 0005](docs/prds/0005-embedding-the-library-as-the-product.md)).
 
-`coppiz append`/`read`/`head` talk to a serving node over the wire when the
-data directory is locked ([OQ 47](docs/rfcs/0006-multi-process-one-data-directory.md)); `coppiz status`,
-`coppiz members`, `coppiz doctor`, `coppiz settings set` and `coppiz admit`
-round out the CLI. The product is named `coppiz`
+`coppiz append`, `read`, `follow` and `head` talk to a serving node over the wire
+when the data directory is locked ([OQ 47](docs/rfcs/0006-multi-process-one-data-directory.md)).
+`append-batch` and `verify-prefix` work on the directory itself. `mark-stale`,
+`status`, `members`, `doctor`, `settings set` and `admit` round out the CLI. The product is named `coppiz`
 ([ADR 0004](docs/adrs/0004-the-product-is-named-coppiz.md)).
 
 The full design lives in `docs/` - this table is the map; the detail is in
@@ -531,8 +590,11 @@ the records, not here.
 | [docs/ROADMAP.md](docs/ROADMAP.md) | what ships in what order |
 | [CHANGELOG.md](CHANGELOG.md), [RELEASES.md](RELEASES.md) | consumer-visible changes; version and release policy |
 | `src/journal/`, `src/settings/`, `src/config/` | the single-member core: codecs, chain, segments, store, schema, local config |
+| `src/crypto/` | signatures, hashes and checksums, with the CPU's own instructions where it has them |
+| `src/net/` | the wire: framing, messages, TCP and in-memory transport, the CLI's client |
 | `src/cluster/`, `src/sim/` | membership, election, epochs, merge and the node loop (pure core + `node.zig`); the deterministic simulator |
-| `examples/` | one host per shape (embed-single, embed-cluster, sidecar, short-process) - built by `zig build examples`, each a test |
+| `examples/` | one host per shape (embed-single, embed-cluster, sidecar, short-process) - built by `zig build examples`, each a test; `embed-c` is the experimental C adapter |
+| `scripts/` | documentation index and checks, release build, comparison of two builds |
 | `src/root.zig`, `src/main.zig` | the library; the node binary |
 
 ## Origin
