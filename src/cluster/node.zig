@@ -1123,7 +1123,8 @@ pub const ClusterNode = struct {
         if (!self.conns.contains(conn_id)) return;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const msg = message.decode(arena.allocator(), body) catch {
+        // `body` outlives this call, so the message can point into it.
+        const msg = message.decodeBorrowed(arena.allocator(), body) catch {
             // A malformed frame is a protocol violation: drop the connection.
             self.closeConn(conn_id);
             return;
