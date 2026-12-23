@@ -1090,10 +1090,13 @@ pub const FoldState = struct {
                 if (due.at > sl.slot_ts_ms) break;
                 _ = queue.pop();
                 const info = self.entries.getPtr(due.id) orelse continue;
-                if (info.removed) continue;
+                if (info.removed) {
+                    if (queue == &removable.expiring) removable.countExpired(info);
+                    continue;
+                }
                 if (removedBy(info, payload.expire_through, sl.slot_ts_ms, cleanup)) {
                     info.removed = true;
-                    removable.countRemoved(info);
+                    removable.countRemoved(info, sl.slot_ts_ms);
                 } else try held.append(self.allocator, due);
             }
             try queue.pushSlice(self.allocator, held.items);
@@ -1149,14 +1152,14 @@ pub const FoldState = struct {
         errdefer ids.deinit(allocator);
         if (skip_removed) {
             const removable = try self.trackRemovable();
+            var due = Removable.DueIterator{ .now_ms = checkpoint_ts_ms };
             for ([_][]const Removable.Due{
                 removable.expiring.items,
-                removable.stale.items,
-            }) |queue| for (queue) |due| {
-                if (due.at > checkpoint_ts_ms) continue;
-                const info = self.entries.getPtr(due.id) orelse continue;
+                if (cleanup) removable.stale.items else &.{},
+            }) |queue| while (due.next(queue)) |item| {
+                const info = self.entries.getPtr(item.id) orelse continue;
                 if (!info.removed and removedBy(info, through, checkpoint_ts_ms, cleanup))
-                    try ids.append(allocator, due.id);
+                    try ids.append(allocator, item.id);
             };
         } else {
             var it = self.entries.iterator();
@@ -1187,36 +1190,26 @@ pub const FoldState = struct {
             return total;
         }
         total = removable.removed_delete_bytes;
-        self.addDueBytes(removable.expiring.items, 0, now_ms, cleanup, &total);
-        if (cleanup) {
-            total +|= removable.removed_stale_bytes;
-            self.addDueBytes(removable.stale.items, 0, now_ms, cleanup, &total);
+        if (cleanup) total +|= removable.removed_stale_bytes;
+        var due = Removable.DueIterator{ .now_ms = now_ms };
+        while (due.next(removable.expiring.items)) |item| {
+            const info = self.entries.getPtr(item.id) orelse continue;
+            // An entry that went for its author's mark is listed here until
+            // its instant. From then on it is named even without the
+            // cleanup that removed it, and with it a sum above has it.
+            if (info.removed and cleanup) continue;
+            if (removedBy(info, head, now_ms, cleanup)) total +|= info.payload_len;
         }
-        return total;
-    }
-
-    /// Adds the due part of one queue. The queue is a binary heap: no item
-    /// is due before its parent, so each path ends at the first that is not.
-    fn addDueBytes(
-        self: *FoldState,
-        queue: []const Removable.Due,
-        index: usize,
-        now_ms: u64,
-        cleanup: bool,
-        total: *u64,
-    ) void {
-        if (index >= queue.len or queue[index].at > now_ms) return;
-        const due = queue[index];
-        if (self.entries.getPtr(due.id)) |info| {
-            // Listed twice when it is author-marked and has an instant too:
-            // once that has passed, the item for the instant counts it.
-            const twice = due.at == 0 and info.expires_at_ms != null and
+        if (cleanup) while (due.next(removable.stale.items)) |item| {
+            const info = self.entries.getPtr(item.id) orelse continue;
+            // Marked, and listed for its instant as well: once that has
+            // passed, the item for the instant counts it.
+            const twice = item.at == 0 and info.expires_at_ms != null and
                 info.expires_at_ms.? <= now_ms;
-            if (!info.removed and !twice and removedBy(info, self.head.?, now_ms, cleanup))
-                total.* +|= info.payload_len;
-        }
-        self.addDueBytes(queue, 2 * index + 1, now_ms, cleanup, total);
-        self.addDueBytes(queue, 2 * index + 2, now_ms, cleanup, total);
+            if (info.removed or twice) continue;
+            if (removedBy(info, head, now_ms, cleanup)) total +|= info.payload_len;
+        };
+        return total;
     }
 
     /// The fold's entries as expiry candidates, the input of
@@ -1408,34 +1401,65 @@ const Removable = struct {
         }
     }.order);
 
+    /// The due items of a queue, without looking at the others: it is a
+    /// binary heap, so no item is due before its parent. Walks it in
+    /// preorder, and is ready for another queue once `next` returned null.
+    const DueIterator = struct {
+        now_ms: u64,
+        index: usize = 0,
+
+        fn next(self: *DueIterator, queue: []const Due) ?Due {
+            while (true) {
+                const i = self.index;
+                if (i < queue.len and queue[i].at <= self.now_ms) {
+                    self.index = 2 * i + 1;
+                    return queue[i];
+                }
+                // Up past every right child, then over to the sibling.
+                var up = i;
+                while (up != 0 and up % 2 == 0) up = (up - 1) / 2;
+                if (up == 0) {
+                    self.index = 0;
+                    return null;
+                }
+                self.index = up + 1;
+            }
+        }
+    };
+
     /// Stamped `delete`, by expiry instant.
     expiring: Queue = .empty,
     /// Stamped `mark_stale`, by expiry instant, and marked by the author, at
     /// 0. These go only while `stale.cleanup = delete`.
     stale: Queue = .empty,
 
-    /// Payload bytes of the entries already removed: those stamped `delete`
-    /// with an instant, and those only `stale.cleanup = delete` names.
+    /// Payload bytes of the entries already removed: those that expired
+    /// under `delete`, and those only `stale.cleanup = delete` names.
     removed_delete_bytes: u64 = 0,
     removed_stale_bytes: u64 = 0,
-    /// The latest instant among them. From then on, whether a checkpoint
-    /// names one of them no longer depends on the clock, which can go back.
+    /// The latest instant a checkpoint has acted on. The sums hold for any
+    /// clock from there on; a clock that went back before it needs the table.
     removed_latest_ms: u64 = 0,
     /// An entry was slotted again with another stamp, so an entry may be
     /// listed twice in one queue or counted under a stamp it no longer has.
     restamped: bool = false,
 
-    fn countRemoved(self: *Removable, info: *const EntryInfo) void {
-        const at = info.expires_at_ms orelse {
-            self.removed_stale_bytes +|= info.payload_len;
-            return;
-        };
+    /// A checkpoint stamped `ts_ms` just removed the entry.
+    fn countRemoved(self: *Removable, info: *const EntryInfo, ts_ms: u64) void {
+        self.removed_stale_bytes += info.payload_len;
+        const at = info.expires_at_ms orelse return;
+        if (at > ts_ms) return;
         self.removed_latest_ms = @max(self.removed_latest_ms, at);
-        const bytes = if (info.ttl_action == .delete)
-            &self.removed_delete_bytes
-        else
-            &self.removed_stale_bytes;
-        bytes.* +|= info.payload_len;
+        if (info.ttl_action == .delete) self.countExpired(info);
+    }
+
+    /// A removed entry's `delete` instant has passed: it no longer takes
+    /// `stale.cleanup = delete` to name it.
+    fn countExpired(self: *Removable, info: *const EntryInfo) void {
+        if (self.restamped) return; // the sums are not read any more
+        self.removed_latest_ms = @max(self.removed_latest_ms, info.expires_at_ms.?);
+        self.removed_stale_bytes -= info.payload_len;
+        self.removed_delete_bytes += info.payload_len;
     }
 
     fn add(
@@ -4104,4 +4128,33 @@ test "removableBytes sums what a pass over every entry would" {
         if (round % 2 == 0) try std.testing.expect(!fold.removable.?.restamped);
     }
     try std.testing.expect(from_sums > 5000 and from_table > 5000 and nonzero > 5000);
+}
+
+test "the due iterator returns every due item of a heap, once" {
+    var prng = std.Random.DefaultPrng.init(0xd0e);
+    const random = prng.random();
+    for (0..2000) |round| {
+        var queue = Removable.Queue.empty;
+        defer queue.deinit(test_alloc);
+        const n = if (round < 40) round else random.uintLessThan(usize, 200);
+        for (0..n) |i| try queue.push(test_alloc, .{
+            .at = random.uintLessThan(u64, 50),
+            .id = .{ .author = @splat(0), .author_seq = i },
+        });
+        for (0..random.uintAtMost(usize, n)) |_| _ = queue.pop();
+        const now = random.uintLessThan(u64, 60);
+        var want: usize = 0;
+        for (queue.items) |item| want += @intFromBool(item.at <= now);
+        var seen = std.StaticBitSet(200).empty;
+        var it = Removable.DueIterator{ .now_ms = now };
+        // Twice over the same iterator: null leaves it ready to start again.
+        for (0..2) |_| {
+            seen = .empty;
+            while (it.next(queue.items)) |item| {
+                try std.testing.expect(item.at <= now and !seen.isSet(item.id.author_seq));
+                seen.set(item.id.author_seq);
+            }
+            try std.testing.expectEqual(want, seen.count());
+        }
+    }
 }
