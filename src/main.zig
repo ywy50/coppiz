@@ -894,7 +894,9 @@ fn cmdVerifyPrefix(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8)
     if (control.members.items.len != 1 or control.epoch == null) return error.BadPrefix;
     const meta = control.journals.get(token.data.id) orelse return error.UnknownJournal;
     if (!std.mem.eql(u8, meta.name, name)) return error.UnknownJournal;
-    var out = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
+    // An archive is printed while it is verified, a plain prefix afterwards.
+    const buffer = if (token.archive != null) stdout_buf[0..unsettled_buf_len] else &stdout_buf;
+    var out = std.Io.File.stdout().writerStreaming(io, buffer);
     if (token.archive) |archive| {
         if (token.data.parts.len != 1 or control.epoch.?.number != 1) return error.BadPrefix;
         var fold = try coppiz.chain.FoldState.init(gpa, false, token.data.id);
@@ -969,8 +971,10 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow:
         else
             std.math.maxInt(u64),
     };
+    var kept = Kept{ .follow = follow };
+    defer kept.deinit();
     while (records.remaining != 0) {
-        records.scan(gpa, io, dir, name, include_stale, include_expired) catch |err| {
+        records.scan(gpa, io, dir, name, include_stale, include_expired, &kept) catch |err| {
             if (err != error.LimitReached) return err;
         };
         try records.writer.flush();
@@ -982,6 +986,28 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow:
 /// Output of the commands that print a history: one pipe's worth per write.
 /// Static, so a short answer touches one page of it and no safe build fills it.
 var stdout_buf: [64 * 1024]u8 = undefined;
+
+/// How much of it to use while records are printed before all of them are
+/// verified or received. A refusal drops what is still buffered, so this size
+/// is part of what such a command prints.
+const unsettled_buf_len = 4096;
+
+/// What `follow` keeps from one look at the directory to the next, so that
+/// it verifies each byte once and an idle look costs a few system calls.
+const Kept = struct {
+    follow: bool,
+    parked: ?journal.Parked = null,
+    /// Open to the node that serves the directory with this lock file.
+    session: ?net.client.Client = null,
+    lock: std.Io.File.INode = 0,
+
+    fn deinit(self: *Kept) void {
+        if (self.parked) |*parked| parked.deinit();
+        self.parked = null;
+        if (self.session) |*session| session.deinit();
+        self.session = null;
+    }
+};
 
 const Records = struct {
     writer: *std.Io.Writer,
@@ -997,58 +1023,82 @@ const Records = struct {
         name: []const u8,
         stale: bool,
         expired: bool,
+        kept: *Kept,
     ) !void {
         const guard = try cliLock(io, dir);
         defer guard.close(io);
+        if (kept.session) |*session| {
+            // A node that is gone, or that serves another directory by now,
+            // is an ordinary reason to look again from the start.
+            if ((try guard.stat(io)).inode == kept.lock) {
+                const before = self.remaining;
+                if (session.read(name, self.next, stale, expired, self, emit)) return else |err| {
+                    if (self.remaining != before) return err;
+                }
+            }
+            kept.deinit();
+        }
+        const since = std.Io.Timestamp.now(io, .real).nanoseconds;
+        if (kept.parked) |*parked| switch (parked.wake()) {
+            .idle => return,
+            .ready => {
+                const jid = parked.node.journalIdByName(name) orelse return error.UnknownJournal;
+                try parked.node.readRange(jid, self.next, null, stale, expired, self, emit);
+                return parked.release();
+            },
+            .gone => kept.deinit(),
+        };
         const node = openNode(gpa, io, dir) catch |err| switch (err) {
             error.AlreadyOpen => {
-                var session = try wireHello(gpa, io, dir);
-                defer session.client.deinit();
-                return session.client.read(name, self.next, stale, expired, self, emit);
+                kept.session = (try wireHello(gpa, io, dir)).client;
+                self.writer.buffer = stdout_buf[0..unsettled_buf_len];
+                if (kept.follow) kept.lock = (try guard.stat(io)).inode;
+                return kept.session.?.read(name, self.next, stale, expired, self, emit);
             },
             else => return err,
         };
-        defer node.deinit();
+        defer if (kept.parked == null) node.deinit();
+        self.writer.buffer = &stdout_buf;
+        const read_at = node.now(io);
         const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
         try node.readRange(jid, self.next, null, stale, expired, self, emit);
+        if (kept.follow) kept.parked = journal.Parked.init(node, dir, since, read_at) catch null;
     }
 
-    /// The longest head of a record: length prefix, position, id and kind.
-    const max_head = 4 + (20 + 1 + 20 + 1) + (32 + 1 + 20 + 1) + (14 + 1);
+    /// The longest head of a record: position, id and kind.
+    const max_head = (20 + 1 + 20 + 1) + (32 + 1 + 20 + 1) + (14 + 1);
 
     fn emit(self: *Records, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-        // Formatted in place: every byte of a history passes through here.
-        const out = try self.writer.writableSliceGreedy(max_head);
-        const start: usize = if (self.framed) 4 else 0;
-        var n = start;
-        n += std.fmt.printInt(out[n..], sl.epoch, 10, .lower, .{});
-        out[n] = ':';
+        var head: [max_head]u8 = undefined;
+        var n = std.fmt.printInt(&head, sl.epoch, 10, .lower, .{});
+        head[n] = ':';
         n += 1;
-        n += std.fmt.printInt(out[n..], sl.seq, 10, .lower, .{});
-        out[n] = ' ';
+        n += std.fmt.printInt(head[n..], sl.seq, 10, .lower, .{});
+        head[n] = ' ';
         n += 1;
         const payload = if (en) |e| blk: {
-            out[n..][0..32].* = std.fmt.bytesToHex(e.author, .lower);
+            head[n..][0..32].* = std.fmt.bytesToHex(e.author, .lower);
             n += 32;
-            out[n] = ':';
+            head[n] = ':';
             n += 1;
-            n += std.fmt.printInt(out[n..], e.author_seq, 10, .lower, .{});
-            out[n] = ' ';
+            n += std.fmt.printInt(head[n..], e.author_seq, 10, .lower, .{});
+            head[n] = ' ';
             n += 1;
             const kind = e.kind.name();
-            @memcpy(out[n..][0..kind.len], kind);
+            @memcpy(head[n..][0..kind.len], kind);
             n += kind.len;
-            out[n] = ' ';
+            head[n] = ' ';
             n += 1;
             break :blk e.payload;
         } else "(removed)";
+        // How the output is split into calls decides how much of it is
+        // already out when a later record is refused. Keep these four.
         if (self.framed) {
-            const len = std.math.cast(u32, n - start + payload.len) orelse
+            const len = std.math.cast(u32, n + payload.len) orelse
                 return error.RecordTooLarge;
-            std.mem.writeInt(u32, out[0..4], len, .big);
+            try self.writer.writeInt(u32, len, .big);
         }
-        self.writer.advance(n);
-        // Copied when it fits the buffer, otherwise written from where it is.
+        try self.writer.writeAll(head[0..n]);
         try self.writer.writeAll(payload);
         if (!self.framed) try self.writer.writeByte('\n');
         self.next = .{ .epoch = sl.epoch, .seq = sl.seq +| 1 };
@@ -1631,6 +1681,52 @@ test "records print the bytes the generic formatter would" {
                 for (std.enums.values(entry.Kind)) |kind| try Check.one(framed, a, b, kind, "p\n");
                 try Check.one(framed, a, b, null, "");
                 try Check.one(framed, a, b, .data, "");
+            }
+        }
+    }
+}
+
+test "a refusal part-way leaves the same bytes printed as plain writer calls" {
+    // What a full buffer pushes out depends on where each call ends. The
+    // reference is the sequence every release has made.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload: [9000]u8 = @splat('p');
+    for ([_]bool{ false, true }) |framed| {
+        for ([_]usize{ 0, 64, 255, 1000, 4096, 8192 }) |size| {
+            const want = try tmp.dir.createFile(tio, "want", .{ .read = true });
+            defer want.close(tio);
+            const got = try tmp.dir.createFile(tio, "got", .{ .read = true });
+            defer got.close(tio);
+            var want_buf: [unsettled_buf_len]u8 = undefined;
+            var got_buf: [unsettled_buf_len]u8 = undefined;
+            var reference = want.writerStreaming(tio, &want_buf);
+            var writer = got.writerStreaming(tio, &got_buf);
+            var records = Records{
+                .writer = &writer.interface,
+                .framed = framed,
+                .next = null,
+                .remaining = std.math.maxInt(u64),
+            };
+            for (1..200) |seq| {
+                const bytes = payload[0 .. size + seq % 7];
+                var en = std.mem.zeroInit(entry.Entry, .{ .kind = .data, .payload = bytes });
+                en.author_seq = seq;
+                var sl = std.mem.zeroes(slot.Slot);
+                sl.epoch = 1;
+                sl.seq = seq;
+                try records.emit(&sl, &en);
+
+                var buf: [256]u8 = undefined;
+                const head = try std.fmt.bufPrint(&buf, "1:{d} {x}:{d} data ", .{
+                    seq, en.author, seq,
+                });
+                const w = &reference.interface;
+                if (framed) try w.writeInt(u32, @intCast(head.len + bytes.len), .big);
+                try w.writeAll(head);
+                try w.writeAll(bytes);
+                if (!framed) try w.writeByte('\n');
+                try std.testing.expectEqual(try want.length(tio), try got.length(tio));
             }
         }
     }
@@ -2475,6 +2571,53 @@ test "offline status, framed records and bounded follow" {
         try std.testing.expect(std.mem.startsWith(u8, out[4..], "1:2 "));
         try std.testing.expect(std.mem.endsWith(u8, out, " a\nb"));
     }
+}
+
+test "follow delivers what other processes append and then reports damage" {
+    var bt = try BinTest.init();
+    defer bt.deinit();
+    test_alloc.free(try bt.run(&.{ "init", "--dir", bt.dir, "--journal", "main" }));
+    const Append = struct {
+        fn one(b: *BinTest, payload: []const u8) !void {
+            test_alloc.free(try b.run(&.{
+                "append", "--dir", b.dir, "--journal", "main", "--payload", payload,
+            }));
+        }
+    };
+    try Append.one(&bt, "zero");
+    var child = try std.process.spawn(tio, .{
+        .argv = &.{ "zig-out/bin/coppiz", "follow", "--dir", bt.dir, "--journal", "main" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(tio);
+    var buf: [512]u8 = undefined;
+    var n: usize = 0;
+    for ([_][]const u8{ "zero", "one", "two", "three" }, 0..) |payload, i| {
+        if (i != 0) try Append.one(&bt, payload);
+        while (std.mem.count(u8, buf[0..n], "\n") <= i)
+            n += try child.stdout.?.readStreaming(tio, &.{buf[n..]});
+        try std.testing.expect(std.mem.endsWith(u8, buf[0 .. n - 1], payload));
+    }
+    // The first record, long since printed, no longer matches its CRC.
+    const jid = blk: {
+        const guard = try cliLock(tio, bt.dir);
+        defer guard.close(tio);
+        const node = try openNode(test_alloc, tio, bt.dir);
+        defer node.deinit();
+        break :blk node.journalIdByName("main").?;
+    };
+    const name = try std.fmt.allocPrint(test_alloc, "{s}/{x}/seg-00000001", .{ bt.dir, jid });
+    defer test_alloc.free(name);
+    const file = try std.Io.Dir.cwd().openFile(tio, name, .{ .mode = .read_write });
+    defer file.close(tio);
+    try file.writePositionalAll(tio, "Z", 54 + 8 + 168 + 164);
+    try std.testing.expectError(
+        error.EndOfStream,
+        child.stdout.?.readStreaming(tio, &.{buf[n..]}),
+    );
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, try child.wait(tio));
 }
 
 fn checkRetention(bt: *BinTest) !void {
