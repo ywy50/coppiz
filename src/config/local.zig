@@ -9,7 +9,7 @@
 //! loader ignores unknown keys and a typo'd grant fails only at runtime is
 //! one clanker documents having been bitten by.
 //!
-//! The parser is a hand-rolled TOML subset (ADR 0001 forbids fetching; OQ
+//! The parser is a hand-rolled TOML subset (ADR 0009 forbids fetching; OQ
 //! 35): `key = value` lines, `[section]` and `[[array-of-tables]]` headers,
 //! `#` comments, and the value shapes the schema needs — strings, integers,
 //! booleans, and string arrays (for `leadership.authorities`).

@@ -478,8 +478,7 @@ pub fn decodeSyncReq(bytes: []const u8) DecodeError!SyncReq {
 /// same codec as a segment's record region), and `next` is the position
 /// just past the last record — the requester's next `from`. `next` equals
 /// `from` when nothing was served. Records are slot-only after a
-/// `retain = none` compaction; a syncing member that meets one cannot fold
-/// it (OQ 43) and stays `syncing`.
+/// `retain = none` compaction; a syncing member advances its head over them.
 pub const SyncPage = struct {
     journal_id: [16]u8,
     next: slot.Position,

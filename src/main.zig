@@ -11,7 +11,9 @@
 //!   coppiz serve --dir DIR [--config FILE]
 //!   coppiz append --dir DIR --journal NAME [--ttl MS]
 //!                 (--payload TEXT | --payload-file PATH|-)
-//!   coppiz append-batch --dir DIR --journal NAME --payload-file PATH|- [--ready [--read-first]]
+//!   coppiz append-batch --dir DIR --journal NAME --payload-file PATH|- [--group] [--prefix]
+//!                 [--ready [--read-first]] [--checkpoint [--resume-file PATH]]
+//!   coppiz verify-prefix --dir DIR --journal NAME --token-file PATH|-
 //!   coppiz read --dir DIR --journal NAME [--from EPOCH:SEQ]
 //!               [--include-stale] [--include-expired]
 //!              [--length-prefixed] [--limit N]

@@ -3,10 +3,9 @@
 //! functions over N in-memory nodes with injected partitions, crashes,
 //! clock skew and message reorder.
 //!
-//! It exists to exercise the *functions* the way the node loop will later be
-//! driven by it — the roadmap places the simulator *before* the node loop so
-//! the loop is written to be drivable by it. Nothing here touches a socket
-//! or a disk: a `World` owns the nodes, the links between them, and the
+//! It exists to exercise the *functions*; `LoopWorld`, further down, drives the
+//! real node loop over real stores in the same way. In a `World` nothing
+//! touches a socket or a disk: it owns the nodes, the links between them, and the
 //! messages; a node is a fold plus a liveness view; the scenario (the test)
 //! tells the world when to partition, heal, crash and write.
 //!

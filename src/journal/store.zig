@@ -10,6 +10,11 @@
 //! seal threshold. A torn tail write fails its CRC at open and is truncated
 //! there; the entries lost were never acknowledged past `local`.
 //!
+//! Compaction and truncation write new files beside the old ones and then
+//! delete those. After a crash the open keeps the set whose records reach
+//! furthest (ADR 0014). Loading and rewriting go through a bounded window,
+//! so neither holds a whole segment.
+//!
 //! The data directory is locked to one process (OQ 47): a `LOCK` file holds
 //! an exclusive OS file lock that dies with the process, so a kill -9 does
 //! not strand the directory.

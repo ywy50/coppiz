@@ -14,6 +14,9 @@
 //! `wrong_journal_type` (they belong to the cluster's control chain). The
 //! checkpoint settle rule (PRD 0002) refuses a checkpoint inside
 //! `merge.settle_ms` of the last merge.
+//!
+//! `Replay` folds a stored journal. Its `Workers` check signatures and hashes
+//! ahead on other threads, but only the folding thread refuses (ADR 0013).
 
 const std = @import("std");
 const ed25519 = @import("../crypto/ed25519.zig");

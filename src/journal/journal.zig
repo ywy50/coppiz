@@ -703,9 +703,10 @@ pub const Node = struct {
 
     /// The entries a checkpoint at `through` with stamp `now` would remove —
     /// public so the cluster leader can refuse an empty removal set (G7)
-    /// before the entry reaches the chain. Unfiltered: the byte probe's
-    /// caller (driveCheckpoints) counts removable payload, and the G7 gate
-    /// is checkpointForBroadcast's own filtered question.
+    /// before the entry reaches the chain. Unfiltered: entries that earlier
+    /// checkpoints removed are in it too. The G7 gate is
+    /// checkpointForBroadcast's own filtered question, and the leader's byte
+    /// probe is `removableBytes`.
     pub fn checkpointRemovalSet(
         self: *Node,
         journal_id: [16]u8,
