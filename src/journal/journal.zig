@@ -1125,9 +1125,6 @@ pub const Node = struct {
         const fold = self.foldOf(journal_id) orelse return;
         const start = from orelse slot.Position{ .epoch = 1, .seq = 1 };
         const end = to orelse fold.head orelse return;
-        // An idle cursor sits one past the head and names no record. Without
-        // this it would walk the whole journal to find nothing.
-        if (start.order(end) == .gt and self.store.hasJournal(journal_id)) return;
 
         const ScanCtx = struct {
             fold: *const chain.FoldState,
@@ -2524,7 +2521,9 @@ test "a read that needs no visibility check returns what the check would" {
     try expect.seqs(node, jid, &.{ 2, 3, 4, 5 });
 }
 
-test "a cursor past the head reads nothing, not the whole journal" {
+test "a cursor past the head still walks the journal and refuses damage" {
+    // This is how a follower of a serving node learns that old data went bad:
+    // the node holds no other check of it once it is open.
     var env = TestEnv.init();
     defer env.deinit();
     test_now = 1_700_000_000_000;
@@ -2533,8 +2532,6 @@ test "a cursor past the head reads nothing, not the whole journal" {
     defer node.deinit();
     const jid = node.journalIdByName("main").?;
     for (0..3) |_| _ = try node.append(jid, "x", 0);
-    const file = node.store.journals.get(jid).?.segments.items[0].file;
-    try file.setLength(tio, 100);
     var seen: usize = 0;
     const count = struct {
         fn cb(c: *usize, _: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {
@@ -2543,10 +2540,10 @@ test "a cursor past the head reads nothing, not the whole journal" {
     }.cb;
     const past = slot.Position{ .epoch = 1, .seq = 4 };
     try node.readRange(jid, past, null, true, true, &seen, count);
-    // A cursor at the head still reads, and so sees that the file is short.
-    const head_pos = slot.Position{ .epoch = 1, .seq = 3 };
-    const read = node.readRange(jid, head_pos, null, true, true, &seen, count);
-    try std.testing.expectError(error.Truncated, read);
+    const file = node.store.journals.get(jid).?.segments.items[0].file;
+    try file.writePositionalAll(tio, "?", 100);
+    const read = node.readRange(jid, past, null, true, true, &seen, count);
+    try std.testing.expectError(error.BadCrc, read);
     try std.testing.expectEqual(0, seen);
 }
 
