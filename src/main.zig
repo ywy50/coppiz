@@ -48,10 +48,11 @@ const debug_mode = builtin.mode == .debug;
 var safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
 
 // Static, so an untouched buffer costs no page: a stack array would be filled
-// with 0xaa in safe builds.
-var signal_stack: [1 << 18]u8 = undefined;
-var stdin_buf: [256 * 1024]u8 = undefined;
-var stdout_buf: [64 * 1024]u8 = undefined;
+// with 0xaa in safe builds. Zeroed, because debug builds store an undefined
+// global's fill in the executable.
+var signal_stack: [1 << 18]u8 = @splat(0);
+var stdin_buf: [256 * 1024]u8 = @splat(0);
+var stdout_buf: [64 * 1024]u8 = @splat(0);
 
 /// The shipped allocator: a static buffer first, then `smp_allocator`. Alone,
 /// the latter maps and trims a slab per size class and per thread slot, about
@@ -60,7 +61,7 @@ var stdout_buf: [64 * 1024]u8 = undefined;
 /// Unlike the debug allocator it does not detect double frees, leaks or
 /// writes after free.
 const ReleaseHeap = struct {
-    var buffer: [256 * 1024]u8 = undefined;
+    var buffer: [256 * 1024]u8 = @splat(0);
     var first: std.heap.FixedBufferAllocator = .init(&buffer);
 
     const allocator: std.mem.Allocator = .{
@@ -690,12 +691,9 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         try out.interface.writeAll("READY\n");
         try out.interface.flush();
     }
-    // Holds a group, or one payload too large for the input buffer. A big
-    // one is given back rather than kept for the life of the stream.
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
+    var group_bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer group_bytes.deinit(gpa);
     while (true) {
-        defer _ = arena.reset(.{ .retain_with_limit = 1024 * 1024 });
         var prefix: [4]u8 = undefined;
         const n = try input.interface.readSliceShort(&prefix);
         if (n == 0) return finish();
@@ -706,7 +704,7 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
             continue;
         }
         if (group and len == 0xfffffffe) {
-            try readGroup(arena.allocator(), io, &input.interface, node, jid, max_bytes);
+            try readGroup(gpa, io, &input.interface, &group_bytes, node, jid, max_bytes);
             if (checkpoint) last = forgetStreamEntries(node, jid);
             continue;
         }
@@ -717,47 +715,63 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
         if (len > max_bytes) return error.TooLarge;
         // Usually borrowed from the input buffer: nothing reads the stream
         // again before this append is done with it.
-        const payload = (if (len <= stdin_buf.len)
+        const borrowed = len <= stdin_buf.len;
+        const payload = (if (borrowed)
             input.interface.take(len)
         else
-            input.interface.readAllocAll(arena.allocator(), len)) catch |err| switch (err) {
+            input.interface.readAllocAll(gpa, len)) catch |err| switch (err) {
             error.EndOfStream => return error.TruncatedBatchPayload,
             else => return err,
         };
+        defer if (!borrowed) gpa.free(payload);
         const id = try node.append(jid, payload, 0);
         if (checkpoint) last = forgetStreamEntries(node, jid);
         try writeAck(io, id);
     }
 }
 
+/// The group being committed. The payload bytes grow to the largest group so
+/// far instead of being static too: a static area of the full 16 MiB would be
+/// backed by a 2 MiB huge page that every command has to zero.
+const Group = struct {
+    const max_bytes = 16 * 1024 * 1024;
+    var lens: [1024]u32 = undefined;
+    var payloads: [1024][]const u8 = undefined;
+    var ids: [1024]entry.Id = undefined;
+};
+
 fn readGroup(
-    alloc: std.mem.Allocator,
+    gpa: std.mem.Allocator,
     io: std.Io,
     input: *std.Io.Reader,
+    bytes: *std.ArrayListUnmanaged(u8),
     node: *journal.Node,
     jid: [16]u8,
     max_bytes: u64,
 ) !void {
     const count = try input.takeInt(u32, .big);
-    if (count == 0 or count > 1024) return error.BadGroup;
-    const payloads = try alloc.alloc([]const u8, count);
-    var remaining: usize = 16 * 1024 * 1024;
-    for (payloads) |*payload| {
-        const len = try input.takeInt(u32, .big);
-        if (len > max_bytes or len > remaining) return error.TooLarge;
-        remaining -= len;
-        const bytes = try alloc.alloc(u8, len);
-        try input.readSliceAll(bytes);
-        payload.* = bytes;
+    if (count == 0 or count > Group.payloads.len) return error.BadGroup;
+    // Reuse the last group's memory, but do not sit on an unusually big one.
+    if (bytes.capacity > 1024 * 1024) bytes.clearAndFree(gpa) else bytes.clearRetainingCapacity();
+    for (Group.lens[0..count]) |*len| {
+        len.* = try input.takeInt(u32, .big);
+        if (len.* > max_bytes or len.* > Group.max_bytes - bytes.items.len) return error.TooLarge;
+        try input.readSliceAll(try bytes.addManyAsSlice(gpa, len.*));
     }
-    const ids = try alloc.alloc(entry.Id, count);
-    const ack_len = 32 + 1 + 20 + 1; // hex author, colon, any u64, newline
-    var out = std.Io.File.stdout().writerStreaming(io, try alloc.alloc(u8, count * ack_len));
-    try node.appendGroup(jid, payloads, ids);
+    var rest: []const u8 = bytes.items;
+    for (Group.payloads[0..count], Group.lens[0..count]) |*payload, len| {
+        payload.* = rest[0..len];
+        rest = rest[len..];
+    }
+    const ids = Group.ids[0..count];
+    try node.appendGroup(jid, Group.payloads[0..count], ids);
     // The whole group became durable at once, so its IDs leave in one write.
     // Every ID names this member, so its hex is formatted once.
     var author: [33]u8 = undefined;
     _ = try std.fmt.bufPrint(&author, "{x}:", .{node.member_id});
+    const longest = author.len + "18446744073709551615\n".len;
+    comptime std.debug.assert(stdout_buf.len >= Group.ids.len * longest);
+    var out = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     for (ids) |id| {
         try out.interface.writeAll(&author);
         try out.interface.printInt(id.author_seq, 10, .lower, .{});
