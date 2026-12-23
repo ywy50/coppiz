@@ -28,6 +28,10 @@ const expiry = @import("expiry.zig");
 const membership = @import("../cluster/membership.zig");
 const epoch = @import("../cluster/epoch.zig");
 
+// Read for every record, so found once, at compile time.
+const k_max_entry_bytes = schema.keyIndex("journal.max_entry_bytes").?;
+const k_allow_append = schema.keyIndex("journal.allow_append").?;
+
 /// The refusals the fold can name. The error name *is* the refusal name;
 /// `refusalName` maps it to the lowercase text used in messages and tests.
 pub const Refusal = error{
@@ -108,6 +112,7 @@ pub const Refusal = error{
 };
 
 pub const ApplyError = error{OutOfMemory} || Refusal;
+const ApplyRecordError = ApplyError || error{Corrupt};
 
 /// Refusal names, lowercase, for messages, the CLI and the G3 "named by
 /// position" reports.
@@ -268,6 +273,14 @@ pub const FoldState = struct {
     may_expire_delete: bool,
     may_remove_stale: bool,
 
+    /// What checkpoints may still remove. It is built at the first one that
+    /// can remove anything, so that a journal without any pays nothing.
+    removable: ?Removable = null,
+
+    /// Threads that batches of this fold share. Whoever sets it keeps it
+    /// alive and clears it first; without it each batch starts its own.
+    workers: ?*Workers = null,
+
     pub const MergeFact = struct {
         position: slot.Position,
         slot_ts_ms: u64,
@@ -306,6 +319,7 @@ pub const FoldState = struct {
         while (journal_it.next()) |meta| self.allocator.free(meta.name);
         self.journals.deinit();
         self.checkpoints.deinit(self.allocator);
+        if (self.removable) |*removable| removable.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -493,7 +507,7 @@ pub const FoldState = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
     ) ApplyError!void {
-        try self.applyDataChecked(cluster, sl, en, false, false);
+        try self.applyDataChecked(cluster, sl, en, false, &Facts.of(sl, en));
     }
 
     /// The merge re-slot rule for data journals (PRD 0003 *Partition and
@@ -513,14 +527,14 @@ pub const FoldState = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
     ) ApplyError!void {
-        try self.applyDataChecked(cluster, sl, en, true, false);
+        try self.applyDataChecked(cluster, sl, en, true, &Facts.of(sl, en));
     }
 
     const Mode = enum { reopen, prefix, group };
     const window = 1024;
 
-    /// Decode only a bounded window. A later decode failure must not hide
-    /// an earlier refusal in the records already decoded.
+    /// Folds the records of `bytes`, which must stay alive until this returns.
+    /// A later decode failure never hides an earlier refusal.
     pub fn replayData(
         self: *FoldState,
         cluster: *const FoldState,
@@ -528,36 +542,16 @@ pub const FoldState = struct {
         mode: Mode,
     ) !void {
         if (bytes.len == 0) return;
-        const capacity = @min(window, 1 + bytes.len / segment.slotOnlyRecordSize());
-        const records = try self.allocator.alloc(segment.Record, capacity);
-        defer self.allocator.free(records);
-        var rest = bytes;
-        while (rest.len != 0) {
-            var n: usize = 0;
-            while (n < records.len and rest.len != 0) : (n += 1) {
-                records[n] = segment.decodeRecord(rest) catch |err| {
-                    try self.applyBatch(cluster, records[0..n], mode);
-                    return err;
-                };
-                rest = rest[records[n].next_offset..];
-            }
-            try self.applyBatch(cluster, records[0..n], mode);
-        }
+        const first = @max(Replay.recordLen(bytes) orelse 0, segment.slotOnlyRecordSize());
+        var own: Workers = .{ .allocator = self.allocator };
+        defer own.deinit();
+        var replay = try Replay.init(self, cluster, mode, &own, 1 + bytes.len / first);
+        defer replay.deinit();
+        _ = try replay.feed(bytes, true);
+        try replay.finish();
     }
 
-    fn verifyRange(cluster: *const FoldState, records: []const segment.Record, ok: []bool) void {
-        for (records, ok) |*rec, *valid| {
-            const en = if (rec.entry) |*e| e else continue;
-            const leader = cluster.memberById(rec.slot.leader) orelse continue;
-            verifySlotSignature(leader, &rec.slot) catch continue;
-            checkEntrySignature(cluster, en) catch continue;
-            valid.* = true;
-        }
-    }
-
-    /// Workers only read immutable records and membership. Each owns a
-    /// disjoint result slice. An unchecked or failed pair runs through
-    /// normal serial validation at its turn, preserving error precedence.
+    /// Folds records the caller has already decoded, in order.
     pub fn applyBatch(
         self: *FoldState,
         cluster: *const FoldState,
@@ -565,38 +559,44 @@ pub const FoldState = struct {
         mode: Mode,
     ) !void {
         if (records.len > window) return error.TooLarge;
-        var ok: [window]bool = @splat(false);
-        if (!@import("builtin").single_threaded and records.len >= 64 and
-            cluster.members.items.len == 1 and cluster.epoch != null)
-        {
-            const workers = @min(8, records.len / 32, std.Thread.getCpuCount() catch 1);
-            var threads: [7]std.Thread = undefined;
-            var started: usize = 0;
-            var begin: usize = 0;
-            while (started + 1 < workers) : (started += 1) {
-                const end = records.len * (started + 1) / workers;
-                threads[started] = std.Thread.spawn(.{}, verifyRange, .{
-                    cluster, records[begin..end], ok[begin..end],
-                }) catch break;
-                begin = end;
-            }
-            verifyRange(cluster, records[begin..], ok[begin..records.len]);
-            for (threads[0..started]) |thread| thread.join();
+        var own: Workers = .{ .allocator = self.allocator };
+        defer own.deinit();
+        var replay = try Replay.init(self, cluster, mode, &own, records.len);
+        defer replay.deinit();
+        var rest = records;
+        while (rest.len != 0) {
+            const n = @min(rest.len, Grain.len);
+            try replay.publish(&.{}, rest[0..n]);
+            rest = rest[n..];
         }
-        for (records, 0..) |*rec, i| {
-            const sl = &rec.slot;
-            if (rec.entry) |*en| {
-                if (mode == .prefix and !std.mem.eql(u8, &sl.entry_hash, &entry.entryHash(en)))
-                    return error.Corrupt;
-                if (cluster.epoch == null or sl.epoch > cluster.epoch.?.number) {
-                    if (mode == .reopen) continue;
-                    return error.BadPosition;
-                }
-                try self.applyDataChecked(cluster, sl, en, false, ok[i]);
-            } else {
-                try self.advanceHead(sl);
-            }
+        try replay.finish();
+    }
+
+    fn applyRecord(
+        self: *FoldState,
+        cluster: *const FoldState,
+        rec: *const segment.Record,
+        facts: *const Facts,
+        mode: Mode,
+    ) ApplyRecordError!void {
+        const sl = &rec.slot;
+        const en = if (rec.entry) |*e| e else {
+            try self.checkChainContinuity(sl);
+            self.setHead(sl, facts.slot_hash);
+            return;
+        };
+        if (mode == .prefix and !std.mem.eql(u8, &sl.entry_hash, &facts.entry_hash))
+            return error.Corrupt;
+        if (cluster.epoch == null or sl.epoch > cluster.epoch.?.number) {
+            // A losing branch truncates its control fold first; its own data
+            // records from the divergent epoch still sit in the store until
+            // the survivor fetches them (merge_ack) and re-slots them into
+            // the merged chain. A control chain with no epoch entry yet
+            // cannot validate data at all, so that is skipped too.
+            if (mode == .reopen) return;
+            return error.BadPosition;
         }
+        try self.applyDataChecked(cluster, sl, en, false, facts);
     }
 
     fn applyDataChecked(
@@ -605,7 +605,7 @@ pub const FoldState = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
         reslotted: bool,
-        verified: bool,
+        facts: *const Facts,
     ) ApplyError!void {
         try self.checkChainContinuity(sl);
         // A journal's first record is written in the term that created it.
@@ -621,11 +621,11 @@ pub const FoldState = struct {
         // checked against the member table, so nothing a non-member could
         // sign gets in.
         const slot_leader = cluster.memberById(sl.leader) orelse return error.NotLeader;
-        if (!verified) try verifySlotSignature(slot_leader, sl);
+        if (!facts.verified) try verifySlotSignature(slot_leader, sl);
         if (!std.mem.eql(u8, &en.journal, &self.journal_id)) return error.WrongJournal;
-        if (!verified) try checkEntrySignature(cluster, en);
+        if (!facts.verified) try checkEntrySignature(cluster, en);
         try self.checkAuthorSeq(en);
-        const max_bytes = self.settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
+        const max_bytes = self.settings.getU64(k_max_entry_bytes);
         if (en.payload.len > max_bytes) return error.TooLarge;
         if (reslotted) {
             switch (en.kind) {
@@ -645,7 +645,7 @@ pub const FoldState = struct {
                 // a stale local view cannot accept what the leader
                 // refused.
                 .data => if (!self.settings.getBool(
-                    schema.keyIndex("journal.allow_append").?,
+                    k_allow_append,
                 )) return error.JournalFrozen,
                 // A journal-scoped `settings` or `checkpoint` is
                 // leader-authored, so the record is live exactly when its
@@ -703,7 +703,7 @@ pub const FoldState = struct {
                 .join, .leave, .epoch, .merge => return error.WrongJournalType,
             }
         }
-        try self.registerEntry(sl, en);
+        try self.registerHashed(sl, en, facts);
     }
 
     fn checkChainContinuity(self: *const FoldState, sl: *const slot.Slot) Refusal!void {
@@ -728,8 +728,12 @@ pub const FoldState = struct {
     /// facts move — there is no entry to register.
     pub fn advanceHead(self: *FoldState, sl: *const slot.Slot) Refusal!void {
         try self.checkChainContinuity(sl);
+        self.setHead(sl, slot.slotHash(sl));
+    }
+
+    fn setHead(self: *FoldState, sl: *const slot.Slot, slot_hash: [32]u8) void {
         self.head = sl.position();
-        self.head_slot_hash = slot.slotHash(sl);
+        self.head_slot_hash = slot_hash;
         self.last_slot_ts_ms = sl.slot_ts_ms;
     }
 
@@ -791,7 +795,15 @@ pub const FoldState = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
     ) ApplyError!void {
-        const entry_hash = entry.entryHash(en);
+        try self.registerHashed(sl, en, &Facts.of(sl, en));
+    }
+
+    fn registerHashed(
+        self: *FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        facts: *const Facts,
+    ) ApplyError!void {
         const expires_at = if (en.kind == .data)
             expiry.expiresAt(sl.slot_ts_ms, en.ttl_ms, &self.settings)
         else
@@ -799,34 +811,32 @@ pub const FoldState = struct {
         const ttl_action = if (en.kind == .data) expiry.action(&self.settings) else .mark_stale;
         if (expiry.stampCanExpireDelete(expires_at, ttl_action)) self.may_expire_delete = true;
         if (expiry.stampCanBecomeStale(expires_at, ttl_action)) self.may_remove_stale = true;
-        const previous = self.entries.getPtr(en.id());
-        const stale_marked = if (previous) |p| p.stale_marked else false;
-        const stale_position = if (previous) |p| p.stale_position else null;
-        const removed = if (previous) |p| p.removed else false;
-        try self.entries.put(en.id(), .{
+        const known = try self.entries.getOrPut(en.id());
+        const previous = if (known.found_existing) known.value_ptr.* else null;
+        known.value_ptr.* = .{
             .position = sl.position(),
             .slot_ts_ms = sl.slot_ts_ms,
-            .entry_hash = entry_hash,
+            .entry_hash = facts.entry_hash,
             .payload_len = en.payload_len,
             .expires_at_ms = expires_at,
             .ttl_action = ttl_action,
-            .stale_marked = stale_marked,
-            .stale_position = stale_position,
-            .removed = removed,
-        });
+            .stale_marked = if (previous) |p| p.stale_marked else false,
+            .stale_position = if (previous) |p| p.stale_position else null,
+            .removed = if (previous) |p| p.removed else false,
+        };
+        if (self.removable) |*removable|
+            try removable.add(self.allocator, en.id(), known.value_ptr);
         // The author's high-water mark is monotone: a redelivered entry
         // below it must not lower it, or a conflicting entry between the
         // lowered mark and the true last seq would pass the seq check
         // without any dedup comparison (bug
         // 2026-08-28-redelivery-lowers-author-seq).
-        const last_seq = if (self.authors.get(en.author)) |a|
-            @max(a.last_seq, en.author_seq)
+        const author = try self.authors.getOrPut(en.author);
+        author.value_ptr.last_seq = if (author.found_existing)
+            @max(author.value_ptr.last_seq, en.author_seq)
         else
             en.author_seq;
-        try self.authors.put(en.author, .{ .last_seq = last_seq });
-        self.head = sl.position();
-        self.head_slot_hash = slot.slotHash(sl);
-        self.last_slot_ts_ms = sl.slot_ts_ms;
+        self.setHead(sl, facts.slot_hash);
     }
 
     // --- control journal kinds ---------------------------------------------
@@ -1000,6 +1010,10 @@ pub const FoldState = struct {
             info.stale_marked = true;
             info.stale_position = sl.position();
             self.may_remove_stale = true;
+            if (self.removable) |*removable| try removable.stale.push(
+                self.allocator,
+                .{ .at = 0, .id = payload.target },
+            );
         }
         try self.registerEntry(sl, en);
     }
@@ -1060,29 +1074,97 @@ pub const FoldState = struct {
             try self.registerEntry(sl, en);
             return;
         }
-        const candidates = try self.expiryCandidates(self.allocator);
-        defer self.allocator.free(candidates);
-        const set = try expiry.removalSet(
-            self.allocator,
-            candidates,
-            payload.expire_through,
-            sl.slot_ts_ms,
-            &self.settings,
-            false,
-        );
-        defer self.allocator.free(set);
-        for (set) |removed| {
-            const info = self.entries.getPtr(removed.id) orelse continue;
-            info.removed = true;
+        const cleanup = expiry.cleansStale(&self.settings);
+        const removable = try self.trackRemovable();
+        for ([_]*Removable.Queue{ &removable.expiring, &removable.stale }) |queue| {
+            if (queue == &removable.stale and !cleanup) break;
+            // Due, but slotted or marked past what this checkpoint covers.
+            var held = std.ArrayListUnmanaged(Removable.Due).empty;
+            defer held.deinit(self.allocator);
+            while (queue.peek()) |due| {
+                if (due.at > sl.slot_ts_ms) break;
+                _ = queue.pop();
+                const info = self.entries.getPtr(due.id) orelse continue;
+                if (info.removed) continue;
+                if (removedBy(info, payload.expire_through, sl.slot_ts_ms, cleanup))
+                    info.removed = true
+                else
+                    try held.append(self.allocator, due);
+            }
+            try queue.pushSlice(self.allocator, held.items);
         }
         try self.checkpoints.append(self.allocator, sl.position());
         try self.registerEntry(sl, en);
     }
 
-    /// The fold's entries as expiry candidates: the input both
-    /// `applyCheckpoint` and the node's compaction feed to
-    /// `expiry.removalSet`, so the set a checkpoint folds and the set
-    /// compaction drops can never disagree. Caller owns the slice.
+    fn removedBy(
+        info: *const EntryInfo,
+        through: slot.Position,
+        checkpoint_ts_ms: u64,
+        cleanup_delete: bool,
+    ) bool {
+        return expiry.removes(
+            info.position,
+            info.expires_at_ms,
+            info.ttl_action,
+            info.stale_marked,
+            info.stale_position,
+            through,
+            checkpoint_ts_ms,
+            cleanup_delete,
+        );
+    }
+
+    fn trackRemovable(self: *FoldState) error{OutOfMemory}!*Removable {
+        if (self.removable == null) {
+            var removable = Removable{};
+            errdefer removable.deinit(self.allocator);
+            var it = self.entries.iterator();
+            while (it.next()) |kv| try removable.add(self.allocator, kv.key_ptr.*, kv.value_ptr);
+            self.removable = removable;
+        }
+        return &self.removable.?;
+    }
+
+    /// The ids a checkpoint with these facts names, for the node's
+    /// compaction. The rule is `applyCheckpoint`'s, so the set a checkpoint
+    /// folds and the set compaction drops can never disagree. With
+    /// `skip_removed` only entries that no checkpoint has removed yet, found
+    /// without a walk over the whole table; an id can then appear twice.
+    /// Caller owns the slice.
+    pub fn removalIds(
+        self: *FoldState,
+        allocator: std.mem.Allocator,
+        through: slot.Position,
+        checkpoint_ts_ms: u64,
+        skip_removed: bool,
+    ) ![]entry.Id {
+        const cleanup = expiry.cleansStale(&self.settings);
+        var ids = std.ArrayListUnmanaged(entry.Id).empty;
+        errdefer ids.deinit(allocator);
+        if (skip_removed) {
+            const removable = try self.trackRemovable();
+            for ([_][]const Removable.Due{
+                removable.expiring.items,
+                removable.stale.items,
+            }) |queue| for (queue) |due| {
+                if (due.at > checkpoint_ts_ms) continue;
+                const info = self.entries.getPtr(due.id) orelse continue;
+                if (!info.removed and removedBy(info, through, checkpoint_ts_ms, cleanup))
+                    try ids.append(allocator, due.id);
+            };
+        } else {
+            var it = self.entries.iterator();
+            while (it.next()) |kv| {
+                if (removedBy(kv.value_ptr, through, checkpoint_ts_ms, cleanup))
+                    try ids.append(allocator, kv.key_ptr.*);
+            }
+        }
+        return ids.toOwnedSlice(allocator);
+    }
+
+    /// The fold's entries as expiry candidates, the input of
+    /// `expiry.removalSet`. Caller owns the slice.
     pub fn expiryCandidates(
         self: *const FoldState,
         allocator: std.mem.Allocator,
@@ -1113,12 +1195,11 @@ pub const FoldState = struct {
     /// is emitted in a fixed order (map entries sorted by key), so the hash
     /// never depends on map iteration order.
     pub fn hash(self: *const FoldState, allocator: std.mem.Allocator) ![32]u8 {
-        var canon = std.ArrayListUnmanaged(u8).empty;
-        defer canon.deinit(allocator);
+        var canon = crypto.hash.sha2.Sha256.init(.{});
 
         const settings_hash = try self.settings.hash(allocator);
-        try canon.appendSlice(allocator, &settings_hash);
-        try canon.appendSlice(allocator, &self.head_slot_hash);
+        canon.update(&settings_hash);
+        canon.update(&self.head_slot_hash);
         var pos_buf: [16]u8 = undefined;
         if (self.head) |h| {
             std.mem.writeInt(u64, pos_buf[0..8], h.epoch, .little);
@@ -1126,7 +1207,7 @@ pub const FoldState = struct {
         } else {
             @memset(&pos_buf, 0);
         }
-        try canon.appendSlice(allocator, &pos_buf);
+        canon.update(&pos_buf);
 
         // The epoch in force and the last merge — folded state a divergent
         // fold could get wrong even from the same chain (the chain covers
@@ -1134,35 +1215,35 @@ pub const FoldState = struct {
         // explicitly rather than left to the head hash.
         if (self.epoch) |e| {
             std.mem.writeInt(u64, pos_buf[0..8], e.number, .little);
-            try canon.appendSlice(allocator, pos_buf[0..8]);
-            try canon.appendSlice(allocator, &e.leader);
+            canon.update(pos_buf[0..8]);
+            canon.update(&e.leader);
             std.mem.writeInt(u16, pos_buf[0..2], @intCast(e.reason.len), .little);
-            try canon.appendSlice(allocator, pos_buf[0..2]);
-            try canon.appendSlice(allocator, e.reason);
+            canon.update(pos_buf[0..2]);
+            canon.update(e.reason);
         } else {
-            try canon.appendSlice(allocator, &@as([26]u8, @splat(0)));
+            canon.update(&@as([26]u8, @splat(0)));
         }
         if (self.last_merge) |m| {
             std.mem.writeInt(u64, pos_buf[0..8], m.position.epoch, .little);
             std.mem.writeInt(u64, pos_buf[8..16], m.position.seq, .little);
-            try canon.appendSlice(allocator, &pos_buf);
+            canon.update(&pos_buf);
             std.mem.writeInt(u64, pos_buf[0..8], m.slot_ts_ms, .little);
-            try canon.appendSlice(allocator, pos_buf[0..8]);
+            canon.update(pos_buf[0..8]);
         } else {
-            try canon.appendSlice(allocator, &@as([24]u8, @splat(0)));
+            canon.update(&@as([24]u8, @splat(0)));
         }
 
         var count_buf: [4]u8 = undefined;
         std.mem.writeInt(u32, &count_buf, @intCast(self.members.items.len), .little);
-        try canon.appendSlice(allocator, &count_buf);
+        canon.update(&count_buf);
         for (self.members.items) |member| {
-            try canon.appendSlice(allocator, &member.id);
+            canon.update(&member.id);
             std.mem.writeInt(u64, pos_buf[0..8], member.seniority.epoch, .little);
             std.mem.writeInt(u64, pos_buf[8..16], member.seniority.seq, .little);
-            try canon.appendSlice(allocator, &pos_buf);
+            canon.update(&pos_buf);
             std.mem.writeInt(u16, pos_buf[0..2], @intCast(member.address.len), .little);
-            try canon.appendSlice(allocator, pos_buf[0..2]);
-            try canon.appendSlice(allocator, member.address);
+            canon.update(pos_buf[0..2]);
+            canon.update(member.address);
         }
 
         // Journals, sorted by id.
@@ -1170,16 +1251,16 @@ pub const FoldState = struct {
             const ids = try self.sortedJournalIds(allocator);
             defer allocator.free(ids);
             std.mem.writeInt(u32, &count_buf, @intCast(ids.len), .little);
-            try canon.appendSlice(allocator, &count_buf);
+            canon.update(&count_buf);
             for (ids) |id| {
                 const meta = self.journals.get(id).?;
-                try canon.appendSlice(allocator, &id);
+                canon.update(&id);
                 std.mem.writeInt(u16, pos_buf[0..2], @intCast(meta.name.len), .little);
-                try canon.appendSlice(allocator, pos_buf[0..2]);
-                try canon.appendSlice(allocator, meta.name);
+                canon.update(pos_buf[0..2]);
+                canon.update(meta.name);
                 std.mem.writeInt(u64, pos_buf[0..8], meta.created_at.epoch, .little);
                 std.mem.writeInt(u64, pos_buf[8..16], meta.created_at.seq, .little);
-                try canon.appendSlice(allocator, &pos_buf);
+                canon.update(&pos_buf);
             }
         }
 
@@ -1188,21 +1269,21 @@ pub const FoldState = struct {
             const ids = try self.sortedEntryIds(allocator);
             defer allocator.free(ids);
             std.mem.writeInt(u32, &count_buf, @intCast(ids.len), .little);
-            try canon.appendSlice(allocator, &count_buf);
+            canon.update(&count_buf);
             for (ids) |id| {
                 const info = self.entries.get(id).?;
-                try canon.appendSlice(allocator, &id.author);
+                canon.update(&id.author);
                 std.mem.writeInt(u64, pos_buf[0..8], id.author_seq, .little);
-                try canon.appendSlice(allocator, pos_buf[0..8]);
+                canon.update(pos_buf[0..8]);
                 std.mem.writeInt(u64, pos_buf[0..8], info.position.epoch, .little);
                 std.mem.writeInt(u64, pos_buf[8..16], info.position.seq, .little);
-                try canon.appendSlice(allocator, &pos_buf);
-                try canon.appendSlice(allocator, &info.entry_hash);
+                canon.update(&pos_buf);
+                canon.update(&info.entry_hash);
                 std.mem.writeInt(u64, pos_buf[0..8], info.expires_at_ms orelse 0, .little);
-                try canon.appendSlice(allocator, pos_buf[0..8]);
+                canon.update(pos_buf[0..8]);
                 std.mem.writeInt(u8, pos_buf[0..1], @intFromBool(info.stale_marked), .little);
                 std.mem.writeInt(u8, pos_buf[1..2], @intFromBool(info.removed), .little);
-                try canon.appendSlice(allocator, pos_buf[0..2]);
+                canon.update(pos_buf[0..2]);
             }
         }
 
@@ -1211,18 +1292,16 @@ pub const FoldState = struct {
             const ids = try self.sortedAuthorIds(allocator);
             defer allocator.free(ids);
             std.mem.writeInt(u32, &count_buf, @intCast(ids.len), .little);
-            try canon.appendSlice(allocator, &count_buf);
+            canon.update(&count_buf);
             for (ids) |id| {
                 const author = self.authors.get(id).?;
-                try canon.appendSlice(allocator, &id);
+                canon.update(&id);
                 std.mem.writeInt(u64, pos_buf[0..8], author.last_seq, .little);
-                try canon.appendSlice(allocator, pos_buf[0..8]);
+                canon.update(pos_buf[0..8]);
             }
         }
 
-        var out: [32]u8 = undefined;
-        crypto.hash.sha2.Sha256.hash(canon.items, &out, .{});
-        return out;
+        return canon.finalResult();
     }
 
     fn sortedEntryIds(self: *const FoldState, allocator: std.mem.Allocator) ![]entry.Id {
@@ -1259,6 +1338,363 @@ pub const FoldState = struct {
         }
         std.mem.sort([16]u8, ids, {}, id16LessThan);
         return ids;
+    }
+};
+
+/// Entries that checkpoints may still remove, soonest first, so that one
+/// looks at what it removes and not at the whole journal. An entry can be
+/// listed twice and stays listed after its facts changed: the table decides.
+const Removable = struct {
+    const Due = struct { at: u64, id: entry.Id };
+    const Queue = std.PriorityQueue(Due, void, struct {
+        fn order(_: void, a: Due, b: Due) std.math.Order {
+            return std.math.order(a.at, b.at);
+        }
+    }.order);
+
+    /// Stamped `delete`, by expiry instant.
+    expiring: Queue = .empty,
+    /// Stamped `mark_stale`, by expiry instant, and marked by the author, at
+    /// 0. These go only while `stale.cleanup = delete`.
+    stale: Queue = .empty,
+
+    fn add(
+        self: *Removable,
+        allocator: std.mem.Allocator,
+        id: entry.Id,
+        info: *const EntryInfo,
+    ) error{OutOfMemory}!void {
+        if (info.removed) return;
+        if (info.expires_at_ms) |at| {
+            const queue = if (info.ttl_action == .delete) &self.expiring else &self.stale;
+            try queue.push(allocator, .{ .at = at, .id = id });
+        }
+        if (info.stale_marked) try self.stale.push(allocator, .{ .at = 0, .id = id });
+    }
+
+    fn deinit(self: *Removable, allocator: std.mem.Allocator) void {
+        self.expiring.deinit(allocator);
+        self.stale.deinit(allocator);
+    }
+};
+
+/// What can be known about one record before its turn to fold.
+const Facts = struct {
+    /// Both signatures and the payload hash hold. When they do not, the
+    /// record is checked again at its turn, which is what names the refusal
+    /// and keeps its precedence over the other rules.
+    verified: bool,
+    entry_hash: [32]u8,
+    slot_hash: [32]u8,
+
+    fn of(sl: *const slot.Slot, en: *const entry.Entry) Facts {
+        return .{
+            .verified = false,
+            .entry_hash = entry.entryHash(en),
+            .slot_hash = slot.slotHash(sl),
+        };
+    }
+};
+
+/// The records one thread checks at a time.
+const Grain = struct {
+    const len = 16;
+    const pending = 0;
+    const checked = 1;
+    /// Pending, and the folding thread sleeps until it is checked.
+    const awaited = 2;
+
+    state: std.atomic.Value(u32),
+    /// Whole records still to decode; empty when `records` was given.
+    bytes: []const u8,
+    records: []const segment.Record,
+    /// Why the record after `records` does not decode.
+    err: ?segment.RecordError,
+    decoded: [len]segment.Record,
+    facts: [len]Facts,
+
+    /// Reads only the grain and the cluster's epoch and members, which do
+    /// not change while a data journal folds.
+    fn check(self: *Grain, cluster: *const FoldState) void {
+        var rest = self.bytes;
+        if (rest.len != 0) {
+            var n: usize = 0;
+            while (rest.len != 0) : (n += 1) {
+                self.decoded[n] = segment.decodeRecord(rest) catch |err| {
+                    self.err = err;
+                    break;
+                };
+                rest = rest[self.decoded[n].next_offset..];
+            }
+            self.records = self.decoded[0..n];
+        }
+        for (self.records, self.facts[0..self.records.len]) |*rec, *facts| {
+            const en = if (rec.entry) |*e| e else {
+                facts.* = .{
+                    .verified = false,
+                    .entry_hash = undefined,
+                    .slot_hash = slot.slotHash(&rec.slot),
+                };
+                continue;
+            };
+            facts.* = .of(&rec.slot, en);
+            // Records of a term the control chain does not know are skipped
+            // or refused at their turn without a signature check.
+            if (cluster.epoch == null or rec.slot.epoch > cluster.epoch.?.number) continue;
+            const leader = cluster.memberById(rec.slot.leader) orelse continue;
+            FoldState.verifySlotSignature(leader, &rec.slot) catch continue;
+            FoldState.checkEntrySignature(cluster, en) catch continue;
+            facts.verified = true;
+        }
+    }
+};
+
+/// Order of two grain counts that are close together but may have wrapped.
+fn before(a: u32, b: u32) bool {
+    return @as(i32, @bitCast(b -% a)) > 0;
+}
+
+// Only the futex calls are used. They need no state, and a fold has no `Io`
+// of its own.
+const futex = std.Io.Threaded.global_single_threaded.io();
+
+/// Threads that check grains ahead of the fold. They start when a replay is
+/// large enough to repay them, sleep when there is nothing to check, and
+/// live until `deinit`, so one value can serve many batches and journals.
+///
+/// The ring is a queue with one producer, the folding thread. A grain is
+/// claimed by moving `claimed` past it, so one thread owns it until it is
+/// marked checked, and its place is reused only after it was folded.
+pub const Workers = struct {
+    /// Signatures that repay one thread. Starting and joining a thread costs
+    /// about as much CPU as 15 to 20 signature checks.
+    const share = 128;
+
+    allocator: std.mem.Allocator,
+    /// Grains in flight, a power of two: enough that a thread always finds
+    /// the next one while the caller folds.
+    depth: usize = 32,
+    cpus: usize = 0,
+    wanted: usize = 0,
+    started: usize = 0,
+    threads: [7]std.Thread = undefined,
+    ring: []Grain = &.{},
+    cluster: *const FoldState = undefined,
+    /// Grains handed over and grains taken, modulo 2^32. Idle threads sleep
+    /// on `published`.
+    published: std.atomic.Value(u32) = .init(0),
+    claimed: std.atomic.Value(u32) = .init(0),
+    /// Grains folded; only the folding thread uses it.
+    folded: u32 = 0,
+    /// At least the threads that sleep and have not been woken: a thread
+    /// counts itself first, and whoever wakes it takes it off again.
+    sleeping: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    pub fn deinit(self: *Workers) void {
+        if (self.started != 0) {
+            self.stop.store(true, .monotonic);
+            // Changing the futex word is what stops a thread that is about
+            // to sleep from missing the wake.
+            _ = self.published.fetchAdd(1, .release);
+            futex.futexWake(u32, &self.published.raw, std.math.maxInt(u32));
+            for (self.threads[0..self.started]) |thread| thread.join();
+        }
+        self.allocator.free(self.ring);
+        self.* = undefined;
+    }
+
+    /// Sizes the pool for a replay of about `records` records. The ring is
+    /// empty here, so no thread looks at it while it is replaced.
+    fn prepare(self: *Workers, cluster: *const FoldState, records: usize) !void {
+        std.debug.assert(self.folded == self.published.load(.monotonic));
+        const shares = records *| 2 / share;
+        if (!@import("builtin").single_threaded and shares > 1 and cluster.epoch != null) {
+            if (self.cpus == 0) self.cpus = std.Thread.getCpuCount() catch 1;
+            const wanted = @min(shares, self.cpus, self.threads.len + 1) - 1;
+            self.wanted = @max(self.wanted, wanted);
+        }
+        const len: usize = if (self.wanted == 0) 1 else self.depth;
+        if (self.ring.len < len) {
+            const ring = try self.allocator.alloc(Grain, len);
+            self.allocator.free(self.ring);
+            self.ring = ring;
+        }
+        self.cluster = cluster;
+    }
+
+    /// A thread that cannot start is work the others do.
+    fn start(self: *Workers) void {
+        if (@import("builtin").single_threaded) return;
+        while (self.started < self.wanted) : (self.started += 1) {
+            self.threads[self.started] = std.Thread.spawn(.{}, run, .{self}) catch {
+                self.wanted = self.started;
+                return;
+            };
+        }
+    }
+
+    fn run(self: *Workers) void {
+        while (true) {
+            const seen = self.published.load(.acquire);
+            if (self.stop.load(.monotonic)) return;
+            if (self.checkOne(seen)) continue;
+            _ = self.sleeping.fetchAdd(1, .seq_cst);
+            futex.futexWaitUncancelable(u32, &self.published.raw, seen);
+        }
+    }
+
+    /// Wakes a sleeping thread per grain that nobody has taken yet. Called
+    /// after a run of grains, not after each, to save the calls.
+    fn rouse(self: *Workers) void {
+        const idle = self.published.raw -% self.claimed.load(.monotonic);
+        const n = @min(idle, self.sleeping.load(.seq_cst));
+        if (n == 0) return;
+        _ = self.sleeping.fetchSub(n, .monotonic);
+        futex.futexWake(u32, &self.published.raw, n);
+    }
+
+    /// Claims the oldest grain nobody has taken, if it is before `end`.
+    /// `end` may be out of date: `claimed` can already be past it.
+    fn claim(self: *Workers, end: u32) ?*Grain {
+        var next = self.claimed.load(.monotonic);
+        while (before(next, end)) {
+            next = self.claimed.cmpxchgWeak(next, next +% 1, .acquire, .monotonic) orelse
+                return self.at(next);
+        }
+        return null;
+    }
+
+    fn checkOne(self: *Workers, end: u32) bool {
+        const grain = self.claim(end) orelse return false;
+        grain.check(self.cluster);
+        if (grain.state.swap(Grain.checked, .release) == Grain.awaited)
+            futex.futexWake(u32, &grain.state.raw, 1);
+        return true;
+    }
+
+    fn at(self: *Workers, index: u32) *Grain {
+        return &self.ring[index % self.ring.len];
+    }
+
+    /// Returns once `grain` is checked, helping with others until then.
+    fn wait(self: *Workers, grain: *Grain) void {
+        while (grain.state.load(.acquire) != Grain.checked) {
+            if (self.checkOne(self.published.raw)) continue;
+            _ = grain.state.cmpxchgStrong(Grain.pending, Grain.awaited, .monotonic, .monotonic);
+            futex.futexWaitUncancelable(u32, &grain.state.raw, Grain.awaited);
+        }
+    }
+};
+
+/// One data journal on its way into a fold: bytes go in with `feed`, and the
+/// records fold in order on the calling thread while others are checked.
+pub const Replay = struct {
+    fold: *FoldState,
+    cluster: *const FoldState,
+    mode: FoldState.Mode,
+    workers: *Workers,
+
+    /// `own` serves when the fold shares no workers. `records` may be an
+    /// estimate; it only decides how many threads are worth starting.
+    pub fn init(
+        fold: *FoldState,
+        cluster: *const FoldState,
+        mode: FoldState.Mode,
+        own: *Workers,
+        records: usize,
+    ) !Replay {
+        const workers = fold.workers orelse own;
+        try workers.prepare(cluster, records);
+        return .{ .fold = fold, .cluster = cluster, .mode = mode, .workers = workers };
+    }
+
+    /// Nothing borrows the fed bytes after this, also when a record was
+    /// refused half way.
+    pub fn deinit(self: *Replay) void {
+        const w = self.workers;
+        const end = w.published.raw;
+        while (w.claim(end)) |grain| grain.state.store(Grain.checked, .monotonic);
+        while (w.folded != end) : (w.folded +%= 1) w.wait(w.at(w.folded));
+    }
+
+    /// Takes the whole records at the start of `bytes` and returns their
+    /// length. With `last` nothing follows, so a cut-off record is an error
+    /// at its turn instead of a remainder.
+    pub fn feed(self: *Replay, bytes: []const u8, last: bool) !usize {
+        var used: usize = 0;
+        while (used < bytes.len) {
+            const rest = bytes[used..];
+            const n = grainBytes(rest, last);
+            if (n == 0) break;
+            try self.publish(rest[0..n], &.{});
+            used += n;
+        }
+        self.workers.rouse();
+        return used;
+    }
+
+    /// The length of the next grain, from the length prefixes alone. A
+    /// prefix that cannot be right gets everything left, exactly what
+    /// `decodeRecord` needs to name the fault.
+    fn grainBytes(bytes: []const u8, last: bool) usize {
+        var end: usize = 0;
+        for (0..Grain.len) |_| {
+            const rest = bytes[end..];
+            if (rest.len == 0) break;
+            const size = recordLen(rest) orelse return if (last) bytes.len else end;
+            if (size < segment.slotOnlyRecordSize()) return bytes.len;
+            if (size > rest.len) return if (last) bytes.len else end;
+            end += size;
+        }
+        return end;
+    }
+
+    /// The length the record at the start of `bytes` claims, if it is there.
+    pub fn recordLen(bytes: []const u8) ?usize {
+        if (bytes.len < segment.record_prefix_len) return null;
+        return @as(usize, std.mem.readInt(u32, bytes[0..4], .little)) + segment.record_prefix_len;
+    }
+
+    /// A mark for `foldThrough`: everything fed so far.
+    pub fn fed(self: *const Replay) u32 {
+        return self.workers.published.raw;
+    }
+
+    /// Folds up to a mark, after which the bytes fed before it are free.
+    pub fn foldThrough(self: *Replay, mark: u32) !void {
+        while (before(self.workers.folded, mark)) try self.foldNext();
+    }
+
+    pub fn finish(self: *Replay) !void {
+        try self.foldThrough(self.fed());
+    }
+
+    fn publish(self: *Replay, bytes: []const u8, records: []const segment.Record) !void {
+        const w = self.workers;
+        const next = w.published.raw;
+        while (next -% w.folded == w.ring.len) try self.foldNext();
+        const grain = w.at(next);
+        grain.state = .init(Grain.pending);
+        grain.bytes = bytes;
+        grain.records = records;
+        grain.err = null;
+        w.published.store(next +% 1, .seq_cst);
+    }
+
+    fn foldNext(self: *Replay) !void {
+        const w = self.workers;
+        // Threads start here rather than before the first grain, so that
+        // they find work instead of going to sleep.
+        w.start();
+        w.rouse();
+        const grain = w.at(w.folded);
+        w.wait(grain);
+        for (grain.records, grain.facts[0..grain.records.len]) |*rec, *facts| {
+            try self.fold.applyRecord(self.cluster, rec, facts, self.mode);
+        }
+        if (grain.err) |err| return err;
+        w.folded +%= 1;
     }
 };
 
@@ -3146,4 +3582,340 @@ test "parallel verification folds the valid prefix and reports the first serial 
     records[70].slot.entry_hash[0] ^= 1;
     try std.testing.expectError(error.Corrupt, data.applyBatch(control, records[70..], .prefix));
     try std.testing.expectEqual(70, data.head.?.seq);
+}
+
+/// The rules of `replayData`, one record at a time: decode, then fold.
+fn replaySerially(
+    fold: *FoldState,
+    control: *const FoldState,
+    bytes: []const u8,
+    mode: FoldState.Mode,
+) !void {
+    var rest = bytes;
+    while (rest.len != 0) {
+        const rec = try segment.decodeRecord(rest);
+        rest = rest[rec.next_offset..];
+        const en = if (rec.entry) |*e| e else {
+            try fold.advanceHead(&rec.slot);
+            continue;
+        };
+        if (mode == .prefix and !std.mem.eql(u8, &rec.slot.entry_hash, &entry.entryHash(en)))
+            return error.Corrupt;
+        if (rec.slot.epoch > control.epoch.?.number) {
+            if (mode == .reopen) continue;
+            return error.BadPosition;
+        }
+        try fold.applyData(control, &rec.slot, en);
+    }
+}
+
+const Fault = enum {
+    slot_signature,
+    entry_signature,
+    payload,
+    prev_hash,
+    entry_hash,
+    leader,
+    author,
+    journal,
+    magic,
+    kind,
+    later_epoch,
+    timestamp,
+    crc,
+    length_past_end,
+    length_too_short,
+
+    /// Damages the record at the start of `bytes`. The CRC is made to match
+    /// again where the fault has to get past the decoder.
+    fn inflict(self: Fault, bytes: []u8) void {
+        const end = std.mem.readInt(u32, bytes[0..4], .little) + segment.record_prefix_len;
+        const body = bytes[segment.record_prefix_len..end];
+        const en: usize = @min(body.len - 1, slot.encoded_len);
+        switch (self) {
+            .slot_signature => body[104] ^= 1,
+            .entry_signature => body[@min(body.len - 1, en + 100)] ^= 1,
+            .payload => body[body.len - 1] ^= 1,
+            .prev_hash => body[56] ^= 1,
+            .entry_hash => body[24] ^= 1,
+            .leader => body[88] ^= 1,
+            .author => body[@min(body.len - 1, en + 24)] ^= 1,
+            .journal => body[@min(body.len - 1, en + 8)] ^= 1,
+            .magic => body[en] ^= 1,
+            .kind => body[@min(body.len - 1, en + 6)] = 99,
+            .later_epoch => body[0] = 2,
+            .timestamp => @memset(body[16..24], 0),
+            .crc => bytes[4] ^= 1,
+            .length_past_end => std.mem.writeInt(u32, bytes[0..4], 0xffff_fff0, .little),
+            .length_too_short => std.mem.writeInt(u32, bytes[0..4], 9, .little),
+        }
+        if (self != .crc)
+            std.mem.writeInt(u32, bytes[4..8], std.hash.Crc32.hash(body), .little);
+    }
+};
+
+/// An encoded data journal: `count` records with a slot-only one and one
+/// without its payload among them, as compaction leaves them behind.
+const Encoded = struct {
+    bytes: []u8,
+    offsets: []usize,
+
+    fn init(fix: *const Fix, count: usize) !Encoded {
+        var bytes = std.ArrayListUnmanaged(u8).empty;
+        errdefer bytes.deinit(test_alloc);
+        const offsets = try test_alloc.alloc(usize, count);
+        errdefer test_alloc.free(offsets);
+        var prev = slot.genesis_prev;
+        for (offsets, 1..) |*offset, i| {
+            var en = try fix.entryFor(.data, fix.data_id, i, 0, "payload"[0 .. i % 8]);
+            const sl = try fix.slotFor(1, i, entry.entryHash(&en), prev, 1000 + i);
+            prev = slot.slotHash(&sl);
+            offset.* = bytes.items.len;
+            if (i == 20) {
+                segment.encodeSlotOnlyRecord(
+                    &sl,
+                    try bytes.addManyAsSlice(test_alloc, segment.slotOnlyRecordSize()),
+                );
+                continue;
+            }
+            if (i == 23) en.payload = &.{};
+            segment.encodeRecord(
+                &sl,
+                &en,
+                try bytes.addManyAsSlice(test_alloc, segment.recordSize(&sl, &en)),
+            );
+        }
+        return .{ .bytes = try bytes.toOwnedSlice(test_alloc), .offsets = offsets };
+    }
+
+    fn deinit(self: Encoded) void {
+        test_alloc.free(self.bytes);
+        test_alloc.free(self.offsets);
+    }
+};
+
+test "a threaded replay stops at the record and with the refusal of a serial one" {
+    const fix = Fix.init();
+    var cluster = try clusterWithDataJournal(&fix);
+    defer cluster.control.deinit();
+    defer cluster.data.deinit();
+    const journal = try Encoded.init(&fix, 150);
+    defer journal.deinit();
+    const bytes = try test_alloc.alloc(u8, journal.bytes.len);
+    defer test_alloc.free(bytes);
+
+    // One set of threads for all rounds: a refusal must leave it usable.
+    // The short ring makes the places in it come round several times.
+    var workers = Workers{ .allocator = test_alloc, .cpus = 4, .depth = 4 };
+    defer workers.deinit();
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    // Around the ends of grains and of the ring.
+    const places = [_]usize{ 0, 1, 14, 15, 16, 17, 19, 22, 31, 32, 63, 64, 65, 100, 149 };
+    var refusals = std.EnumSet(Fault).empty;
+    for (0..31) |round| {
+        @memcpy(bytes, journal.bytes);
+        // Round 0 is the undamaged journal. Then every fault leads once in each mode,
+        // with up to two more anywhere, also in the same record.
+        for (0..@min(round, 1 + round % 3)) |i| {
+            const tags = std.enums.values(Fault);
+            const fault = if (i == 0) tags[round % tags.len] else random.enumValue(Fault);
+            const place = journal.offsets[places[random.uintLessThan(usize, places.len)]];
+            if (std.mem.readInt(u32, bytes[place..][0..4], .little) > bytes.len or
+                std.mem.readInt(u32, bytes[place..][0..4], .little) < slot.encoded_len) continue;
+            fault.inflict(bytes[place..]);
+            if (i == 0) refusals.insert(fault);
+        }
+        const mode: FoldState.Mode = if (round % 2 == 0) .reopen else .prefix;
+        var serial = try FoldState.init(test_alloc, false, fix.data_id);
+        defer serial.deinit();
+        var threaded = try FoldState.init(test_alloc, false, fix.data_id);
+        defer threaded.deinit();
+        threaded.workers = &workers;
+        const want = replaySerially(&serial, &cluster.control, bytes, mode);
+        try std.testing.expectEqual(want, threaded.replayData(&cluster.control, bytes, mode));
+        try std.testing.expectEqual(serial.head, threaded.head);
+        try std.testing.expectEqual(
+            try serial.hash(test_alloc),
+            try threaded.hash(test_alloc),
+        );
+        if (round == 0) try want;
+    }
+    try std.testing.expectEqual(3, workers.started);
+    try std.testing.expect(refusals.eql(.full));
+}
+
+test "a threaded replay gives everything back when an allocation fails" {
+    const fix = Fix.init();
+    var cluster = try clusterWithDataJournal(&fix);
+    defer cluster.control.deinit();
+    defer cluster.data.deinit();
+    const journal = try Encoded.init(&fix, 130);
+    defer journal.deinit();
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(test_alloc, .{ .fail_index = i });
+        defer std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes) catch unreachable;
+        var fold = FoldState.init(fa.allocator(), false, fix.data_id) catch continue;
+        defer fold.deinit();
+        var workers = Workers{ .allocator = fa.allocator(), .cpus = 4, .depth = 4 };
+        defer workers.deinit();
+        fold.workers = &workers;
+        fold.replayData(&cluster.control, journal.bytes, .reopen) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try std.testing.expectEqual(130, fold.head.?.seq);
+        break;
+    }
+}
+
+test "checkpoints remove what a pass over every entry would" {
+    const fix = Fix.init();
+    var cluster = try clusterWithDataJournal(&fix);
+    defer cluster.control.deinit();
+    defer cluster.data.deinit();
+    const fold = &cluster.data;
+    const enforce = schema.keyIndex("ttl.enforce").?;
+    const cleanup = schema.keyIndex("stale.cleanup").?;
+    try fold.settings.set(enforce, .{ .enum_value = schema.enumValue(enforce, "per_entry").? });
+    const stale_enforce = schema.keyIndex("stale.enforce").?;
+    try fold.settings.set(
+        stale_enforce,
+        .{ .enum_value = schema.enumValue(stale_enforce, "author").? },
+    );
+
+    var prng = std.Random.DefaultPrng.init(0xc4ec);
+    const random = prng.random();
+    var en = try fix.entryFor(.data, fix.data_id, 1, 0, "");
+    var sl = try fix.slotFor(1, 1, @splat(0), slot.genesis_prev, 1000);
+    var payload: [24]u8 = undefined;
+    var removed: usize = 0;
+    // The rules below the signature checks, so that a long history is cheap.
+    for (1..4000) |i| {
+        sl.seq = i;
+        sl.slot_ts_ms += random.uintLessThan(u64, 20);
+        en.author_seq = i;
+        en.ttl_ms = 0;
+        const some_entry = 1 + random.uintLessThan(u64, i);
+        switch (random.uintLessThan(u32, 40)) {
+            0 => {
+                const key = if (random.boolean()) cleanup else expiry.k_ttl_action;
+                const values: [2][]const u8 = if (key == cleanup)
+                    .{ "keep", "delete" }
+                else
+                    .{ "mark_stale", "delete" };
+                const value = schema.enumValue(key, values[random.uintLessThan(usize, 2)]).?;
+                try fold.settings.set(key, .{ .enum_value = value });
+            },
+            1, 2 => {
+                en.kind = .checkpoint;
+                const through = slot.Position{
+                    .epoch = 1,
+                    .seq = if (random.boolean()) i else some_entry,
+                };
+                encodeCheckpointPayload(.{ .expire_through = through }, payload[0..16]);
+                en.payload = payload[0..16];
+                const candidates = try fold.expiryCandidates(test_alloc);
+                defer test_alloc.free(candidates);
+                for ([_]bool{ true, false }) |skip| {
+                    const want = try expiry.removalSet(
+                        test_alloc,
+                        candidates,
+                        through,
+                        sl.slot_ts_ms,
+                        &fold.settings,
+                        skip,
+                    );
+                    defer test_alloc.free(want);
+                    const got = try fold.removalIds(test_alloc, through, sl.slot_ts_ms, skip);
+                    defer test_alloc.free(got);
+                    var set = std.AutoHashMap(entry.Id, void).init(test_alloc);
+                    defer set.deinit();
+                    for (got) |id| try set.put(id, {});
+                    try std.testing.expectEqual(want.len, set.count());
+                    for (want) |se| try std.testing.expect(set.contains(se.id));
+                }
+                try fold.applyCheckpoint(&sl, &en, &cluster.control, fix.founder_id);
+                // `candidates` still holds the facts from before.
+                for (candidates) |*se| {
+                    const gone = expiry.removes(
+                        se.position,
+                        se.expires_at,
+                        se.ttl_action,
+                        se.stale_marked,
+                        se.stale_position,
+                        through,
+                        sl.slot_ts_ms,
+                        expiry.cleansStale(&fold.settings),
+                    );
+                    if (gone and !se.removed) removed += 1;
+                    try std.testing.expectEqual(
+                        se.removed or gone,
+                        fold.entries.get(se.id).?.removed,
+                    );
+                }
+            },
+            3...6 => {
+                en.kind = .stale;
+                const target = entry.Id{ .author = fix.founder_id, .author_seq = some_entry };
+                if (!fold.entries.contains(target)) continue;
+                encodeStalePayload(.{ .target = target }, &payload);
+                en.payload = &payload;
+                try fold.applyStale(&sl, &en);
+            },
+            else => |kind| {
+                en.kind = .data;
+                en.payload = "";
+                en.ttl_ms = random.uintLessThan(u64, 3000);
+                // Now and then an entry comes again at a later slot.
+                if (kind == 7) en.author_seq = some_entry;
+                try fold.registerEntry(&sl, &en);
+            },
+        }
+    }
+    try std.testing.expect(removed > 1000);
+}
+
+test "a checkpoint that runs out of memory leaks nothing" {
+    const fix = Fix.init();
+    var cluster = try clusterWithDataJournal(&fix);
+    defer cluster.control.deinit();
+    defer cluster.data.deinit();
+    const cleanup = schema.keyIndex("stale.cleanup").?;
+    var payload: [16]u8 = undefined;
+    encodeCheckpointPayload(.{ .expire_through = .{ .epoch = 1, .seq = 20 } }, &payload);
+    const checkpoint = try fix.entryFor(.checkpoint, fix.data_id, 41, 0, &payload);
+    var en = try fix.entryFor(.data, fix.data_id, 1, 1, "");
+    var sl = try fix.slotFor(1, 1, @splat(0), slot.genesis_prev, 1000);
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(test_alloc, .{});
+        var fold = try FoldState.init(fa.allocator(), false, fix.data_id);
+        defer fold.deinit();
+        try fold.settings.set(expiry.k_ttl_enforce, .{
+            .enum_value = schema.enumValue(expiry.k_ttl_enforce, "all").?,
+        });
+        try fold.settings.set(cleanup, .{ .enum_value = schema.enumValue(cleanup, "delete").? });
+        for (1..41) |seq| {
+            en.author_seq = seq;
+            sl.seq = seq;
+            try fold.registerEntry(&sl, &en);
+        }
+        sl.seq = 41;
+        sl.slot_ts_ms = 2000;
+        defer sl.slot_ts_ms = 1000;
+        fa.fail_index = fa.alloc_index + i;
+        const leader = fix.founder_id;
+        fold.applyCheckpoint(&sl, &checkpoint, &cluster.control, leader) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        for (1..41) |seq| try std.testing.expectEqual(
+            seq <= 20,
+            fold.entries.get(.{ .author = leader, .author_seq = seq }).?.removed,
+        );
+        break;
+    }
+    try std.testing.expect(i > 1);
 }
