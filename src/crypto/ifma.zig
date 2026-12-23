@@ -67,9 +67,11 @@ fn detect() bool {
         : .{ .edx = true });
     if (xcr0 & 0xe6 != 0xe6) return false; // the OS saves all of zmm and k
     const leaf7 = cpuid(7);
-    // AVX-512 F, DQ, IFMA and BW; then VBMI2 for the 64-bit funnel shift.
+    // AVX-512 F, DQ, IFMA and BW; then VBMI for byte permutes and VBMI2 for
+    // the 64-bit funnel shift.
     const ebx = 1 << 16 | 1 << 17 | 1 << 21 | 1 << 30;
-    return leaf7[1] & ebx == ebx and leaf7[2] >> 6 & 1 == 1;
+    const ecx = 1 << 1 | 1 << 6;
+    return leaf7[1] & ebx == ebx and leaf7[2] & ecx == ecx;
 }
 
 /// Everything one run of `addEntries` touches, behind one pointer.
@@ -80,10 +82,8 @@ pub const Work = extern struct {
     z: Fe8,
     t: Fe8,
     // Intermediate values of a step.
-    e: Fe8,
     f: Fe8,
     g: Fe8,
-    a: Fe8,
     s: Fe8,
     address: Lanes,
     /// The table row each lane reads next, for the even and the odd steps.
@@ -200,6 +200,14 @@ const load_constants = blk: {
         s = s ++ ins("vpbroadcastq " ++ constant(name) ++ ", #", .{r});
     break :blk s;
 };
+
+fn move(comptime to: Regs, comptime from: Regs) []const u8 {
+    comptime {
+        var s: []const u8 = "";
+        for (to, from) |r, x| s = s ++ ins("vmovdqa64 #, #", .{ x, r });
+        return s;
+    }
+}
 
 fn add(comptime to: Regs, comptime a: Regs, comptime b: Regs) []const u8 {
     comptime {
@@ -348,14 +356,15 @@ const step_text = blk: {
         ins("vpblendmq #, #, #{%%k1}", .{ 10 + i, 14 + i, 5 + i }) ++
         ins("vpblendmq #, #, #{%%k1}", .{ 14 + i, 10 + i, 10 + i });
     s = s ++ unpack(right, .{ 5, 6, 7, 8 }) ++ unpack(kept, .{ 10, 11, 12, 13 }) ++
-        mulRaw(left, right) ++ store("a", raw) ++ load(left, "s") ++ mulRaw(left, kept) ++
-        // E = B - A, H = B + A, and the four products of the completed form.
-        load(right, "a") ++ sub(left, raw, right) ++ add(right, raw, right) ++
-        carry(left) ++ carry(right) ++ store("e", left) ++
+        mulRaw(left, right) ++ move(right, raw) ++ load(left, "s") ++ mulRaw(left, kept) ++
+        // E = B - A and H = B + A, then the four products of the completed
+        // form with E in left, H in right and F in kept.
+        sub(left, raw, right) ++ add(right, raw, right) ++ carry(left) ++ carry(right) ++
+        load(kept, "f") ++
         mulRaw(left, right) ++ carry(raw) ++ store("t", raw) ++
+        mulRaw(left, kept) ++ store("x", raw) ++
         load(left, "g") ++ mulRaw(left, right) ++ store("y", raw) ++
-        load(right, "f") ++ mulRaw(left, right) ++ store("z", raw) ++
-        load(left, "e") ++ mulRaw(left, right) ++ store("x", raw);
+        mulRaw(left, kept) ++ store("z", raw);
     break :blk s ++ "addq $8, %%rdi\ncmpq %[end], %%rdi\njne 1b\nkmovq %%r12, %%k1\nvzeroupper\n";
 };
 
@@ -386,6 +395,78 @@ pub fn addEntries(w: *Work, steps: usize) void {
           [end] "r" (8 * steps),
           [_] "{rdi}" (@as(usize, 0)),
         : c);
+}
+
+/// The byte permutations and qword selections of `loadDigits`.
+const digit_constants: extern struct {
+    /// Lane bytes in step order: s0 k0 s1 k1 ... from s0..s31 k0..k31.
+    steps: [64]u8 = blk: {
+        var b: [64]u8 = undefined;
+        for (&b, 0..) |*x, i| x.* = @intCast(i / 2 + if (i % 2 == 1) 32 else 0);
+        break :blk b;
+    },
+    /// Within 64 bytes, from eight words of one lane each to eight of one
+    /// step each.
+    lanes: [64]u8 = blk: {
+        var b: [64]u8 = undefined;
+        for (0..8) |i| for (0..8) |l| {
+            b[8 * i + l] = 8 * l + i;
+        };
+        break :blk b;
+    },
+    /// vpermi2q indices of the three rounds of an 8 by 8 word transpose.
+    pair: [2][8]u64 = .{ .{ 0, 8, 1, 9, 2, 10, 3, 11 }, .{ 4, 12, 5, 13, 6, 14, 7, 15 } },
+    quad: [2][8]u64 = .{ .{ 0, 1, 8, 9, 2, 3, 10, 11 }, .{ 4, 5, 12, 13, 6, 7, 14, 15 } },
+    half: [2][8]u64 = .{ .{ 0, 1, 2, 3, 8, 9, 10, 11 }, .{ 4, 5, 6, 7, 12, 13, 14, 15 } },
+    bias: u64 = 0x8080808080808080,
+} = .{};
+
+/// w.digit from each lane's 32 biased digits of s, then 32 of k: digit 2j of a
+/// lane is s_j - 128 and digit 2j + 1 is k_j - 128.
+pub fn loadDigits(w: *Work, lanes: *const [8][64]u8) void {
+    if (comptime !compiled) unreachable;
+    const text = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        const c = struct {
+            fn at(comptime name: []const u8, comptime i: usize) []const u8 {
+                return mem("%[c]", @offsetOf(@TypeOf(digit_constants), name) + 64 * i);
+            }
+        }.at;
+        var s: []const u8 = ins("vmovdqu64 " ++ c("steps", 0) ++ ", #", .{30}) ++
+            ins("vmovdqu64 " ++ c("lanes", 0) ++ ", #", .{31});
+        for (0..8) |l| s = s ++ ins("vmovdqu64 " ++ mem("%[in]", 64 * l) ++ ", #", .{l}) ++
+            ins("vpermb #, #, #", .{ l, 30, l }) ++
+            ins("vpxorq " ++ c("bias", 0) ++ "{1to8}, #, #", .{ l, l });
+        // Lane l holds its steps 8t..8t+7 in word t; gather word t of all.
+        for (0..2) |h| {
+            s = s ++ ins("vmovdqu64 " ++ c("pair", h) ++ ", #", .{24 + h}) ++
+                ins("vmovdqu64 " ++ c("quad", h) ++ ", #", .{26 + h}) ++
+                ins("vmovdqu64 " ++ c("half", h) ++ ", #", .{28 + h});
+        }
+        for (0..4) |m| for (0..2) |h| {
+            s = s ++ ins("vmovdqa64 #, #", .{ 24 + h, 8 + 2 * m + h }) ++
+                ins("vpermi2q #, #, #", .{ 2 * m + 1, 2 * m, 8 + 2 * m + h });
+        };
+        for (0..2) |n| for (0..2) |h| for (0..2) |g| {
+            const to = 16 + 4 * n + 2 * h + g;
+            s = s ++ ins("vmovdqa64 #, #", .{ 26 + g, to }) ++
+                ins("vpermi2q #, #, #", .{ 10 + 4 * n + h, 8 + 4 * n + h, to });
+        };
+        for (0..2) |h| for (0..2) |g| for (0..2) |e| {
+            const t = 4 * h + 2 * g + e;
+            s = s ++ ins("vmovdqa64 #, #", .{ 28 + e, t }) ++
+                ins("vpermi2q #, #, #", .{ 20 + 2 * h + g, 16 + 2 * h + g, t }) ++
+                ins("vpermb #, #, #", .{ t, 31, t }) ++
+                ins("vmovdqu64 #, " ++ mem("%[w]", @offsetOf(Work, "digit") + 64 * t), .{t});
+        };
+        break :blk s ++ "vzeroupper\n";
+    };
+    asm volatile (text
+        :
+        : [w] "r" (w),
+          [in] "r" (lanes),
+          [c] "r" (&digit_constants),
+        : clobbers);
 }
 
 /// r = a * b, tight, for factors with limbs below 2^52.
@@ -792,6 +873,19 @@ test "eight-lane SHA-512 agrees with std" {
     const state = sha512(&padded);
     for (&want, 0..) |*w, i| for (state, 0..) |word, n|
         try testing.expectEqual(std.mem.readInt(u64, w[8 * n ..][0..8], .big), word[i]);
+}
+
+test "digits load into step order" {
+    if (!supported()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(10);
+    var lanes: [8][64]u8 = undefined;
+    prng.random().bytes(std.mem.asBytes(&lanes));
+    var w: Work = undefined;
+    loadDigits(&w, &lanes);
+    for (0..32) |j| for (0..8) |l| {
+        try testing.expectEqual(@as(i8, @bitCast(lanes[l][j] ^ 0x80)), w.digit[2 * j][l]);
+        try testing.expectEqual(@as(i8, @bitCast(lanes[l][32 + j] ^ 0x80)), w.digit[2 * j + 1][l]);
+    };
 }
 
 test "eight lanes add signed table entries as the portable route does" {

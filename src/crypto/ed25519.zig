@@ -81,7 +81,9 @@ fn acceptBatch(comptime cap: usize, items: []const Item, rest: []const Item, ok:
     for (items, ok, ks[0..items.len], 0..) |*item, *o, *k, i| {
         o.* = false;
         const s = item.signature[32..64];
-        if (std.mem.readInt(u256, s, .little) >= Curve.scalar.field_order) continue;
+        // Below 2^252 is below L; only the rare rest needs the full compare.
+        if (s[31] >= 0x10 and std.mem.readInt(u256, s, .little) >= Curve.scalar.field_order)
+            continue;
         if (memo.table(item.key, rest[i..])) |table| {
             jobs[wide] = .{
                 .s = edwards.digits(s.*),
@@ -509,10 +511,12 @@ fn sumWide(jobs: []const Job, out: []edwards.Point) void {
     const rows = 32 / split;
     var w: ifma.Work = undefined;
     startLanes(&w);
+    var lanes: [8][64]u8 = undefined;
     for (0..8) |lane| {
         const job = &jobs[@min(lane / split, jobs.len - 1)];
-        setLane(&w, lane, job, lane % split * rows, rows);
+        setLane(&w, &lanes, lane, job, lane % split * rows, rows);
     }
+    ifma.loadDigits(&w, &lanes);
     ifma.addEntries(&w, 2 * rows);
     for ([_]*ifma.Fe8{ &w.x, &w.y, &w.z }) |fe| ifma.tighten(fe);
     for (out, 0..) |*p, i| {
@@ -528,13 +532,20 @@ fn startLanes(w: *ifma.Work) void {
 }
 
 /// Gives a lane `rows` rows of the job's digits, from row `first` on.
-fn setLane(w: *ifma.Work, lane: usize, job: *const Job, first: usize, rows: usize) void {
+/// Gives a lane `rows` rows of the job's digits, from row `first` on, for
+/// `ifma.loadDigits`.
+fn setLane(
+    w: *ifma.Work,
+    lanes: *[8][64]u8,
+    lane: usize,
+    job: *const Job,
+    first: usize,
+    rows: usize,
+) void {
     w.row[0][lane] = @intFromPtr(&base_table[first]);
     w.row[1][lane] = @intFromPtr(&job.table[first]);
-    for (job.s[first..][0..rows], job.k[first..][0..rows], 0..) |s, k, i| {
-        w.digit[2 * i][lane] = @bitCast(s ^ 0x80);
-        w.digit[2 * i + 1][lane] = @bitCast(k ^ 0x80);
-    }
+    @memcpy(lanes[lane][0..rows], job.s[first..][0..rows]);
+    @memcpy(lanes[lane][32..][0..rows], job.k[first..][0..rows]);
 }
 
 /// Computes and compares, eight signatures per group.
@@ -545,9 +556,13 @@ fn acceptLanes(comptime cap: usize, items: []const Item, ok: []bool, jobs: []con
     var z: [cap / 8]ifma.Fe8 = undefined;
     var inverse: [cap / 8]ifma.Fe8 = undefined;
     var w: ifma.Work = undefined;
+    var lanes: [8][64]u8 = undefined;
     for (0..groups) |g| {
         startLanes(&w);
-        for (0..8) |lane| setLane(&w, lane, &jobs[@min(8 * g + lane, jobs.len - 1)], 0, 32);
+        for (0..8) |lane| {
+            setLane(&w, &lanes, lane, &jobs[@min(8 * g + lane, jobs.len - 1)], 0, 32);
+        }
+        ifma.loadDigits(&w, &lanes);
         ifma.addEntries(&w, 64);
         for ([_]*ifma.Fe8{ &x[g], &y[g], &z[g] }, [_]*ifma.Fe8{ &w.x, &w.y, &w.z }) |to, from| {
             to.* = from.*;

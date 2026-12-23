@@ -337,9 +337,17 @@ pub fn buildRow(base: *const Point, row: *[129]Niels) void {
 /// The digits of `s` in base 256, each biased by +128 from the range
 /// -128..127. Requires s < 2^255, so the last carry has room.
 pub inline fn digits(s: [32]u8) [32]u8 {
-    const bias: u256 = @bitCast(@as([32]u8, @splat(0x80)));
-    const v = std.mem.readInt(u256, &s, .little) +% bias;
-    return @bitCast(std.mem.nativeToLittle(u256, v));
+    // s + 0x8080...80 in four words: LLVM's 256-bit code shuffled bytes.
+    var out: [32]u8 = undefined;
+    var carry: u1 = 0;
+    for (0..4) |i| {
+        const word = std.mem.readInt(u64, s[8 * i ..][0..8], .little);
+        const sum = @addWithOverflow(word, 0x8080808080808080);
+        const total = @addWithOverflow(sum[0], carry);
+        std.mem.writeInt(u64, out[8 * i ..][0..8], total[0], .little);
+        carry = sum[1] | total[1];
+    }
+    return out;
 }
 
 /// p + [digits]P over the table of P.
