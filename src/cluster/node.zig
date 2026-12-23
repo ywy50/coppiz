@@ -2612,30 +2612,37 @@ pub const ClusterNode = struct {
         if (self.slots.items.len == 0) return true;
         var group = self.takeGroup(&self.slots);
         defer self.returnGroup(&self.slots, &group);
-        const ok = if (self.node.store.syncHead(self.slots_journal)) true else |_| false;
-        if (ok) {
-            self.trimQueue(group.items);
-            if (self.slots_mine) self.broadcastGroup(group.items);
+        var rest = group.items;
+        while (rest.len != 0) : (rest = rest[1..]) {
+            self.node.store.syncHead(self.slots_journal) catch {
+                // The first one's own sync failed, as far as anyone could
+                // tell. The next one gets a sync of its own, as it always did.
+                self.answer(rest[0].origin, rest[0].id, false);
+                continue;
+            };
+            self.trimQueue(rest);
+            if (self.slots_mine) self.broadcastGroup(rest);
+            for (rest) |item| self.answer(item.origin, item.id, true);
+            break;
         }
-        for (group.items) |item| self.answer(item.origin, item.id, ok);
-        return ok;
+        return rest.len == group.items.len;
     }
 
     fn commitQueued(self: *ClusterNode) bool {
         var group = self.takeGroup(&self.queued);
         defer self.returnGroup(&self.queued, &group);
         const q = self.node.queue;
-        const ok = q.fsync == .never or for (group.items) |item| {
+        if (q.fsync != .never) for (group.items, 0..) |item, i| {
             if (item.origin == .forward) continue;
-            break if (q.file.sync(self.io)) true else |_| false;
-        } else true;
+            q.file.sync(self.io) catch {
+                self.writeSingly(group.items, i);
+                return false;
+            };
+            break;
+        };
         if (self.isLeader()) {
-            self.slotGroup(group.items, ok);
-            return self.commitSlots() and ok;
-        }
-        if (!ok) {
-            for (group.items) |item| self.answer(item.origin, item.id, false);
-            return false;
+            self.slotGroup(group.items);
+            return self.commitSlots();
         }
         // With no leader reachable, or a send that fails, the entries stay
         // queued; `reforwardQueue` sends them once a leader exists.
@@ -2655,12 +2662,43 @@ pub const ClusterNode = struct {
         return true;
     }
 
+    /// Carries on after the queue's sync has failed as if no write had shared
+    /// it. It was the sync of `group[failed]`, the first one in the queue: that
+    /// one is refused, though it stays in the file, and its number is not used
+    /// up. What comes after it is written again, one at a time.
+    fn writeSingly(self: *ClusterNode, group: []const Staged, failed: usize) void {
+        const grouping = self.grouping;
+        self.grouping = false;
+        defer self.grouping = grouping;
+        const q = self.node.queue;
+        var behind: u64 = 0;
+        for (group[failed + 1 ..]) |item| {
+            if (item.origin != .forward) behind += queue.record_prefix_len + item.body.len - 6;
+        }
+        q.file.setLength(self.io, queue.header_len + q.queued_bytes - behind) catch {};
+        q.queued_bytes -= behind;
+        const first = group[failed].id;
+        self.my_seq.putAssumeCapacity(first.journal, first.id.author_seq);
+        for (group, 0..) |item, i| {
+            if (i == failed) {
+                self.answer(item.origin, item.id, false);
+                continue;
+            }
+            const en = entry.decode(item.body[6..]) catch unreachable;
+            const written = if (item.origin == .forward)
+                self.slotData(&en, item.origin, null)
+            else
+                self.writeOwn(en.journal, en.payload, en.ttl_ms, item.origin);
+            written catch |err| self.refuseWrite(item.origin, clientRefusalName(err));
+        }
+    }
+
     /// Slots the leader's waiting writes, in the order they arrived. The slots
     /// are made and every signature is checked for all of them first, a batch
     /// costing far less than as many single checks. What a batch does not
     /// accept is checked again at its turn, and so is refused as it always
     /// was; after a refusal the rest get slots that chain on without it.
-    fn slotGroup(self: *ClusterNode, group: []const Staged, queue_ok: bool) void {
+    fn slotGroup(self: *ClusterNode, group: []const Staged) void {
         const max = 32;
         var entries: [max]entry.Entry = undefined;
         var records: [max]segment.Record = undefined;
@@ -2670,16 +2708,11 @@ pub const ClusterNode = struct {
             const en = entry.decode(item.body[6..]) catch unreachable;
             if (i < max) entries[i] = en;
         }
-        const ready = if (group.len > 1 and group.len <= max and queue_ok and self.grouping)
+        const ready = if (group.len > 1 and group.len <= max)
             self.slotAhead(entries[0..group.len], records[0..group.len], &ok)
         else
             false;
         for (group, 0..) |item, i| {
-            const mine = item.origin != .forward;
-            if (mine and !queue_ok) {
-                self.answer(item.origin, item.id, false);
-                continue;
-            }
             const en = entry.decode(item.body[6..]) catch unreachable;
             self.slotData(
                 &en,
@@ -2723,12 +2756,13 @@ pub const ClusterNode = struct {
     }
 
     fn returnGroup(
-        _: *ClusterNode,
+        self: *ClusterNode,
         list: *std.ArrayListUnmanaged(Staged),
         group: *std.ArrayListUnmanaged(Staged),
     ) void {
         group.clearRetainingCapacity();
-        std.debug.assert(list.capacity == 0);
+        // `writeSingly` stages into the list while its group is out.
+        if (list.capacity != 0) list.deinit(self.allocator);
         list.* = group.*;
     }
 
@@ -8591,8 +8625,9 @@ const SyncIo = struct {
     var vtable: std.Io.VTable = undefined;
     var unsynced: std.AutoArrayHashMapUnmanaged(std.Io.File.Handle, u64) = .empty;
     var syncs: usize = 0;
-    /// How many more syncs succeed.
+    /// How many more syncs succeed, and how many fail after them.
     var passing: usize = std.math.maxInt(usize);
+    var failing: usize = std.math.maxInt(usize);
     /// A write that a crash could keep without an earlier unsynced one.
     var gap = false;
     var rewriting: ?std.Io.File.Handle = null;
@@ -8607,6 +8642,7 @@ const SyncIo = struct {
         unsynced = .empty;
         syncs = 0;
         passing = std.math.maxInt(usize);
+        failing = std.math.maxInt(usize);
         gap = false;
         early = false;
         return .{ .userdata = tio.userdata, .vtable = &vtable };
@@ -8643,8 +8679,11 @@ const SyncIo = struct {
     }
 
     fn sync(ctx: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
-        if (passing == 0) return error.InputOutput;
-        passing -= 1;
+        if (passing == 0 and failing != 0) {
+            failing -= 1;
+            return error.InputOutput;
+        }
+        passing -|= 1;
         syncs += 1;
         _ = unsynced.swapRemove(file.handle);
         return tio.vtable.fileSync(ctx, file);
@@ -9257,6 +9296,75 @@ test "a follower's writes that share the queue's sync lie in one page of it" {
         }
     }.cb);
     try std.testing.expectEqual(101, next);
+}
+
+test "a disk that fails some syncs refuses the same writes whether or not they share one" {
+    // From one sync on the disk fails, for good or for the first write that
+    // meets it: the same acks, numbers and files must come of it.
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.deinit();
+    for ([_]bool{ true, false }) |leads| for (0..4) |passing| for ([_]usize{ 1, 1000 }) |failing| {
+        var nodes: [2]Leader = undefined;
+        var live: usize = 0;
+        defer for (nodes[0..live]) |*n| n.deinit();
+        for (&nodes, 0..) |*n, grouped| {
+            try n.init(template.dir, io);
+            live += 1;
+            if (!leads) n.cn.node.control.epoch.?.leader = @splat(0x5A);
+            n.cn.grouping = grouped == 1;
+            // Some writes that work, each with syncs of its own.
+            for (0..2) |_| {
+                try n.cn.onAppend(1, .{ .journal = "main", .payload = "before", .ttl_ms = 0 });
+                try std.testing.expect(n.cn.commit());
+            }
+            // Then either the shared sync fails, or the ones it stands for.
+            const shared: usize = if (leads) 2 else 1;
+            if (passing >= shared) {
+                SyncIo.passing = std.math.maxInt(usize);
+            } else {
+                SyncIo.passing = passing;
+                SyncIo.failing = failing;
+            }
+            for (0..5) |i| {
+                const payload: [5]u8 = @splat(@intCast(i));
+                const client = 1 + i % 2;
+                try n.cn.onAppend(client, .{ .journal = "main", .payload = &payload, .ttl_ms = 7 });
+            }
+            _ = n.cn.commit();
+            SyncIo.passing = std.math.maxInt(usize);
+            SyncIo.failing = std.math.maxInt(usize);
+            try n.cn.onAppend(1, .{ .journal = "main", .payload = "after", .ttl_ms = 0 });
+            _ = n.cn.commit();
+        }
+        // The one exception is a disk that goes for good between the queue's
+        // sync and the segment's. The writes behind the first were not slotted
+        // then, and now are, though neither way durably: all are refused, and
+        // what is slotted next, if ever, has a higher position.
+        const gone = leads and passing == 1 and failing == 1000;
+        for (&nodes[0].wires, &nodes[1].wires) |*a, *b| {
+            try std.testing.expectEqual(a.frames.items.len, b.frames.items.len);
+            const same = a.frames.items.len - @intFromBool(gone and a.frames.items.len != 0);
+            for (a.frames.items[0..same], b.frames.items[0..same]) |x, y|
+                try std.testing.expectEqualSlices(u8, x, y);
+        }
+        if (gone) continue;
+        var files: [2][]u8 = undefined;
+        var segments: [2][]u8 = undefined;
+        for (&nodes, &files, &segments) |*n, *file, *seg| {
+            const path = "data/unslotted.queue";
+            file.* = try n.tmp.dir.readFileAlloc(tio, path, test_alloc, .unlimited);
+            seg.* = try n.segment1();
+        }
+        defer for (files ++ segments) |bytes| test_alloc.free(bytes);
+        try std.testing.expectEqualSlices(u8, files[0], files[1]);
+        try std.testing.expectEqualSlices(u8, segments[0], segments[1]);
+        try std.testing.expectEqual(
+            nodes[0].cn.pending_clients.count(),
+            nodes[1].cn.pending_clients.count(),
+        );
+    };
 }
 
 test "a write whose sync fails stays queued though the ones before it are done" {
