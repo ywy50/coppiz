@@ -894,8 +894,7 @@ fn cmdVerifyPrefix(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8)
     if (control.members.items.len != 1 or control.epoch == null) return error.BadPrefix;
     const meta = control.journals.get(token.data.id) orelse return error.UnknownJournal;
     if (!std.mem.eql(u8, meta.name, name)) return error.UnknownJournal;
-    var out_buf: [4096]u8 = undefined;
-    var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    var out = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     if (token.archive) |archive| {
         if (token.data.parts.len != 1 or control.epoch.?.number != 1) return error.BadPrefix;
         var fold = try coppiz.chain.FoldState.init(gpa, false, token.data.id);
@@ -960,8 +959,7 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow:
     const include_expired = hasFlag(argv, "--include-expired");
     const name = getArg(argv, "--journal") orelse return error.MissingJournal;
 
-    var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     var records = Records{
         .writer = &stdout_writer.interface,
         .framed = hasFlag(argv, "--length-prefixed"),
@@ -980,6 +978,10 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow:
         try std.Io.sleep(io, .fromMilliseconds(100), .awake);
     }
 }
+
+/// Output of the commands that print a history: one pipe's worth per write.
+/// Static, so a short answer touches one page of it and no safe build fills it.
+var stdout_buf: [64 * 1024]u8 = undefined;
 
 const Records = struct {
     writer: *std.Io.Writer,
@@ -1011,20 +1013,42 @@ const Records = struct {
         try node.readRange(jid, self.next, null, stale, expired, self, emit);
     }
 
+    /// The longest head of a record: length prefix, position, id and kind.
+    const max_head = 4 + (20 + 1 + 20 + 1) + (32 + 1 + 20 + 1) + (14 + 1);
+
     fn emit(self: *Records, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-        var buf: [256]u8 = undefined;
-        var header = std.Io.Writer.fixed(&buf);
-        try header.print("{f} ", .{sl.position()});
+        // Formatted in place: every byte of a history passes through here.
+        const out = try self.writer.writableSliceGreedy(max_head);
+        const start: usize = if (self.framed) 4 else 0;
+        var n = start;
+        n += std.fmt.printInt(out[n..], sl.epoch, 10, .lower, .{});
+        out[n] = ':';
+        n += 1;
+        n += std.fmt.printInt(out[n..], sl.seq, 10, .lower, .{});
+        out[n] = ' ';
+        n += 1;
         const payload = if (en) |e| blk: {
-            try header.print("{x}:{d} {s} ", .{ e.author, e.author_seq, e.kind.name() });
+            out[n..][0..32].* = std.fmt.bytesToHex(e.author, .lower);
+            n += 32;
+            out[n] = ':';
+            n += 1;
+            n += std.fmt.printInt(out[n..], e.author_seq, 10, .lower, .{});
+            out[n] = ' ';
+            n += 1;
+            const kind = e.kind.name();
+            @memcpy(out[n..][0..kind.len], kind);
+            n += kind.len;
+            out[n] = ' ';
+            n += 1;
             break :blk e.payload;
         } else "(removed)";
         if (self.framed) {
-            const len = std.math.cast(u32, header.end + payload.len) orelse
+            const len = std.math.cast(u32, n - start + payload.len) orelse
                 return error.RecordTooLarge;
-            try self.writer.writeInt(u32, len, .big);
+            std.mem.writeInt(u32, out[0..4], len, .big);
         }
-        try self.writer.writeAll(header.buffered());
+        self.writer.advance(n);
+        // Copied when it fits the buffer, otherwise written from where it is.
         try self.writer.writeAll(payload);
         if (!self.framed) try self.writer.writeByte('\n');
         self.next = .{ .epoch = sl.epoch, .seq = sl.seq +| 1 };
@@ -1133,8 +1157,7 @@ fn cmdStatus(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
 /// Local when the node is not serving; over the wire otherwise (OQ 47).
 fn cmdMembers(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const dir = getArg(argv, "--dir") orelse return error.MissingDir;
-    var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const writer = &stdout_writer.interface;
 
     const node = openNode(gpa, io, dir) catch |err| switch (err) {
@@ -1207,8 +1230,7 @@ const Doctor = struct {
 /// `read` does. Exits nonzero when any check fails; warnings do not.
 fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const dir = getArg(argv, "--dir") orelse return error.MissingDir;
-    var out_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     var doc = Doctor{ .writer = &stdout_writer.interface };
     defer stdout_writer.interface.flush() catch {};
 
@@ -1546,6 +1568,72 @@ test "flag helpers pick values and presence" {
     try std.testing.expect(getArg(&argv, "--journal") == null);
     try std.testing.expect(hasFlag(&argv, "--include-stale"));
     try std.testing.expect(!hasFlag(&argv, "--include-expired"));
+}
+
+test "records print the bytes the generic formatter would" {
+    const Check = struct {
+        fn one(framed: bool, epoch: u64, seq: u64, kind: ?entry.Kind, payload: []const u8) !void {
+            const sl = slot.Slot{
+                .epoch = epoch,
+                .seq = seq,
+                .slot_ts_ms = 0,
+                .entry_hash = @splat(0),
+                .prev_slot_hash = @splat(0),
+                .leader = @splat(0),
+                .signature = @splat(0),
+            };
+            const en = entry.Entry{
+                .kind = kind orelse .data,
+                .journal = @splat(0),
+                .author = "\x00\x01\x0f\x10\x7f\x80\x9a\xa9\xab\xcd\xef\xf0\xfe\xff 0".*,
+                .author_seq = seq ^ epoch,
+                .author_ts_ms = 0,
+                .ttl_ms = 0,
+                .payload_hash = @splat(0),
+                .payload_len = @intCast(payload.len),
+                .payload_omitted = false,
+                .signature = @splat(0),
+                .payload = payload,
+            };
+            var want: std.Io.Writer.Allocating = .init(test_alloc);
+            defer want.deinit();
+            const w = &want.writer;
+            if (framed) try w.writeInt(u32, 0, .big);
+            try w.print("{d}:{d} ", .{ epoch, seq });
+            if (kind) |k| {
+                try w.print("{x}:{d} {s} ", .{ en.author, en.author_seq, k.name() });
+                try w.writeAll(payload);
+            } else try w.writeAll("(removed)");
+            if (framed) {
+                const len: u32 = @intCast(w.buffered().len - 4);
+                std.mem.writeInt(u32, w.buffered()[0..4], len, .big);
+            } else try w.writeByte('\n');
+
+            var got: std.Io.Writer.Allocating = .init(test_alloc);
+            defer got.deinit();
+            var records = Records{
+                .writer = &got.writer,
+                .framed = framed,
+                .next = null,
+                .remaining = 2,
+            };
+            try records.emit(&sl, if (kind != null) &en else null);
+            try std.testing.expectEqualSlices(u8, want.written(), got.written());
+            const next = slot.Position{ .epoch = epoch, .seq = seq +| 1 };
+            try std.testing.expectEqual(next, records.next.?);
+            try std.testing.expectError(error.LimitReached, records.emit(&sl, null));
+        }
+    };
+    const max = std.math.maxInt(u64);
+    for ([_]bool{ false, true }) |framed| {
+        for ([_]u64{ 0, 1, 9, 10, 99, 100, 12_345, max }) |a| {
+            for ([_]u64{ 0, 7, 1_000_000, max }) |b| {
+                for (std.enums.values(entry.Kind)) |kind| try Check.one(framed, a, b, kind, "p\n");
+                try Check.one(framed, a, b, null, "");
+                try Check.one(framed, a, b, .data, "");
+            }
+        }
+    }
 }
 
 test "hex key parsing round-trips" {
