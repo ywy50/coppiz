@@ -762,8 +762,9 @@ pub const ClusterNode = struct {
         try self.onSettings(conn_id, .{ .journal = "__cluster__", .changes = changes });
     }
 
-    /// What the running loop does around a burst of events: share syncs from
-    /// here on, and end the open group. `on` is false for the end alone.
+    /// What the running loop does around a burst of events: handle writes in
+    /// groups from here on, and end the open one. `on` is false for the end
+    /// alone.
     pub fn simGroup(self: *ClusterNode, on: bool) void {
         if (on) self.grouping = true;
         self.commit();

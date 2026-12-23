@@ -2018,10 +2018,10 @@ test "LoopWorld: a joiner adopts the cluster's heartbeat cadence before it is su
     try world.assertConverged();
 }
 
-test "LoopWorld: bursts that share syncs replicate and ack as single writes do" {
+test "LoopWorld: bursts handled in groups replicate and ack as single writes do" {
     const text: [500]u8 = @splat(0x70);
     // Clients of the leader and of both followers write in bursts. One world
-    // syncs every entry alone, the other the way the running loop does. The
+    // handles every write alone, the other the way the running loop does. The
     // entries, their positions and every client's acks must be the same.
     const Outcome = struct {
         acks: [3]std.ArrayListUnmanaged(net.message.Ack) = @splat(.empty),
