@@ -66,6 +66,24 @@ pub const OpenError = error{
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
+/// The most a group encodes before it writes: enough for an ordinary group
+/// to reach each file in one call, small enough that a group of large
+/// payloads does not hold a second copy of all of them.
+pub const write_buffer_max: usize = 1 << 20;
+
+/// Writes one record whose payload still sits in the caller's buffer.
+pub fn writeRecord(
+    file: std.Io.File,
+    io: std.Io,
+    head: []const u8,
+    payload: []const u8,
+    offset: u64,
+) !void {
+    var n: usize = 0;
+    while (n < head.len) n += try file.writePositional(io, &.{ head[n..], payload }, offset + n);
+    try file.writePositionalAll(io, payload[n - head.len ..], offset + n);
+}
+
 /// One open segment file.
 const Segment = struct {
     file: std.Io.File,
@@ -277,13 +295,15 @@ pub const Store = struct {
 
         const head = &jd.segments.items[jd.segments.items.len - 1];
         const size = segment.recordSize(sl, en);
-        const buf = try self.allocator.alloc(u8, size);
-        defer self.allocator.free(buf);
-        segment.encodeRecord(sl, en, buf);
+        var record_head: [segment.record_head_len]u8 = undefined;
+        segment.encodeRecordHead(sl, en, &record_head);
 
         const offset = segment.header_len + jd.head_records_len;
-        try head.file.writePositionalAll(self.io, buf, offset);
-        if (head.digest) |*hash| hash.update(buf);
+        try writeRecord(head.file, self.io, &record_head, en.payload, offset);
+        if (head.digest) |*hash| {
+            hash.update(&record_head);
+            hash.update(en.payload);
+        }
         if (!self.streaming) try jd.index.put(sl.position(), .{
             .segment = jd.segments.items.len - 1,
             .offset = offset,
@@ -291,6 +311,64 @@ pub const Store = struct {
         jd.head_records_len += size;
         head.records_len = jd.head_records_len;
         if (self.fsync == .every) try head.file.sync(self.io);
+    }
+
+    /// Appends consecutive records with the bytes, segment rolls and index
+    /// `append` would produce one by one, but as few writes as `buf` allows
+    /// and, under `every`, one sync after the last of them.
+    ///
+    /// A crash can only tear this the way it tears the same records written
+    /// singly before their shared sync: the file ends inside some record,
+    /// and the next open truncates to the last complete one. A failed write
+    /// leaves none of its records in the index, so the caller must close
+    /// the store and reopen it (`Node.appendGroup`).
+    pub fn appendGroup(
+        self: *Store,
+        journal_id: [16]u8,
+        records: []const segment.Record,
+        buf: []u8,
+    ) !void {
+        const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        const policy = self.fsync;
+        if (policy == .every) self.fsync = .batched;
+        defer self.fsync = policy;
+        var i: usize = 0;
+        while (i < records.len) {
+            if (jd.head_records_len >= self.seal_threshold) try self.sealHead(jd);
+            const first = i;
+            var used: usize = 0;
+            while (i < records.len) : (i += 1) {
+                // The record that crosses the threshold still belongs to
+                // this segment; the one after it opens the next.
+                if (used != 0 and jd.head_records_len + used >= self.seal_threshold) break;
+                const rec = &records[i];
+                const size = segment.recordSize(&rec.slot, &rec.entry.?);
+                if (size > buf.len - used) break;
+                segment.encodeRecord(&rec.slot, &rec.entry.?, buf[used..][0..size]);
+                used += size;
+            }
+            if (used == 0) {
+                // Larger than the buffer: written straight from the payload.
+                try self.append(journal_id, &records[i].slot, &records[i].entry.?);
+                i += 1;
+                continue;
+            }
+            const head = &jd.segments.items[jd.segments.items.len - 1];
+            var offset = segment.header_len + jd.head_records_len;
+            try head.file.writePositionalAll(self.io, buf[0..used], offset);
+            if (head.digest) |*hash| hash.update(buf[0..used]);
+            jd.head_records_len += used;
+            head.records_len = jd.head_records_len;
+            if (self.streaming) continue;
+            for (records[first..i]) |*rec| {
+                try jd.index.put(rec.slot.position(), .{
+                    .segment = jd.segments.items.len - 1,
+                    .offset = offset,
+                });
+                offset += segment.recordSize(&rec.slot, &rec.entry.?);
+            }
+        }
+        if (policy == .every) try self.syncHead(journal_id);
     }
 
     /// Appends a pre-encoded record (len | crc | slot | entry) verbatim:
@@ -395,14 +473,21 @@ pub const Store = struct {
     /// the bytes written, so capturing a prefix never rescans old records.
     pub fn trackPrefix(self: *Store, id: [16]u8) !void {
         const jd = self.journals.get(id) orelse return error.UnknownJournal;
+        var largest: u64 = 0;
+        for (jd.segments.items) |seg| largest = @max(largest, segment.header_len + seg.records_len);
+        const buf = try self.allocator.alloc(u8, @intCast(@min(largest, write_buffer_max)));
+        defer self.allocator.free(buf);
         for (jd.segments.items) |*seg| {
             const size = segment.header_len + seg.records_len;
-            const bytes = try self.allocator.alloc(u8, @intCast(size));
-            defer self.allocator.free(bytes);
-            if (try seg.file.readPositionalAll(self.io, bytes, 0) != size)
-                return error.Truncated;
             var hash = Sha256.init(.{});
-            hash.update(bytes);
+            var offset: u64 = 0;
+            while (offset < size) {
+                const part = buf[0..@intCast(@min(buf.len, size - offset))];
+                if (try seg.file.readPositionalAll(self.io, part, offset) != part.len)
+                    return error.Truncated;
+                hash.update(part);
+                offset += part.len;
+            }
             seg.digest = hash;
         }
     }
@@ -1496,6 +1581,76 @@ const TestEnv = struct {
     }
 };
 
+/// The testing io with a trace of the calls durability rests on, and a
+/// limit on the bytes the disk still accepts: a write past it is cut short
+/// and the next one fails, as on a full disk. One at a time.
+pub const TestIo = struct {
+    pub const Op = struct { kind: enum { write, sync, truncate }, handle: std.Io.File.Handle };
+
+    pub var room: usize = undefined;
+    var ops: [64]Op = undefined;
+    var len: usize = undefined;
+    var vtable: std.Io.VTable = undefined;
+
+    pub fn init(bytes: usize) std.Io {
+        room = bytes;
+        len = 0;
+        vtable = tio.vtable.*;
+        vtable.fileWritePositional = write;
+        vtable.fileSync = sync;
+        vtable.fileSetLength = setLength;
+        return .{ .userdata = tio.userdata, .vtable = &vtable };
+    }
+
+    /// The calls since the last `take`.
+    pub fn take() []const Op {
+        defer len = 0;
+        return ops[0..len];
+    }
+
+    fn note(op: Op) void {
+        ops[len % ops.len] = op;
+        len += 1;
+    }
+
+    fn write(
+        ctx: ?*anyopaque,
+        file: std.Io.File,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+        offset: u64,
+    ) std.Io.File.WritePositionalError!usize {
+        note(.{ .kind = .write, .handle = file.handle });
+        if (room == 0) return error.NoSpaceLeft;
+        var total: usize = header.len;
+        for (data) |bytes| total += bytes.len;
+        const n = if (total <= room)
+            try tio.vtable.fileWritePositional(ctx, file, header, data, splat, offset)
+        else
+            try tio.vtable.fileWritePositional(
+                ctx,
+                file,
+                &.{},
+                &.{data[0][0..@min(room, data[0].len)]},
+                1,
+                offset,
+            );
+        room -= n;
+        return n;
+    }
+
+    fn sync(ctx: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+        note(.{ .kind = .sync, .handle = file.handle });
+        return tio.vtable.fileSync(ctx, file);
+    }
+
+    fn setLength(ctx: ?*anyopaque, file: std.Io.File, n: u64) std.Io.File.SetLengthError!void {
+        note(.{ .kind = .truncate, .handle = file.handle });
+        return tio.vtable.fileSetLength(ctx, file, n);
+    }
+};
+
 /// A synthetic slot chained from the previous one (only seq 1 starts the
 /// chain), so the fixtures model a real journal — the open-time generation
 /// recovery reads the first record's prev hash, and an all-zeros prev on
@@ -2353,4 +2508,120 @@ test "compact audit reads sealed payloads and stops at a head that has since rol
         archive.audit(test_alloc, tio, store.data_dir, id, parts[0], &counter),
     );
     try std.testing.expectEqual(0, counter.count);
+}
+
+fn expectSameFiles(a: std.Io.Dir, b: std.Io.Dir) !usize {
+    var count: usize = 0;
+    var it = a.iterate();
+    while (try it.next(tio)) |item| : (count += 1) {
+        const want = try a.readFileAlloc(tio, item.name, test_alloc, .unlimited);
+        defer test_alloc.free(want);
+        const got = try b.readFileAlloc(tio, item.name, test_alloc, .unlimited);
+        defer test_alloc.free(got);
+        try std.testing.expectEqualSlices(u8, want, got);
+    }
+    return count;
+}
+
+test "a group leaves the files, index and digests of single appends" {
+    const id = "0123456789abcdef".*;
+    const sizes = [_]usize{ 0, 7, 900, 1, 64, 3000, 12, 0, 400, 5, 5, 700 };
+    const payload: [3000]u8 = @splat('p');
+    var records: [sizes.len]segment.Record = undefined;
+    for (&records, sizes, 1..) |*rec, size, seq| rec.* = .{
+        .slot = testSlot(seq),
+        .entry = testEntry(seq, payload[0..size]),
+        .next_offset = 0,
+    };
+    var buf: [1 << 16]u8 = undefined;
+    // From one record per segment to all in one, and from a buffer that
+    // holds no record to one that holds the whole group.
+    for ([_]u64{ 1, 341, 800, 1500, 5000, 1 << 20 }) |threshold| {
+        for ([_]usize{ 0, 340, 347, 1000, 4000, buf.len }) |room| {
+            for ([_]bool{ false, true }) |streaming| {
+                var single_env = TestEnv.init();
+                defer single_env.deinit();
+                var group_env = TestEnv.init();
+                defer group_env.deinit();
+                const options = OpenOptions{ .seal_threshold = threshold, .fsync = .never };
+                const single = try Store.open(test_alloc, tio, try single_env.dataDir(), options);
+                defer single.deinit();
+                const group = try Store.open(test_alloc, tio, try group_env.dataDir(), options);
+                defer group.deinit();
+                for ([_]*Store{ single, group }) |st| {
+                    try st.createJournal(id, @splat(0x77));
+                    try st.trackPrefix(id);
+                    st.streaming = streaming;
+                    try st.append(id, &records[0].slot, &records[0].entry.?);
+                }
+                for (records[1..]) |*rec| try single.append(id, &rec.slot, &rec.entry.?);
+                try group.appendGroup(id, records[1..9], buf[0..room]);
+                try group.appendGroup(id, records[9..], buf[0..room]);
+
+                const a = single.journals.get(id).?;
+                const b = group.journals.get(id).?;
+                try std.testing.expectEqual(a.next_ordinal - 1, try expectSameFiles(a.dir, b.dir));
+                try std.testing.expectEqual(a.head_records_len, b.head_records_len);
+                try std.testing.expectEqualSlices(u8, &single.archive, &group.archive);
+                const want = try single.capturePrefix(id);
+                defer test_alloc.free(want);
+                const got = try group.capturePrefix(id);
+                defer test_alloc.free(got);
+                try std.testing.expectEqualDeep(want, got);
+                if (streaming) continue;
+                var read_buf: [4096]u8 = undefined;
+                for (&records) |*rec| {
+                    const found = (try group.read(id, rec.slot.position(), &read_buf)).?;
+                    try std.testing.expectEqualDeep(rec.slot, found.slot);
+                    try std.testing.expectEqualDeep(rec.entry, found.entry);
+                }
+            }
+        }
+    }
+}
+
+test "a group syncs its segment once, after its last write" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    const id = "0123456789abcdef".*;
+    const store = try Store.open(test_alloc, TestIo.init(1 << 20), try env.dataDir(), .{});
+    defer store.deinit();
+    try store.createJournal(id, @splat(0));
+    var records: [5]segment.Record = undefined;
+    for (&records, 1..) |*rec, seq| rec.* = .{
+        .slot = testSlot(seq),
+        .entry = testEntry(seq, "payload"),
+        .next_offset = 0,
+    };
+    var buf: [4096]u8 = undefined;
+    _ = TestIo.take();
+    try store.appendGroup(id, &records, &buf);
+    const file = store.journals.get(id).?.segments.items[0].file.handle;
+    try std.testing.expectEqualDeep(&[_]TestIo.Op{
+        .{ .kind = .write, .handle = file },
+        .{ .kind = .sync, .handle = file },
+    }, TestIo.take());
+    try std.testing.expectEqual(Fsync.every, store.fsync);
+}
+
+test "tracking a prefix hashes a segment larger than its read buffer" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    const id = "0123456789abcdef".*;
+    const store = try env.openStore();
+    defer store.deinit();
+    try store.createJournal(id, @splat(0));
+    const payload = try test_alloc.alloc(u8, write_buffer_max + 12345);
+    defer test_alloc.free(payload);
+    for (payload, 0..) |*byte, i| byte.* = @truncate(i *% 31 >> 3);
+    try store.append(id, &testSlot(1), &testEntry(1, payload));
+    try store.trackPrefix(id);
+    try store.append(id, &testSlot(2), &testEntry(2, "tail"));
+    const parts = try store.capturePrefix(id);
+    defer test_alloc.free(parts);
+    const seg = &store.journals.get(id).?.segments.items[0];
+    const bytes = try test_alloc.alloc(u8, segment.header_len + seg.records_len);
+    defer test_alloc.free(bytes);
+    try std.testing.expectEqual(bytes.len, try seg.file.readPositionalAll(tio, bytes, 0));
+    try std.testing.expectEqualSlices(u8, &segment.recordsHash(bytes), &parts[0].digest);
 }
