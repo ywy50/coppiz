@@ -23,6 +23,7 @@ const entry = @import("entry.zig");
 const slot = @import("slot.zig");
 const segment = @import("segment.zig");
 const chain = @import("chain.zig");
+const queue = @import("queue.zig");
 
 /// `storage.fsync` (local config): how durably an append is acknowledged.
 /// `every` fsyncs each record (the leader default; a single member is its
@@ -48,6 +49,9 @@ pub const OpenOptions = struct {
     streaming: bool = false,
     fsync: Fsync = .every,
     seal_threshold: u64 = seal_threshold_default,
+    /// The caller slots what the queue file still holds right after the
+    /// open. A hole in records that all wait there is then no loss.
+    queue_replays: bool = false,
 };
 
 /// The store's open can fail with any storage error; the ones the CLI and
@@ -217,6 +221,13 @@ const PositionIndex = struct {
             });
         }
         self.offsets.appendSliceAssumeCapacity(later.offsets.items);
+    }
+
+    /// The position put last.
+    fn newest(self: *const PositionIndex) ?slot.Position {
+        const run = self.runs.getLastOrNull() orelse return null;
+        const n = self.offsets.items.len - run.start;
+        return .{ .epoch = run.first.epoch, .seq = run.first.seq + (n - 1) };
     }
 
     /// Records indexed; one put twice counts twice.
@@ -435,6 +446,7 @@ pub const Store = struct {
     /// No file is open any more: see `detach`.
     detached: bool = false,
     journals: std.AutoHashMap([16]u8, *JournalDir),
+    queue_replays: bool = false,
     /// Tests shrink this to put a window's edge inside every record.
     window: u64 = segment_window,
 
@@ -472,6 +484,7 @@ pub const Store = struct {
             .io = io,
             .data_dir = data_dir,
             .fsync = options.fsync,
+            .queue_replays = options.queue_replays,
             .seal_threshold = options.seal_threshold,
             .lock_file = lock_file,
             .journals = std.AutoHashMap([16]u8, *JournalDir).init(allocator),
@@ -2010,7 +2023,9 @@ pub const Store = struct {
                 );
                 if (walked.good != walked.end) {
                     try self.readLater(jd.dir, later);
-                    try self.cutTornTail(a.file, walked);
+                    const last = jd.index.newest();
+                    const newest = first + opened == all.len and a.segment + 1 == all.len;
+                    try self.cutTornTail(a.file, walked, journal_id, last, newest);
                 }
                 jd.head_records_len = walked.good - segment.header_len;
                 try jd.segments.append(self.allocator, .{
@@ -2056,11 +2071,87 @@ pub const Store = struct {
         good: u64,
         end: u64,
         sealed: bool,
+        /// It ends in a seal that does not match: damage, unless the seal
+        /// was still being written.
+        bad_seal: bool = false,
     };
 
     /// Settles what a walk stopped at: damage refuses the open and a torn tail
     /// is cut off. Neither needs what came before the break again.
-    fn cutTornTail(self: *Store, file: std.Io.File, walked: Walked) !void {
+    /// Whether every record from the break on still waits in the queue.
+    ///
+    /// A group shares one sync. When the power fails before it returns, the
+    /// disk may hold any of the pages written, also some behind a hole. The
+    /// queue was synced before the first of them and is only emptied after
+    /// that sync, so it has the whole group, and none of it was acknowledged.
+    /// The records that did land say where the group began: the first one
+    /// missing must not be older, or cutting would lose it.
+    fn queueCovers(
+        self: *Store,
+        file: std.Io.File,
+        walked: Walked,
+        journal_id: [16]u8,
+        last: ?slot.Position,
+    ) !bool {
+        if (!self.queue_replays) return false;
+        var waiting = std.AutoHashMap(entry.Id, u64).init(self.allocator);
+        defer waiting.deinit();
+        if (!try self.readQueue(journal_id, &waiting) or waiting.count() == 0) return false;
+        const tail = try self.allocator.alloc(u8, @intCast(walked.end - walked.good));
+        defer self.allocator.free(tail);
+        if (try file.readPositionalAll(self.io, tail, walked.good) != tail.len)
+            return error.Truncated;
+        var began: ?slot.Position = null;
+        var off: usize = 0;
+        while (findValidRecord(tail, off)) |found| {
+            const rec = segment.decodeRecord(tail[found..]) catch unreachable;
+            const en = rec.entry orelse return false;
+            const nth = waiting.get(en.id()) orelse return false;
+            if (rec.slot.seq <= nth) return false;
+            const first = slot.Position{ .epoch = rec.slot.epoch, .seq = rec.slot.seq - nth };
+            if (began) |b| if (b.order(first) != .eq) return false;
+            began = first;
+            off = found + rec.next_offset;
+        }
+        // Nothing landed whole behind the break, so nothing says where the
+        // group began: with a seal in the way this stays damage.
+        const first = began orelse return false;
+        const next: slot.Position = if (last) |l|
+            .{ .epoch = l.epoch, .seq = l.seq + 1 }
+        else
+            .{ .epoch = 1, .seq = 1 };
+        return next.order(first) != .lt;
+    }
+
+    /// The journal's entries in the queue file, by their place in it. False
+    /// if the file is not whole.
+    fn readQueue(
+        self: *Store,
+        journal_id: [16]u8,
+        waiting: *std.AutoHashMap(entry.Id, u64),
+    ) !bool {
+        const file = self.data_dir.openFile(self.io, "unslotted.queue", .{}) catch |err|
+            return if (err == error.FileNotFound) false else err;
+        defer file.close(self.io);
+        const bytes = try self.allocator.alloc(u8, @intCast(try file.length(self.io)));
+        defer self.allocator.free(bytes);
+        if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return false;
+        var it = queue.Records.of(bytes) orelse return false;
+        while (it.next() catch return false) |en| {
+            if (!std.mem.eql(u8, &en.journal, &journal_id)) return false;
+            try waiting.put(en.id(), waiting.count());
+        }
+        return true;
+    }
+
+    fn cutTornTail(
+        self: *Store,
+        file: std.Io.File,
+        walked: Walked,
+        journal_id: [16]u8,
+        last: ?slot.Position,
+        newest: bool,
+    ) !void {
         const left = walked.end - walked.good;
         // Whether the break is a torn tail (truncate) or mid-file
         // corruption (refuse, named by position, G3) is decided by what
@@ -2072,7 +2163,10 @@ pub const Store = struct {
             defer self.allocator.free(tail);
             if (try file.readPositionalAll(self.io, tail, walked.good) != tail.len)
                 return error.Truncated;
-            if (findValidRecordAfter(tail, 0)) return error.Corrupt;
+            if (walked.bad_seal or findValidRecordAfter(tail, 0)) {
+                if (newest and try self.queueCovers(file, walked, journal_id, last)) break;
+                return error.Corrupt;
+            }
             if (size == left) break;
         }
         // A torn tail: truncate at the last good record.
@@ -2160,9 +2254,10 @@ pub const Store = struct {
                     .end = len,
                 };
                 try w.fill(0, segment.record_prefix_len);
-                if (w.need() != len - off) return error.Corrupt;
+                const bad = Walked{ .good = off, .end = len, .sealed = false, .bad_seal = true };
+                if (w.need() != len - off) return bad;
                 try w.fill(0, w.need());
-                const rec = segment.decodeRecord(w.rest()) catch return error.Corrupt;
+                const rec = segment.decodeRecord(w.rest()) catch return bad;
                 try index.put(rec.slot.position(), .{ .segment = n, .offset = off });
                 off = len;
             }
@@ -2284,6 +2379,10 @@ pub const Store = struct {
 /// truncating away good records, PRD 0001 G3). Byte-wise because a torn
 /// write can start at any byte; bounded by the record region size.
 fn findValidRecordAfter(records: []const u8, from: usize) bool {
+    return findValidRecord(records, from) != null;
+}
+
+fn findValidRecord(records: []const u8, from: usize) ?usize {
     // Any record that decodes cleanly at or after the break is a record the
     // writer completed, so the break is corruption, not a crash's partial
     // tail. (A torn write is a partial record at the file's very end:
@@ -2294,14 +2393,14 @@ fn findValidRecordAfter(records: []const u8, from: usize) bool {
         // Asking first keeps a payload that looks like many long records
         // from costing a CRC over each of them.
         const rest = records[off..];
-        if (rest.len < segment.slotOnlyRecordSize()) return false;
+        if (rest.len < segment.slotOnlyRecordSize()) return null;
         const entry_at = rest[segment.slotOnlyRecordSize()..];
         if (std.mem.readInt(u32, rest[0..4], .little) != slot.encoded_len and
             !std.mem.startsWith(u8, entry_at, &entry.magic)) continue;
         _ = segment.decodeRecord(rest) catch continue;
-        return true;
+        return off;
     }
-    return false;
+    return null;
 }
 
 fn extendArchive(previous: [32]u8, hash: [32]u8, size: u64) [32]u8 {
@@ -3565,6 +3664,12 @@ const Files = struct {
         self.list.deinit(test_alloc);
     }
 
+    /// These tests make the states a crash leaves themselves, so nothing
+    /// has to reach the disk. There are thousands of opens.
+    fn open(env: *TestEnv) !*Store {
+        return Store.open(test_alloc, tio, try env.dataDir(), .{ .fsync = .never });
+    }
+
     fn clear(env: *TestEnv, journal_id: [16]u8) !void {
         var path: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&path, "data/{x}", .{journal_id});
@@ -3594,7 +3699,7 @@ const Files = struct {
     /// what the first open tidied up must not change the second.
     fn expect(env: *TestEnv, journal_id: [16]u8, last: u64) !void {
         for (0..2) |_| {
-            const store = try env.openStore();
+            const store = try open(env);
             defer store.deinit();
             var next: u64 = 1;
             try store.scan(journal_id, &next, struct {
@@ -3622,7 +3727,10 @@ test "a crash while the old files are deleted never loses the rewritten journal"
     var cut: Files = undefined;
     {
         const dir = try env.dataDir();
-        const store = try Store.open(test_alloc, tio, dir, .{ .seal_threshold = 200 });
+        const store = try Store.open(test_alloc, tio, dir, .{
+            .seal_threshold = 200,
+            .fsync = .never,
+        });
         defer store.deinit();
         try store.createJournal(id, @splat(0));
         try appendN(store, id, 5);
@@ -3658,7 +3766,7 @@ test "a crash while the old files are deleted never loses the rewritten journal"
         try Files.clear(&env, id);
         for (grown.list.items[0..left]) |f| try Files.put(&env, id, f, f.bytes.len);
         for (cut.list.items) |f| try Files.put(&env, id, f, f.bytes.len);
-        const store = try env.openStore();
+        const store = try Files.open(&env);
         defer store.deinit();
         var last: u64 = 0;
         try store.scan(id, &last, struct {
@@ -3685,7 +3793,7 @@ test "a crash at any byte of a rewrite keeps every record of the old files" {
                 test_alloc,
                 tio,
                 try env.dataDir(),
-                .{ .seal_threshold = threshold },
+                .{ .seal_threshold = threshold, .fsync = .never },
             );
             defer store.deinit();
             try store.createJournal(id, @splat(0));
@@ -3723,7 +3831,10 @@ test "a rewrite that fails leaves nothing behind that a later open could read tw
             {
                 const io = TestIo.init(1 << 30);
                 const dir = try env.dataDir();
-                const store = try Store.open(test_alloc, io, dir, .{ .seal_threshold = 200 });
+                const store = try Store.open(test_alloc, io, dir, .{
+                    .seal_threshold = 200,
+                    .fsync = .never,
+                });
                 defer store.deinit();
                 try store.createJournal(id, @splat(0));
                 try appendN(store, id, 5);
@@ -3756,7 +3867,10 @@ test "an open that is refused deletes nothing" {
     var new: Files = undefined;
     {
         const dir = try env.dataDir();
-        const store = try Store.open(test_alloc, tio, dir, .{ .seal_threshold = 200 });
+        const store = try Store.open(test_alloc, tio, dir, .{
+            .seal_threshold = 200,
+            .fsync = .never,
+        });
         defer store.deinit();
         try store.createJournal(id, @splat(0));
         try appendN(store, id, 5);
@@ -3771,7 +3885,7 @@ test "an open that is refused deletes nothing" {
     for (old.list.items[1..]) |f| try Files.put(&env, id, f, f.bytes.len);
     new.list.items[1].bytes[segment.header_len + 40] ^= 1;
     for (new.list.items) |f| try Files.put(&env, id, f, f.bytes.len);
-    try std.testing.expectError(error.Corrupt, env.openStore());
+    try std.testing.expectError(error.Corrupt, Files.open(&env));
     new.list.items[1].bytes[segment.header_len + 40] ^= 1;
     try Files.put(&env, id, new.list.items[1], new.list.items[1].bytes.len);
     try Files.expect(&env, id, 5);
@@ -4030,7 +4144,7 @@ test "one pass over a segment decides like several did, wherever it is damaged" 
                 &w,
             )) |walked| blk: {
                 if (walked.good != walked.end)
-                    store.cutTornTail(file, walked) catch |err| break :blk err;
+                    store.cutTornTail(file, walked, id, null, false) catch |err| break :blk err;
                 break :blk walked;
             } else |err| err;
             const left = try file.length(tio);
