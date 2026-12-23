@@ -86,6 +86,98 @@ const IndexEntry = struct {
     offset: u64,
 };
 
+/// Position -> `IndexEntry` in four bytes per record. A chain numbers its
+/// slots one by one within an epoch, so consecutive records of one segment
+/// share a run: its first position, and each record's distance from the
+/// run's first byte. Positions may still arrive in any order (the store
+/// indexes what is on disk, the fold judges it), and the latest `put` of a
+/// position wins, as in a map.
+const PositionIndex = struct {
+    const Run = struct { first: slot.Position, at: IndexEntry, start: usize };
+    const Mark = struct { runs: usize, offsets: usize, ordered: bool };
+
+    allocator: std.mem.Allocator,
+    runs: std.ArrayListUnmanaged(Run) = .empty,
+    /// Every run's distances, back to back; a run ends where the next starts.
+    offsets: std.ArrayListUnmanaged(u32) = .empty,
+    /// Every put so far went past the one before it.
+    ordered: bool = true,
+
+    fn init(allocator: std.mem.Allocator) PositionIndex {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *PositionIndex) void {
+        self.runs.deinit(self.allocator);
+        self.offsets.deinit(self.allocator);
+    }
+
+    fn put(self: *PositionIndex, position: slot.Position, at: IndexEntry) !void {
+        try self.offsets.ensureUnusedCapacity(self.allocator, 1);
+        var ordered = self.ordered;
+        if (self.runs.getLastOrNull()) |run| {
+            const n = self.offsets.items.len - run.start;
+            if (position.epoch == run.first.epoch and position.seq >= run.first.seq and
+                position.seq - run.first.seq == n and at.segment == run.at.segment and
+                at.offset >= run.at.offset and
+                at.offset - run.at.offset <= std.math.maxInt(u32))
+            {
+                self.offsets.appendAssumeCapacity(@intCast(at.offset - run.at.offset));
+                return;
+            }
+            const last = slot.Position{ .epoch = run.first.epoch, .seq = run.first.seq + (n - 1) };
+            ordered = ordered and last.order(position) == .lt;
+        }
+        try self.runs.append(self.allocator, .{
+            .first = position,
+            .at = at,
+            .start = self.offsets.items.len,
+        });
+        self.offsets.appendAssumeCapacity(0);
+        self.ordered = ordered;
+    }
+
+    fn get(self: *const PositionIndex, position: slot.Position) ?IndexEntry {
+        const runs = self.runs.items;
+        // In order, only the last run starting at or before the position can
+        // hold it. Out of order, the latest run that does is the latest put.
+        var i = if (self.ordered) std.sort.upperBound(Run, runs, position, struct {
+            fn order(target: slot.Position, run: Run) std.math.Order {
+                return target.order(run.first);
+            }
+        }.order) else runs.len;
+        const stop = if (self.ordered) i -| 1 else 0;
+        while (i > stop) {
+            i -= 1;
+            const run = runs[i];
+            if (position.epoch != run.first.epoch or position.seq < run.first.seq) continue;
+            const end = if (i + 1 < runs.len) runs[i + 1].start else self.offsets.items.len;
+            if (position.seq - run.first.seq >= end - run.start) continue;
+            const n: usize = @intCast(position.seq - run.first.seq);
+            return .{
+                .segment = run.at.segment,
+                .offset = run.at.offset + self.offsets.items[run.start + n],
+            };
+        }
+        return null;
+    }
+
+    fn mark(self: *const PositionIndex) Mark {
+        return .{
+            .runs = self.runs.items.len,
+            .offsets = self.offsets.items.len,
+            .ordered = self.ordered,
+        };
+    }
+
+    /// Forgets every put since `mark`.
+    fn rewind(self: *PositionIndex, to: Mark) void {
+        self.runs.shrinkRetainingCapacity(to.runs);
+        self.offsets.shrinkRetainingCapacity(to.offsets);
+        self.ordered = to.ordered;
+    }
+};
+
 /// One open journal: its segments in order (last = head), the
 /// position -> (segment, offset) index, and the next unused segment
 /// ordinal. Ordinals are monotone — a new segment always gets a number
@@ -95,7 +187,7 @@ const IndexEntry = struct {
 const JournalDir = struct {
     dir: std.Io.Dir,
     segments: std.ArrayListUnmanaged(Segment),
-    index: std.AutoHashMap(slot.Position, IndexEntry),
+    index: PositionIndex,
     head_records_len: u64,
     next_ordinal: u64,
 };
@@ -251,7 +343,7 @@ pub const Store = struct {
         jd.* = .{
             .dir = sub,
             .segments = .empty,
-            .index = std.AutoHashMap(slot.Position, IndexEntry).init(self.allocator),
+            .index = .init(self.allocator),
             .head_records_len = 0,
             .next_ordinal = 2,
         };
@@ -789,7 +881,7 @@ pub const Store = struct {
         // is still open (OQ 62), so this is defensive hardening, not a
         // claimed fix.
         jd.index.deinit();
-        jd.index = std.AutoHashMap(slot.Position, IndexEntry).init(self.allocator);
+        jd.index = .init(self.allocator);
         for (jd.segments.items, 0..) |seg, seg_idx| {
             const records = try self.readRecordRegion(&seg, 0, seg.records_len);
             defer self.allocator.free(records);
@@ -931,7 +1023,7 @@ pub const Store = struct {
         jd.* = .{
             .dir = dir,
             .segments = .empty,
-            .index = std.AutoHashMap(slot.Position, IndexEntry).init(self.allocator),
+            .index = .init(self.allocator),
             .head_records_len = 0,
             .next_ordinal = count + 1,
         };
@@ -1026,7 +1118,7 @@ pub const Store = struct {
         jd.* = .{
             .dir = sub,
             .segments = .empty,
-            .index = std.AutoHashMap(slot.Position, IndexEntry).init(self.allocator),
+            .index = .init(self.allocator),
             .head_records_len = 0,
             .next_ordinal = 0,
         };
