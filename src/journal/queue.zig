@@ -17,7 +17,6 @@
 
 const std = @import("std");
 const entry = @import("entry.zig");
-const segment = @import("segment.zig");
 const store = @import("store.zig");
 
 pub const magic: [4]u8 = "CPPQ".*;
@@ -186,19 +185,17 @@ pub const Queue = struct {
         return self.file.sync(self.io);
     }
 
-    /// Writes a group of entries or whole records, encoding through the
-    /// caller's buffer. The caller must `sync` before it slots any of them:
+    /// Writes a group, encoding through the caller's buffer. The caller must `sync` before it slots any of them:
     /// a crash until then leaves a prefix of the group and a torn tail,
     /// however many writes the buffer made of it.
-    pub fn stage(self: *Queue, group: anytype, buf: []u8) !void {
+    pub fn stage(self: *Queue, entries: []const entry.Entry, buf: []u8) !void {
         if (self.queued_bytes != 0) return error.PendingEntries;
         var total: usize = 0;
-        for (group) |*item| total = try std.math.add(usize, total, recordSize(entryOf(item)));
+        for (entries) |*en| total = try std.math.add(usize, total, recordSize(en));
         if (total > self.max_bytes) return error.QueueFull;
         var offset: u64 = header_len;
         var used: usize = 0;
-        for (group) |*item| {
-            const en = entryOf(item);
+        for (entries) |*en| {
             const size = recordSize(en);
             const direct = size > buf.len or size >= store.write_direct_min;
             if (direct or size > buf.len - used) {
@@ -336,10 +333,6 @@ fn writeHeader(buf: *[header_len]u8) void {
 
 fn recordSize(en: *const entry.Entry) usize {
     return record_prefix_len + entry.header_len + en.payload.len;
-}
-
-fn entryOf(item: anytype) *const entry.Entry {
-    return if (@TypeOf(item.*) == segment.Record) &item.entry.? else item;
 }
 
 /// Encodes a record up to its payload; the CRC covers the payload too.

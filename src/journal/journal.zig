@@ -414,20 +414,21 @@ pub const Node = struct {
         if (!fold.settings.getBool(schema.keyIndex("journal.allow_append").?))
             return error.JournalFrozen;
         const limit = fold.settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
-        const records = try self.allocator.alloc(segment.Record, ids.len);
-        defer self.allocator.free(records);
+        const entries = try self.allocator.alloc(entry.Entry, ids.len);
+        defer self.allocator.free(entries);
         const first = self.nextAuthorSeq(fold);
-        var bytes: usize = 0;
-        for (payloads, records, 0..) |payload, *rec, i| {
+        for (payloads, entries, 0..) |payload, *en, i| {
             if (payload.len > limit) return error.TooLarge;
-            rec.next_offset = 0;
-            rec.entry = try self.signData(jid, payload, 0, try std.math.add(u64, first, i));
-            bytes = try std.math.add(usize, bytes, segment.record_head_len + payload.len);
+            en.* = try self.signData(jid, payload, 0, try std.math.add(u64, first, i));
         }
+        const records = try self.allocator.alloc(@import("segment.zig").Record, ids.len);
+        defer self.allocator.free(records);
         // One buffer serves both files in turn.
+        var bytes: usize = 0;
+        for (payloads) |payload| bytes +|= segment.record_head_len + payload.len;
         const buf = try self.allocator.alloc(u8, @min(bytes, store.write_buffer_max));
         defer self.allocator.free(buf);
-        try self.queue.stage(records, buf);
+        try self.queue.stage(entries, buf);
         // The queue holds no slots, so a large group signs them while the
         // disk works. Neither the fold nor the segment sees any of it until
         // the sync has returned.
@@ -437,13 +438,13 @@ pub const Node = struct {
             .{ .any_future = null, .result = self.queue.sync() };
         defer staged.await(self.io) catch {};
         var cursor = SlotCursor.from(fold);
-        for (ids, records) |*result, *rec| {
-            const en = &rec.entry.?;
-            rec.slot = try self.slotAfter(cursor, en);
+        for (entries, ids, records) |*en, *result, *rec| {
+            const sl = try self.slotAfter(cursor, en);
+            rec.* = .{ .slot = sl, .entry = en.*, .next_offset = 0 };
             cursor = .{
-                .head = rec.slot.position(),
-                .last_slot_ts_ms = rec.slot.slot_ts_ms,
-                .head_slot_hash = slot.slotHash(&rec.slot),
+                .head = sl.position(),
+                .last_slot_ts_ms = sl.slot_ts_ms,
+                .head_slot_hash = slot.slotHash(&sl),
             };
             result.* = en.id();
         }
