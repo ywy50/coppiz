@@ -1424,41 +1424,57 @@ const Grain = struct {
     const awaited = 2;
 
     state: std.atomic.Value(u32),
-    /// Whole records still to decode; empty when `records` was given.
+    /// Whole records to decode; empty when `given` holds them instead.
     bytes: []const u8,
-    records: []const segment.Record,
-    /// Why the record after `records` does not decode.
+    given: []const segment.Record,
+    /// Records that decode, and why the one after them does not.
+    count: usize,
     err: ?segment.RecordError,
-    decoded: [len]segment.Record,
     facts: [len]Facts,
 
     /// Reads only the grain and the cluster's epoch and members, which do
     /// not change while a data journal folds.
     fn check(self: *Grain, cluster: *const FoldState) void {
-        var rest = self.bytes;
-        if (rest.len != 0) {
+        var decoded: [len]segment.Record = undefined;
+        var records = self.given;
+        if (self.bytes.len != 0) {
             var n: usize = 0;
+            var rest = self.bytes;
             while (rest.len != 0) : (n += 1) {
-                self.decoded[n] = segment.decodeRecord(rest) catch |err| {
+                decoded[n] = segment.decodeRecord(rest) catch |err| {
                     self.err = err;
                     break;
                 };
-                rest = rest[self.decoded[n].next_offset..];
+                rest = rest[decoded[n].next_offset..];
             }
-            self.records = self.decoded[0..n];
+            records = decoded[0..n];
         }
+        self.count = records.len;
+        if (records.len == 0) return;
         var ok: [len]bool = @splat(false);
         // Without an epoch every record is skipped or refused unchecked.
-        if (cluster.epoch != null)
-            FoldState.verifyRange(cluster, self.records, ok[0..self.records.len]);
-        for (self.records, self.facts[0..self.records.len], ok[0..self.records.len]) |
-            *rec,
-            *facts,
-            valid,
-        | facts.* = .{
-            .verified = valid,
-            .entry_hash = if (rec.entry) |*en| entry.entryHash(en) else undefined,
-            .slot_hash = slot.slotHash(&rec.slot),
+        if (cluster.epoch != null) FoldState.verifyRange(cluster, records, ok[0..records.len]);
+        for (records, self.facts[0..records.len], ok[0..records.len]) |*rec, *facts, valid| {
+            facts.* = .{
+                .verified = valid,
+                .entry_hash = if (rec.entry) |*en| entry.entryHash(en) else undefined,
+                .slot_hash = slot.slotHash(&rec.slot),
+            };
+        }
+    }
+
+    /// The record at the start of `bytes`, once `check` has decoded it. This
+    /// costs the fold less than keeping every decoded record in the ring.
+    fn reread(bytes: []const u8) segment.Record {
+        const size = Replay.recordLen(bytes).?;
+        const body = bytes[segment.record_prefix_len..size];
+        return .{
+            .slot = slot.decode(body[0..slot.encoded_len]),
+            .entry = if (body.len == slot.encoded_len)
+                null
+            else
+                entry.decode(body[slot.encoded_len..]) catch unreachable,
+            .next_offset = size,
         };
     }
 };
@@ -1488,7 +1504,7 @@ pub const Workers = struct {
     grain: usize = Grain.len,
     /// Grains in flight, a power of two: enough that a thread always finds
     /// the next one while the caller folds.
-    depth: usize = 16,
+    depth: usize = 32,
     cpus: usize = 0,
     wanted: usize = 0,
     started: usize = 0,
@@ -1504,14 +1520,15 @@ pub const Workers = struct {
     /// At least the threads that sleep and have not been woken: a thread
     /// counts itself first, and whoever wakes it takes it off again.
     sleeping: std.atomic.Value(u32) = .init(0),
+    /// Threads end once every grain is taken.
     stop: std.atomic.Value(bool) = .init(false),
 
     pub fn deinit(self: *Workers) void {
         if (self.started != 0) {
-            self.stop.store(true, .monotonic);
-            // Changing the futex word is what stops a thread that is about
-            // to sleep from missing the wake.
-            _ = self.published.fetchAdd(1, .release);
+            self.stop.store(true, .release);
+            // An empty grain changes the futex word, or a thread that is
+            // about to sleep would miss the wake.
+            self.push(&.{}, &.{});
             futex.futexWake(u32, &self.published.raw, std.math.maxInt(u32));
             for (self.threads[0..self.started]) |thread| thread.join();
         }
@@ -1559,12 +1576,25 @@ pub const Workers = struct {
 
     fn run(self: *Workers) void {
         while (true) {
+            // In this order: a thread that sees `stop` also sees the last grain.
+            const stop = self.stop.load(.acquire);
             const seen = self.published.load(.acquire);
-            if (self.stop.load(.monotonic)) return;
             if (self.checkOne(seen)) continue;
+            if (stop) return;
             _ = self.sleeping.fetchAdd(1, .seq_cst);
             futex.futexWaitUncancelable(u32, &self.published.raw, seen);
         }
+    }
+
+    /// Hands over a grain. Its place in the ring is free.
+    fn push(self: *Workers, bytes: []const u8, records: []const segment.Record) void {
+        const next = self.published.raw;
+        const grain = self.at(next);
+        grain.state = .init(Grain.pending);
+        grain.bytes = bytes;
+        grain.given = records;
+        grain.err = null;
+        self.published.store(next +% 1, .seq_cst);
     }
 
     /// Wakes a sleeping thread per grain that nobody has taken yet. Called
@@ -1698,20 +1728,17 @@ pub const Replay = struct {
         while (before(self.workers.folded, mark)) try self.foldNext();
     }
 
+    /// Folds the rest. Threads that serve only this replay end when they
+    /// find nothing more, instead of going to sleep first.
     pub fn finish(self: *Replay) !void {
+        if (self.fold.workers == null) self.workers.stop.store(true, .release);
         try self.foldThrough(self.fed());
     }
 
     fn publish(self: *Replay, bytes: []const u8, records: []const segment.Record) !void {
         const w = self.workers;
-        const next = w.published.raw;
-        while (next -% w.folded == w.ring.len) try self.foldNext();
-        const grain = w.at(next);
-        grain.state = .init(Grain.pending);
-        grain.bytes = bytes;
-        grain.records = records;
-        grain.err = null;
-        w.published.store(next +% 1, .seq_cst);
+        while (w.published.raw -% w.folded == w.ring.len) try self.foldNext();
+        w.push(bytes, records);
     }
 
     fn foldNext(self: *Replay) !void {
@@ -1722,11 +1749,14 @@ pub const Replay = struct {
         w.rouse();
         const grain = w.at(w.folded);
         w.wait(grain);
-        for (grain.records, grain.facts[0..grain.records.len]) |*rec, *facts| {
+        var rest = grain.bytes;
+        for (grain.facts[0..grain.count], 0..) |*facts, i| {
+            const rec = if (rest.len == 0) grain.given[i] else Grain.reread(rest);
             if (self.until) |until| {
                 if (rec.slot.position().order(until) == .gt) return error.ScanPastPosition;
             }
-            try self.fold.applyRecord(self.cluster, rec, facts, self.mode);
+            try self.fold.applyRecord(self.cluster, &rec, facts, self.mode);
+            if (rest.len != 0) rest = rest[rec.next_offset..];
         }
         if (grain.err) |err| return err;
         w.folded +%= 1;

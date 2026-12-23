@@ -886,8 +886,8 @@ pub const Node = struct {
         self.control.journal_id = cid;
 
         try self.foldControl();
-        // One set of threads serves every journal, and is gone before the
-        // node is handed to anyone.
+        // One set of threads serves all data journals if there are several,
+        // and is gone before the node is handed to anyone.
         var workers: chain.Workers = .{ .allocator = self.allocator };
         defer workers.deinit();
         for (ids) |journal_id| {
@@ -902,7 +902,7 @@ pub const Node = struct {
             // own errdefer cannot reach because this one is not in the map
             // yet (bug 2026-08-31-journal-state-fold-leaks-before-the-put).
             errdefer js.fold.deinit();
-            js.fold.workers = &workers;
+            if (ids.len > 2) js.fold.workers = &workers;
             try self.store.replayData(&js.fold, &self.control);
             js.fold.workers = null;
             try self.journals.put(journal_id, js);
