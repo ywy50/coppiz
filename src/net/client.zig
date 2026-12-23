@@ -93,7 +93,7 @@ pub const Client = struct {
         genesis_hash: [32]u8,
         my_address: []const u8,
     ) !Client {
-        var tcp = transport.TcpTransport{ .allocator = allocator };
+        var tcp = transport.TcpTransport{ .allocator = allocator, .send_at_once = false };
         return connectTransport(
             allocator,
             io,

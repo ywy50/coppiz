@@ -367,6 +367,10 @@ pub const TcpListener = struct {
 /// Dial-side TCP: `connect` parses host:port and dials.
 pub const TcpTransport = struct {
     allocator: std.mem.Allocator,
+    /// Off for a caller that always waits for the answer before it sends
+    /// again: no frame of its is ever held back, so the option is a system
+    /// call for nothing. See `sendAtOnce`.
+    send_at_once: bool = true,
 
     fn connectFn(
         ctx: *anyopaque,
@@ -375,13 +379,12 @@ pub const TcpTransport = struct {
         address: []const u8,
     ) !Conn {
         const self: *const TcpTransport = @ptrCast(@alignCast(ctx));
-        _ = self;
         const addr = try net.IpAddress.parseLiteral(address);
         const stream = try addr.connect(io, .{ .mode = .stream });
         // A failed TcpConn allocation must not leak the OS socket (bug
         // 2026-08-29-tcp-conn-fd-leak-on-oom).
         errdefer stream.close(io);
-        sendAtOnce(stream.socket);
+        if (self.send_at_once) sendAtOnce(stream.socket);
         const conn = try allocator.create(TcpConn);
         errdefer allocator.destroy(conn);
         conn.* = .{ .allocator = allocator, .stream = stream };
@@ -529,7 +532,7 @@ pub const Direction = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.closed) return;
-        const copy = try self.allocator.alloc(u8, header.len + body.len);
+        const copy = try framing.allocUnfilled(self.allocator, header.len + body.len);
         errdefer self.allocator.free(copy);
         @memcpy(copy[0..header.len], header);
         @memcpy(copy[header.len..], body);
@@ -646,7 +649,7 @@ pub const PipeConn = struct {
         }
         const len = std.mem.readInt(u32, &header, .little);
         if (len > framing.max_body_bytes) return error.OversizedFrame;
-        const body = try allocator.alloc(u8, len);
+        const body = try framing.allocUnfilled(allocator, len);
         var got: usize = 0;
         while (got < len) {
             const more = self.in.readInto(io, body[got..]) catch {
