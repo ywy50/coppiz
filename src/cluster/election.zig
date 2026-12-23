@@ -103,11 +103,21 @@ pub fn Election(comptime Id: type) type {
         /// entry has to belong to exactly one of them - see
         /// `authorityIndex`.
         pub fn authorityNamesAnId(authority: []const u8) bool {
-            if (authority.len != Self.hex_len) return false;
-            for (authority) |c| {
-                if (hexNibble(c) == null) return false;
+            return Self.parseId(authority) != null;
+        }
+
+        /// The id an entry in the id form spells, null for any other entry.
+        fn parseId(authority: []const u8) ?Id {
+            if (authority.len != Self.hex_len) return null;
+            var id: Id = undefined;
+            var seen: u8 = 0;
+            for (&id, 0..) |*byte, i| {
+                const hi = nibbles[authority[i * 2]];
+                const lo = nibbles[authority[i * 2 + 1]];
+                seen |= hi | lo;
+                byte.* = hi << 4 | lo;
             }
-            return true;
+            return if (seen > 0xf) null else id;
         }
 
         /// The index of `member` in the authority list; null when the member
@@ -209,12 +219,10 @@ pub fn Election(comptime Id: type) type {
             const freshest = !configured and std.mem.eql(u8, inputs.tiebreak, "freshest");
             var best: ?usize = null;
             for (inputs.authorities) |authority| {
-                var id: Id = undefined;
-                const names_an_id = authority.len == Self.hex_len and
-                    if (std.fmt.hexToBytes(&id, authority)) |_| true else |_| false;
+                const named_id = Self.parseId(authority);
                 for (members, 0..) |*m, i| {
                     if (m.state != .member) continue;
-                    const named = if (names_an_id)
+                    const named = if (named_id) |id|
                         @reduce(.And, @as(IdVec, id) == @as(IdVec, m.id))
                     else
                         authority.len == m.address.len and std.mem.eql(u8, authority, m.address);
@@ -259,6 +267,13 @@ fn hexNibble(c: u8) ?u8 {
         else => null,
     };
 }
+
+/// `hexNibble` of every byte, 0xff for one that is no hex digit.
+const nibbles: [256]u8 = blk: {
+    var table: [256]u8 = undefined;
+    for (&table, 0..) |*nibble, c| nibble.* = hexNibble(c) orelse 0xff;
+    break :blk table;
+};
 
 /// Whether `text` is the hex of `id` (either letter case). Takes the id as a
 /// slice so one implementation serves every id width.
@@ -642,9 +657,15 @@ test "(PRD 0006 G3) the same election functions rank groups as they rank members
 /// cluster.
 fn Reference(comptime Elect: type, comptime Id: type) type {
     return struct {
+        fn spellsAnId(authority: []const u8) bool {
+            if (authority.len != Elect.hex_len) return false;
+            for (authority) |c| if (hexNibble(c) == null) return false;
+            return true;
+        }
+
         fn authorityIndex(authorities: []const []const u8, member: Elect.View) ?usize {
             for (authorities, 0..) |authority, i| {
-                if (Elect.authorityNamesAnId(authority)) {
+                if (spellsAnId(authority)) {
                     if (isHexId(authority, &member.id)) return i;
                     continue;
                 }
@@ -726,6 +747,15 @@ fn electionMatchesReference(comptime Id: type, seed: u64, rounds: usize) !void {
     }
     names[25..].* = .{ "", "node-a:1", "node-b:1" };
     const modes = [_][]const u8{ "seniority", "configured", "combined", "configured", "other" };
+    // Half of all names are one of the three plain ones, so that one entry
+    // often names several members and the order between those decides.
+    const draw = struct {
+        fn name(random: std.Random, pool: []const []const u8) []const u8 {
+            const from = if (random.boolean()) pool[25..] else pool;
+            return from[random.uintLessThan(usize, from.len)];
+        }
+    }.name;
+    var tied: usize = 0;
 
     for (0..rounds) |_| {
         var views: [7]Elect.View = undefined;
@@ -733,13 +763,13 @@ fn electionMatchesReference(comptime Id: type, seed: u64, rounds: usize) !void {
         for (views[0..n]) |*v| v.* = .{
             .id = ids[r.uintLessThan(usize, ids.len)],
             .seniority = .{ .epoch = r.uintLessThan(u64, 2), .seq = r.uintLessThan(u64, 3) },
-            .address = names[r.uintLessThan(usize, names.len)],
-            .state = if (r.uintLessThan(u8, 4) == 0) .lost else r.enumValue(State),
+            .address = draw(r, &names),
+            .state = if (r.uintLessThan(u8, 3) == 0) r.enumValue(State) else .member,
             .last_ack = .{ .epoch = r.uintLessThan(u64, 2), .seq = r.uintLessThan(u64, 3) },
         };
         var list: [6][]const u8 = undefined;
         const len = r.uintAtMost(usize, list.len);
-        for (list[0..len]) |*name| name.* = names[r.uintLessThan(usize, names.len)];
+        for (list[0..len]) |*name| name.* = draw(r, &names);
         const inputs = Inputs{
             .mode = modes[r.uintLessThan(usize, modes.len)],
             .authorities = list[0..len],
@@ -750,6 +780,21 @@ fn electionMatchesReference(comptime Id: type, seed: u64, rounds: usize) !void {
             Ref.leader(inputs, views[0..n]),
             Elect.leader(inputs, views[0..n]),
         );
+        // Would the freshest tiebreak have changed a `configured` answer?
+        if (std.mem.eql(u8, inputs.mode, "configured")) {
+            var other = inputs;
+            other.mode = "combined";
+            other.fallback = "stall";
+            for (list[0..len], 0..) |_, i| {
+                other.authorities = list[i..][0..1];
+                other.tiebreak = "seniority";
+                const senior = Ref.leader(other, views[0..n]) orelse continue;
+                other.tiebreak = "freshest";
+                const freshest = Ref.leader(other, views[0..n]).?;
+                tied += @intFromBool(!std.mem.eql(u8, &senior, &freshest));
+                break;
+            }
+        }
         for (views[0..n]) |a| {
             try std.testing.expectEqual(
                 Ref.authorityIndex(inputs.authorities, a),
@@ -761,6 +806,25 @@ fn electionMatchesReference(comptime Id: type, seed: u64, rounds: usize) !void {
             );
         }
     }
+    try std.testing.expect(tied > rounds / 200);
+}
+
+test "an id is read from exactly the digits hexNibble takes" {
+    const half = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+    const id: [16]u8 = half ++ half;
+    const hex = "0123456789abcdef0123456789ABCDEF";
+    try std.testing.expectEqual(@as(?[16]u8, id), Member.parseId(hex));
+    // Every byte value at every position, against the digit-by-digit rule.
+    for (0..hex.len) |at| for (0..256) |c| {
+        var text = hex.*;
+        text[at] = @intCast(c);
+        const got = Member.parseId(&text);
+        try std.testing.expectEqual(hexNibble(@intCast(c)) != null, got != null);
+        if (got) |read| try std.testing.expect(isHexId(&text, &read));
+    };
+    try std.testing.expect(Member.parseId(hex[1..]) == null);
+    try std.testing.expect(Member.parseId(hex ++ "0") == null);
+    try std.testing.expect(Member.parseId("") == null);
 }
 
 test "the election answers exactly as the per-member reference does" {
