@@ -45,6 +45,10 @@ signatures and payload hash are valid".
   ([PRD 0005](../prds/0005-embedding-the-library-as-the-product.md), goal 5).
 - A cluster's journals are still checked by one thread. Lifting that is one
   condition in `Workers.prepare`, and needs its own measurement.
+- The node loop uses the same split without threads: records that arrive together
+  have their signatures checked in one batch (`FoldState.verifyAhead`) and are then
+  folded one by one. A record the batch does not accept is checked again at its
+  turn.
 
 ## References
 

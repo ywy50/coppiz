@@ -31,13 +31,17 @@ record off the file. Both leave the records that stay where they were synced.
 - Taking an entry out of the middle of the queue costs one sync. That happens
   in a cluster while several entries wait for their slots. With one entry in
   flight, and on a single member, nothing changes.
-- A burst that drains a long queue in order now also pays one sync per
-  confirmed entry, on top of the rewrite that
-  [RFC 0004](../rfcs/0004-queue-drain-shape.md) is about.
+- A cluster member drops confirmed entries once per group of events, not once per
+  entry (`Queue.exchange`), so a burst pays one rewrite and one sync per group. A
+  drain with one confirmation at a time still pays both each time
+  ([RFC 0004](../rfcs/0004-queue-drain-shape.md)).
+- The same way takes new entries in: three or more waiting writes go into a new
+  file that also holds the old entries. It is synced, renamed, and the directory
+  is synced before any of them is slotted or forwarded.
 - The rule for later changes: a file that replaces another one is synced before
   it takes the name, whatever the reason for the replacement.
 
 ## References
 
-- Code: `remove` in `src/journal/queue.zig`
+- Code: `remove` and `exchange` in `src/journal/queue.zig`
 - Report: [the queue's `remove` renames before its bytes are durable](../reports/bugs/2026-08-31-queue-remove-publishes-before-durability.md)

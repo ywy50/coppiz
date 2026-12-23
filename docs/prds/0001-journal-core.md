@@ -333,7 +333,7 @@ one of a single append, once per group, and it decides what a crash leaves:
 | while the queue is written or synced | the start of the group, journal untouched | cuts a torn queue record, slots the entries before it |
 | after the queue sync | the whole group in the queue | slots all of it |
 | while the segment is written | the queue, and a segment that ends inside a record | cuts the segment there, takes the rest from the queue |
-| power loss before the segment sync | the queue, and a segment that may have holes with valid records behind them | cuts at the first hole if everything from there on waits in the queue, takes the rest from it |
+| power loss before the segment sync | the queue, and a segment that may have holes with valid records behind them | cuts at the first hole if everything from there on waits in the queue and no other member ever joined, takes the rest from the queue |
 | after the segment sync | everything twice | recognises the slotted entries by id |
 | after the queue is emptied | everything once | nothing to do |
 
@@ -473,7 +473,7 @@ creates them is the source of truth):
 | `prev_slot_hash` mismatch | refused; the receiving member suspects its own history or the sender's and enters reconciliation (PRD 0003 *merge*); it does not overwrite |
 | Torn write at the segment tail | truncated at open; the entries lost were never acknowledged past `local` |
 | Crash or full disk while segments are rewritten | the old files stay valid until the new ones are complete; the open picks one set and deletes the other after it has loaded. A file it cannot delete refuses the open |
-| Hole in a segment with valid records behind it | refused as damage (`Corrupt`), unless every record from the hole on waits in the queue of a single member. Then it is what a power loss left of a group, and the queue fills it |
+| Hole in a segment with valid records behind it | refused as damage (`Corrupt`), unless every record from the hole on waits in the queue and no other member ever joined. Then it is what a power loss left of a group, and the queue fills it |
 | Payload larger than `journal.max_entry_bytes` | refused at `append` with `too_large` before anything is written |
 | Unknown entry or segment `version` | refused with `UnsupportedVersion`; a directory that holds one does not open |
 | Author's `author_seq` has a gap | accepted (OQ 11, resolved); a number that was used before for another entry is refused `duplicate_conflict` |

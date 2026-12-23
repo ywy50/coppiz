@@ -28,7 +28,8 @@ Losing or locking a journal:
   A journal that is already damaged this way is not repaired. In a cluster of both
   versions, a v0.12.0 member still removes such an entry.
 - A power loss during `append-batch --group` could leave a hole in the segment that
-  the next open refused as `Corrupt`. A single member now fills it from its queue.
+  the next open refused as `Corrupt`. The open now fills it from the queue, if no
+  other member ever joined.
 - Taking an entry out of the middle of the unslotted queue replaced the file
   before the new one was on the disk. A power loss could empty the queue.
 
@@ -50,13 +51,18 @@ Checking:
 - `follow` compares all bytes of the directory at every look and verifies only new
   records. Damage to an old record still ends it at the next look.
 - Opening, compacting and printing a journal hold a few MiB instead of whole
-  segments. Reading 50,000 entries needs about 9 MiB instead of 43.
+  segments. Reading 50,000 entries needs about 7 MiB instead of 43.
 - Checking threads start at 512 small records and last for a whole open instead of
   one window.
 - Client commands against a serving node no longer start a thread, and small frames
   between nodes leave at once instead of waiting for an acknowledgement.
 - A cluster leader no longer walks the whole journal on every tick with new data
   when entries can expire.
+- `serve` no longer wakes up 100 times a second when idle.
+- Writes that already wait on a member are signed, queued and checked together. Each
+  record of a journal still has its own sync.
+- A member that missed more than a page catches up at once instead of one page per
+  later write.
 
 New refusals and costs:
 
@@ -64,9 +70,8 @@ New refusals and costs:
   compaction left behind. v0.12.0 ignored that.
 - `coppiz init` makes nine syncs instead of five, and each new segment and each
   compaction one more: the names of new files are now synced too.
-- Executables are larger, by 73% for x86-64 Linux and 33% for Arm64 Linux.
-- Commands on a small journal need 3 to 4 MiB of memory instead of 1, where Linux
-  hands out transparent huge pages by default.
+- Executables are larger, by 77% for x86-64 Linux and 37% for Arm64 Linux.
+- Commands on a small journal peak at 1.6 MiB of memory instead of 0.8.
 - On x86-64, a build that compiles `src/root.zig` without coppiz's `build.zig` must
   supply the modules `kernel_bmi2` and `kernel_ifma`. PRD 0005 has the steps.
   Fetching coppiz as a dependency is not affected.

@@ -48,6 +48,11 @@ mechanism. The failure detector marks a member `unreachable` after
 `cluster.suspect_after_ms` of silence, which today is about heartbeats,
 not about broadcast progress.
 
+Update 2026-12-24: the way back got faster, the policy did not change. A member
+that missed more than a page now asks for the next one at once instead of one per
+later broadcast, and frames for one follower leave together. A follower that stops
+reading still blocks the leader on its socket.
+
 ## Options considered
 
 ### Option A - bounded per-follower window; overflow = disconnect to backfill (out-of-the-box)

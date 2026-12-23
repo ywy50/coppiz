@@ -39,8 +39,8 @@ The proof of the first point is the header of `src/crypto/ed25519.zig`.
   see a secret. The signing files say at the top how they stay constant time.
 - A key that signs often enough gets a table of 387 KiB, kept for the life of
   the process. At most eight keys do, plus one table for the base point: about
-  3.4 MiB. Later keys use small tables, which is slower and gives the same
-  verdicts.
+  3.4 MiB, mapped when a key first earns a table. Later keys use small tables,
+  which is slower and gives the same verdicts.
 - A broken or crafted signature costs both checks.
 - About 3,000 lines of arithmetic are now ours to maintain. A change to them
   needs the tests against `std`: random signatures, flipped bits, points of

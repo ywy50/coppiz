@@ -33,8 +33,8 @@ Wide registers are used only if the operating system saves them.
 
 ## Consequences
 
-- **Executables are larger.** Stripped, against v0.12.0: 1,759,208 bytes instead
-  of 1,019,624 for x86-64 Linux, 1,111,400 instead of 836,328 for Arm64 Linux.
+- **Executables are larger.** Stripped, against v0.12.0: 1,807,720 bytes instead
+  of 1,019,624 for x86-64 Linux, 1,149,160 instead of 836,328 for Arm64 Linux.
   The signing kernel is in the x86-64 file three times.
 - **A build without our `build.zig` needs two more modules.** On x86-64,
   `src/crypto/sign.zig` imports `kernel_bmi2` and `kernel_ifma`, as

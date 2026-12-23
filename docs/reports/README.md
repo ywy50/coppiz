@@ -203,6 +203,8 @@ resolved, twenty were fixed
 - [2026-12-24 - a power loss while a group is written can leave a gap that refuses the open](bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md) - fixed, unreleased
 - [2026-12-24 - an ordinary open accepts an entry that is not the one its slot was signed for](bugs/2026-12-24-open-accepts-an-entry-its-slot-does-not-name.md) - fixed, unreleased
 - [2026-12-24 - on macOS a sync does not reach past the drive's cache](bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md) - **open**
+- [2026-12-24 - when a killed leader returns, members lose writes they had acknowledged and stay behind](bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md) - **open**
+- [2026-12-24 - a write sent to a follower without a connection to the leader can wait for ever](bugs/2026-12-24-write-on-a-follower-can-wait-forever.md) - **open**
 
 ### Investigations
 

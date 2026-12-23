@@ -210,7 +210,7 @@ order and payloads against the proposed sequence. Resume only after an
 exact prefix match, sending just the missing suffix. Stop on a mismatch
 or a failed read. Even zero replies can mean the full group landed. Reopening
 also repairs a segment in which a power loss left a hole, as long as the queue
-still holds everything from the hole on.
+still holds everything from the hole on and no other member ever joined.
 
 ### Waiting for a writer to open
 
@@ -343,13 +343,13 @@ with AVX-512 IFMA, and with all special instructions switched off:
 
 | Command | v0.12.0 | Now | Without special instructions |
 |---|---|---|---|
-| `head`, journal of 10,000 x 256 B | 28,022 M instructions | 242 M | 3,031 M |
-| `read`, 50,000 x 256 B | 140,385 M, 43 MiB | 1,252 M, about 9 MiB | 15,271 M, about 9 MiB |
-| 10,000 x 256 B in groups | 51,673 M, 23,903 system calls | 794 M, 583 calls | 6,241 M, 593 calls |
+| `head`, journal of 10,000 x 256 B | 28,023 M instructions | 242 M | 3,061 M |
+| `read`, 50,000 x 256 B | 140,395 M, 43 MiB | 1,251 M, 7 MiB | 15,268 M, 7 MiB |
+| 10,000 x 256 B in groups | 51,677 M, 23,900 system calls | 794 M, 583 calls | 6,232 M, 585 calls |
 
 These are counts, not times, and they do not include the wait for the disk: a
 single append still waits for two syncs, a group for two in all. A short command
-needs 3 to 4 MiB of memory where it used to need 1. All workloads,
+peaks at 1.6 MiB of memory where it used to need 0.8. All workloads,
 the commands to repeat them, and the place for wall-clock times are in
 [research 0011](docs/research/0011-cost-of-a-command.md).
 
@@ -406,10 +406,18 @@ first host integration, and the service API. The full narrative is in
 *[Status and where things are](#status-and-where-things-are)* below, and
 what ships in what order in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-Known defects are in the [reports](docs/reports/README.md). One concerns
-durability: on macOS a sync may stop at the drive's cache, so a power loss there
-may lose acknowledged entries
-([report](docs/reports/bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md)).
+Known defects are in the [reports](docs/reports/README.md). Three to know before
+you rely on it:
+
+- When a killed leader returns to a cluster, the other members can lose the writes
+  they acknowledged in between and stay behind. Sometimes only the returned leader
+  still has them. Compare `coppiz head` on every member after a failover
+  ([report](docs/reports/bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md)).
+- A write to a follower that has lost the leader can wait for ever
+  ([report](docs/reports/bugs/2026-12-24-write-on-a-follower-can-wait-forever.md)).
+- On macOS a sync may stop at the drive's cache, so a power loss there may lose
+  acknowledged entries
+  ([report](docs/reports/bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md)).
 
 ## Overview
 

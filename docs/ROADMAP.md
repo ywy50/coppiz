@@ -97,7 +97,11 @@ to land. Update it when a PRD changes status.
   - an interrupted or failed rewrite, a power loss during a group, and a stale
     mark no longer lose or lock a journal
     ([reports](reports/README.md), 2026-12-24);
-  - still open: the same for replication between members, and wall-clock times.
+  - a cluster member that sleeps when idle, handles waiting writes in groups and
+    catches up without waiting for the next broadcast;
+  - still open: wall-clock times, and two defects of v0.12.0 in failover
+    ([returning leader](reports/bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md),
+    [waiting write](reports/bugs/2026-12-24-write-on-a-follower-can-wait-forever.md)).
 - **Public releases** - versioned source since v0.1.0 and downloadable
   command-line executables from v0.10.0. [ADR 0010](adrs/0010-verify-packaged-executables-on-each-release-platform.md)
   records CI and the native checks. See [installation and release policy](../RELEASES.md).

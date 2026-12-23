@@ -57,6 +57,29 @@ it (`cluster.ClusterNode.localAppend`, PRD 0005 step 1). The simulator driving t
 connectivity, liveness and elapsed time so a scenario is deterministic. Remaining: the
 open questions the matrix names.
 
+Known issues, both open and both in v0.12.0:
+
+- When a killed leader comes back after the others have accepted writes,
+  [one or both of the others lose those writes and stay behind](../reports/bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md).
+  In about a third of the runs only the returned leader still had them.
+- A write sent to a follower that has no connection to the leader
+  [can wait for ever](../reports/bugs/2026-12-24-write-on-a-follower-can-wait-forever.md).
+
+How the loop handles load, since 2026-12-24 (unreleased):
+
+- **Waiting writes form a group.** Up to 64 writes to one journal that already wait
+  are signed together, enter the queue with one replaced file, and have their
+  signatures checked in one batch. They are slotted one by one in arrival order.
+  A write never waits for others to arrive.
+- **Every segment record still has its own sync.** Sharing them would need a
+  durable note of how far a segment is synced, which is a new file. It is a
+  proposal.
+- **An idle member sleeps** until its next tick. A follower skips ticks that have
+  nothing to do. The leader runs every tick, because its tick reads the queue.
+- **A member that is behind asks for the next page at once** when a page came back
+  at least half full. Before, it fetched one page per later broadcast and stayed
+  behind until enough was written.
+
 Resolved issue, found 2026-08-27 while exercising the loop from
 `examples/embed-cluster`: a three-member partition that elects a second leader
 did not reliably converge on heal. The losing branch's leader came back to the

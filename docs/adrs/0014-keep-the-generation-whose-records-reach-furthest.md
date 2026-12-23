@@ -56,6 +56,11 @@ Four rules make that reliable:
 - Reading both sets to compare them costs time, but only after an interrupted
   rewrite. A journal with one set never pays for it.
 - A real power loss was not tested.
+- This is about whole sets of files. A hole inside the last segment is a separate
+  case with a stricter rule: the open fills it from the queue only if everything
+  from the hole on waits there and no other member ever joined, because the
+  records get new slots
+  ([report](../reports/bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md)).
 
 ## References
 

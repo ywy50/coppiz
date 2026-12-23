@@ -8,8 +8,9 @@
   open refuses that as damage (`Corrupt`).
 - **Impact:** the journal does not open, although nothing is lost: the synced
   queue still holds every entry of the group.
-- **Resolution:** fixed, unreleased (`b2a0adf`): the open cuts at the hole and
-  takes the rest from the queue. Present in v0.12.0.
+- **Resolution:** fixed, unreleased (`b2a0adf`, `7dd655c`), for a directory no
+  other member ever joined: the open cuts at the hole and takes the rest from the
+  queue. Present in v0.12.0.
 
 ## Status
 
@@ -49,16 +50,19 @@ every record behind it also waits there, and if the first missing record is not
 older than the group. The replay of the queue then slots the entries again.
 Damage to an older record is refused as before, whatever the queue holds.
 
-A cluster member does not use this. Its queue is forwarded to the leader instead
-of being slotted at the open (`replay_forward`), and it can fetch the records
-from a peer.
+The repair runs only if no other member ever joined, as the control chain on the
+disk says. Slotting the queue again signs new slots for the same positions, and
+another member, even one that has left, may hold the old ones. There the open
+still refuses with `Corrupt`. A serving member does not need the repair: it syncs
+every record of a segment before it writes the next.
 
 ## Verification
 
 - The steps above: `Corrupt` with v0.12.0, all 67 records with the fix.
 - `a hole that a power loss left in an unsynced group is filled from the queue`
   and `damage to an acknowledged record is refused whatever the queue holds`,
-  both in `src/journal/journal.zig`. The first puts one or two holes at every
+  both in `src/journal/journal.zig`, and `a hole is not repaired in a journal that
+  another member may hold`, same file. The first puts one or two holes at every
   block of a group.
 - The power was never cut. The tests write zeros where a block is missing.
 
@@ -71,5 +75,5 @@ None.
 - Investigation: none
 - Code: `src/journal/store.zig` (`appendGroup`, `cutTornTail`,
   `queueCovers`), `src/journal/journal.zig` (`appendGroup`)
-- Fix: `b2a0adf`
+- Fix: `b2a0adf`, `7dd655c`
 - Related: [mid-file corruption in the queue](2026-08-28-queue-open-truncates-on-corruption.md)
