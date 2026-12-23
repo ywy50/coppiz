@@ -380,7 +380,19 @@ pub const Node = struct {
         ttl_ms: u64,
         author_seq: u64,
     ) !entry.Entry {
-        var en = entry.Entry{
+        var en = self.unsignedData(journal_id, payload, ttl_ms, author_seq);
+        en.signature = (try entry.signWith(&self.signer, &en)).toBytes();
+        return en;
+    }
+
+    fn unsignedData(
+        self: *Node,
+        journal_id: [16]u8,
+        payload: []const u8,
+        ttl_ms: u64,
+        author_seq: u64,
+    ) entry.Entry {
+        return .{
             .kind = .data,
             .journal = journal_id,
             .author = self.member_id,
@@ -393,9 +405,6 @@ pub const Node = struct {
             .signature = undefined,
             .payload = payload,
         };
-        en.signature = (try entry.signWith(&self.signer, &en)).toBytes();
-
-        return en;
     }
 
     /// Exclusive single-member CLI only. On failure close the node and
@@ -422,8 +431,9 @@ pub const Node = struct {
         const first = self.nextAuthorSeq(fold);
         for (payloads, entries, 0..) |payload, *en, i| {
             if (payload.len > limit) return error.TooLarge;
-            en.* = try self.signData(jid, payload, 0, try std.math.add(u64, first, i));
+            en.* = self.unsignedData(jid, payload, 0, try std.math.add(u64, first, i));
         }
+        try entry.signMany(&self.signer, entries);
         const records = try self.allocator.alloc(@import("segment.zig").Record, ids.len);
         defer self.allocator.free(records);
         var cursor = SlotCursor.from(fold);

@@ -10,10 +10,8 @@
 //! [s]B = even + 32 * odd. That is 51 additions and 5 doublings, against 64
 //! and 252 in std.
 //!
-//! This file imports nothing of the project: build.zig also compiles copies
-//! of it for x86-64 with BMI2 and with AVX-512 IFMA, and `sign.zig` picks one
-//! at run time. With IFMA both sums advance at once, four coordinates each,
-//! in the eight lanes of one vector.
+//! With AVX-512 IFMA both sums advance at once, four coordinates each, in the
+//! eight lanes of one vector. `kernel.zig` says how such a copy comes about.
 //!
 //! A field element is five 51-bit limbs. `mul` and `sq` accept limbs below
 //! 2^54 and return *tight* limbs, below 2^51 + 2^13; `add` and `sub` do not
@@ -23,6 +21,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const limbs = @import("scalar.zig").limbs;
 
 const checked = builtin.mode == .debug;
 /// Whether this copy of the file uses the eight-lane route. The self-hosted
@@ -197,14 +196,13 @@ pub fn entry(minus: [4]u64, plus: [4]u64, t2d: [4]u64) Entry {
 
 /// The digits of `s`, each biased by +16 out of -16..15; digit 51 is always
 /// zero. Needs s < 2^253: with the bias it stays below 2^255, 51 digits.
-inline fn digits(s: *const [32]u8) [2 * rows]u8 {
+inline fn digits(s: u256) [2 * rows]u8 {
     const bias: u256 = comptime bias: {
         var all: u256 = 0;
         for (0..2 * rows - 1) |i| all += half << (window * i);
         break :bias all;
     };
-    const v = std.mem.readInt(u256, s, .little) +% bias;
-    const w: [4]u64 = @bitCast(v);
+    const w = limbs(s +% bias);
     var out: [2 * rows]u8 = undefined;
     inline for (out[0 .. 2 * rows - 1], 0..) |*digit, i| {
         const low = window * i / 64;
@@ -281,7 +279,7 @@ fn double(p: *const Point) Point {
     return finish(sub(sq(add(p.x, p.y)), h), f, sub(yy, xx), h);
 }
 
-fn multiply(table: *const Table, s: *const [32]u8) Point {
+fn multiply(table: *const Table, s: u256) Point {
     const digit = digits(s);
     const q = select(&table[0], digit[1]);
     // The affine point itself, with Z = 4.
@@ -512,7 +510,7 @@ inline fn selectLanes(row: *align(64) const [half]Entry, even: u8, odd: u8) Wide
     return q;
 }
 
-fn multiplyLanes(table: *align(64) const Table, s: *const [32]u8) Point {
+fn multiplyLanes(table: *align(64) const Table, s: u256) Point {
     const digit = digits(s);
     var p: Wide = @splat(splat(0));
     p[0] = .{ 0, 1, 1, 0, 0, 1, 1, 0 };
@@ -553,14 +551,14 @@ fn multiplyLanes(table: *align(64) const Table, s: *const [32]u8) Point {
 pub const batch = 64;
 
 /// out[i] = the encoding of [scalars[i]]B. Every scalar is below 2^253.
-pub fn encodeMultiples(table: *align(64) const Table, scalars: []const [32]u8, out: [][32]u8) void {
+pub fn encodeMultiples(table: *align(64) const Table, scalars: []const u256, out: [][32]u8) void {
     if (scalars.len > batch or scalars.len != out.len) @panic("batch of the wrong size");
     // Outside Debug this also spares filling the unused part of the buffers.
     @setRuntimeSafety(checked);
     var points: [batch]Point = undefined;
     var before: [batch]Fe = undefined;
     var product = one;
-    for (scalars, points[0..scalars.len], before[0..scalars.len]) |*s, *p, *partial| {
+    for (scalars, points[0..scalars.len], before[0..scalars.len]) |s, *p, *partial| {
         p.* = if (lanes) multiplyLanes(table, s) else multiply(table, s);
         partial.* = product;
         product = mul(product, p.z);

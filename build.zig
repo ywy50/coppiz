@@ -118,11 +118,16 @@ fn addKernels(
     });
     ifma.addFeatureSet(bmi2);
     const files = b.addWriteFiles();
-    inline for (.{ "basemul_bmi2", "basemul_ifma" }, .{ bmi2, ifma }) |name, extra| {
+    inline for (.{ "kernel_bmi2", "kernel_ifma" }, .{ bmi2, ifma }) |name, extra| {
         var query: std.Target.Query = .fromTarget(&target.result);
         query.cpu_features_add.addFeatureSet(extra);
+        for ([_][]const u8{ "basemul.zig", "scalar.zig", "sha512.zig" }) |file| {
+            const source = b.path(b.pathJoin(&.{ "src/crypto", file }));
+            _ = files.addCopyFile(source, b.pathJoin(&.{ name, file }));
+        }
+        const copy = b.pathJoin(&.{ name, "kernel.zig" });
         mod.addAnonymousImport(name, .{
-            .root_source_file = files.addCopyFile(b.path("src/crypto/basemul.zig"), name ++ ".zig"),
+            .root_source_file = files.addCopyFile(b.path("src/crypto/kernel.zig"), copy),
             .target = b.resolveTargetQuery(query),
             .optimize = optimize,
         });

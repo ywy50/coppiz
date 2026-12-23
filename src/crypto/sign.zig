@@ -1,23 +1,20 @@
 //! Ed25519 signing, constant time, byte for byte what `std` produces.
 //!
 //! A signature is [r]B, two SHA-512 hashes and a little scalar arithmetic.
-//! `basemul.zig` computes [r]B from a table built here at compile time, in the
-//! copy that suits the running CPU; the key is expanded once instead of per
-//! signature. Signatures are deterministic, so the tests can hold this code
-//! to std's exact bytes.
-//!
-//! The nonce and the scalar are secret: see `basemul.zig` for how the
-//! multiplication hides them. The hashes and the scalar arithmetic are std's,
-//! or lane-parallel forms without a branch or an index.
+//! `kernel.zig` computes it from a table built here at compile time, in the
+//! copy that suits the running CPU, for several messages at once if there are
+//! several. The key is expanded once instead of per signature. Signatures are
+//! deterministic, so the tests can hold this code to std's exact bytes.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const cpu = @import("cpu.zig");
-const basemul = @import("basemul.zig");
-/// build.zig compiles these copies of `basemul.zig` for a richer x86-64 than
+const kernel = @import("kernel.zig");
+/// build.zig compiles these copies of `kernel.zig` for a richer x86-64 than
 /// the rest of the binary, so only `cpu.features` may let them run.
-const basemul_bmi2 = if (builtin.cpu.arch == .x86_64) @import("basemul_bmi2") else basemul;
-const basemul_ifma = if (builtin.cpu.arch == .x86_64) @import("basemul_ifma") else basemul;
+const kernel_bmi2 = if (builtin.cpu.arch == .x86_64) @import("kernel_bmi2") else kernel;
+const kernel_ifma = if (builtin.cpu.arch == .x86_64) @import("kernel_ifma") else kernel;
+const basemul = kernel.basemul;
 const Ed25519 = std.crypto.sign.Ed25519;
 const Curve = std.crypto.ecc.Edwards25519;
 const Sha512 = std.crypto.hash.sha2.Sha512;
@@ -61,24 +58,10 @@ fn words(fe: Curve.Fe) [4]u64 {
     return out;
 }
 
-/// The encoding of [s]B for s < 2^253.
-fn encodeMultiple(s: [32]u8) [32]u8 {
-    var out: [1][32]u8 = undefined;
-    encodeMultiples(&.{s}, &out);
-    return out[0];
-}
-
-fn encodeMultiples(scalars: []const [32]u8, out: [][32]u8) void {
-    const found = cpu.features();
-    if (found.ifma) return basemul_ifma.encodeMultiples(&table, scalars, out);
-    if (found.bmi2) return basemul_bmi2.encodeMultiples(&table, scalars, out);
-    basemul.encodeMultiples(&table, scalars, out);
-}
-
 /// A signing key with the parts every signature needs already derived.
 pub const Key = struct {
     public: [32]u8,
-    scalar: [32]u8,
+    secret: u256,
     prefix: [32]u8,
 
     /// Refuses, as `KeyPair.sign` does, a pair whose halves disagree.
@@ -86,30 +69,50 @@ pub const Key = struct {
         const public = pair.public_key.toBytes();
         if (!std.mem.eql(u8, &pair.secret_key.publicKeyBytes(), &public)) return error.KeyMismatch;
         const expanded = expand(pair.secret_key.seed());
-        return .{ .public = public, .scalar = expanded[0..32].*, .prefix = expanded[32..].* };
+        return .{
+            .public = public,
+            .secret = std.mem.readInt(u256, expanded[0..32], .little),
+            .prefix = expanded[32..].*,
+        };
     }
 
-    /// The signature `KeyPair.sign(msg, null)` returns.
-    pub fn sign(key: *const Key, msg: []const u8) error{IdentityElement}!Ed25519.Signature {
-        var digest: [64]u8 = undefined;
-        var h = Sha512.init(.{});
-        h.update(&key.prefix);
-        h.update(msg);
-        h.final(&digest);
-        const nonce = Curve.scalar.reduce64(digest);
-        // std refuses the identity, which only a zero nonce gives.
-        if (std.mem.allEqual(u8, &nonce, 0)) return error.IdentityElement;
-        const r = encodeMultiple(nonce);
+    /// The signature `KeyPair.sign(message, null)` returns.
+    pub fn sign(key: *const Key, message: []const u8) error{IdentityElement}!Ed25519.Signature {
+        var out: [1][64]u8 = undefined;
+        try key.signMany(&.{message}, &out);
+        return .fromBytes(out[0]);
+    }
 
-        h = Sha512.init(.{});
-        h.update(&r);
-        h.update(&key.public);
-        h.update(msg);
-        h.final(&digest);
-        const challenge = Curve.scalar.reduce64(digest);
-        return .{ .r = r, .s = Curve.scalar.mulAdd(challenge, key.scalar, nonce) };
+    /// The most messages for one `signMany`.
+    pub const batch = kernel.batch;
+
+    /// `sign` for each message, sharing work between them.
+    pub fn signMany(
+        key: *const Key,
+        messages: []const []const u8,
+        out: [][64]u8,
+    ) error{IdentityElement}!void {
+        const found = cpu.features();
+        if (!switch (found.ifma) {
+            true => run(kernel_ifma, key, messages, out),
+            false => if (found.bmi2)
+                run(kernel_bmi2, key, messages, out)
+            else
+                run(kernel, key, messages, out),
+        }) return error.IdentityElement;
     }
 };
+
+fn run(comptime copy: type, key: *const Key, messages: []const []const u8, out: [][64]u8) bool {
+    return copy.sign(&table, &key.secret, &key.prefix, &key.public, messages, out);
+}
+
+/// The encoding of [s]B for s < 2^253.
+fn encodeMultiple(s: u256) [32]u8 {
+    var out: [1][32]u8 = undefined;
+    basemul.encodeMultiples(&table, &.{s}, &out);
+    return out[0];
+}
 
 /// `KeyPair.generate`.
 pub fn generatePair(io: std.Io) Ed25519.KeyPair {
@@ -132,7 +135,9 @@ pub fn pairFromSecretKey(secret: Ed25519.SecretKey) !Ed25519.KeyPair {
 /// 2^251..2^252, and L is a larger prime.
 fn pairFromSeed(seed: [32]u8) Ed25519.KeyPair {
     const expanded = expand(seed);
-    const public = encodeMultiple(Curve.scalar.reduce(expanded[0..32].*));
+    const secret = std.mem.readInt(u256, expanded[0..32], .little);
+    const wide = kernel.scalar.limbs(secret) ++ [4]u64{ 0, 0, 0, 0 };
+    const public = encodeMultiple(kernel.scalar.reduce(wide));
     return .{ .public_key = .{ .bytes = public }, .secret_key = .{ .bytes = seed ++ public } };
 }
 
@@ -151,32 +156,21 @@ fn expand(seed: [32]u8) [64]u8 {
 const testing = std.testing;
 
 /// Every copy of the kernel this CPU runs.
-fn testKernels() []const *const @TypeOf(encodeMultiples) {
-    const all = struct {
-        fn portable(scalars: []const [32]u8, out: [][32]u8) void {
-            basemul.encodeMultiples(&table, scalars, out);
-        }
-        fn bmi2(scalars: []const [32]u8, out: [][32]u8) void {
-            basemul_bmi2.encodeMultiples(&table, scalars, out);
-        }
-        fn ifma(scalars: []const [32]u8, out: [][32]u8) void {
-            basemul_ifma.encodeMultiples(&table, scalars, out);
-        }
-        const list = [_]*const @TypeOf(encodeMultiples){ portable, bmi2, ifma };
-    };
+fn testCopies() [3]bool {
     const found = cpu.features();
-    return all.list[0..if (found.ifma) 3 else if (found.bmi2) 2 else 1];
+    return .{ true, found.bmi2, found.ifma };
 }
+const copies = .{ kernel, kernel_bmi2, kernel_ifma };
 
 test "base point multiples are std's, on every copy of the kernel" {
-    const order = Curve.scalar.field_order;
-    var scalars: [basemul.batch][32]u8 = undefined;
+    const order: u256 = Curve.scalar.field_order;
+    var scalars: [basemul.batch]u256 = undefined;
     var want: [basemul.batch][32]u8 = undefined;
     var got: [basemul.batch][32]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(2);
     for (0..12) |round| {
         for (&scalars, &want, 0..) |*s, *w, i| {
-            const v: u256 = switch (round) {
+            s.* = switch (round) {
                 0 => i + 1,
                 1 => order - 1 - i,
                 // Every digit the same: 1..7, and -1..-16 below a leading 4.
@@ -185,19 +179,18 @@ test "base point multiples are std's, on every copy of the kernel" {
                 3 => @as(u256, 1) << @intCast(4 * i),
                 else => prng.random().int(u256) % order,
             };
-            std.mem.writeInt(u256, s, v, .little);
-            w.* = (try Curve.basePoint.mul(s.*)).toBytes();
+            var bytes: [32]u8 = undefined;
+            std.mem.writeInt(u256, &bytes, s.*, .little);
+            w.* = (try Curve.basePoint.mul(bytes)).toBytes();
         }
-        for (testKernels()) |kernel| {
-            kernel(&scalars, &got);
-            try testing.expectEqualSlices([32]u8, &want, &got);
+        inline for (copies, testCopies()) |copy, runs| if (runs) {
             // Any number shares the inversion, down to one or none.
-            for ([_]usize{ 0, 1, 2, 7 }) |n| {
+            for ([_]usize{ 0, 1, 2, 7, basemul.batch }) |n| {
                 @memset(&got, @splat(0));
-                kernel(scalars[0..n], got[0..n]);
+                copy.basemul.encodeMultiples(&table, scalars[0..n], got[0..n]);
                 try testing.expectEqualSlices([32]u8, want[0..n], got[0..n]);
             }
-        }
+        };
     }
 }
 
@@ -223,18 +216,30 @@ test "key pairs are std's, and a wrong public half gets std's refusal" {
     try testing.expectError(error.KeyMismatch, Key.init(mixed));
 }
 
-test "signatures are std's, byte for byte" {
+test "signatures are std's, byte for byte, on every copy of the kernel" {
     var prng = std.Random.DefaultPrng.init(1);
     const random = prng.random();
-    var msg: [300]u8 = undefined;
-    random.bytes(&msg);
-    for (0..301) |len| {
+    var bytes: [kernel.batch + 1000]u8 = undefined;
+    random.bytes(&bytes);
+    var messages: [kernel.batch][]const u8 = undefined;
+    var want: [kernel.batch][64]u8 = undefined;
+    var got: [kernel.batch][64]u8 = undefined;
+    // Batches of one length, as entries and slots are, then of mixed lengths.
+    for (0..340) |round| {
         var seed: [32]u8 = undefined;
         random.bytes(&seed);
         const pair = try Ed25519.KeyPair.generateDeterministic(seed);
         const key = try Key.init(pair);
-        const want = try pair.sign(msg[0..len], null);
-        const got = try key.sign(msg[0..len]);
-        try testing.expectEqual(want.toBytes(), got.toBytes());
+        const n = 1 + round % 19;
+        for (messages[0..n], want[0..n], 0..) |*message, *w, i| {
+            const len = if (round < 301) round else random.uintLessThan(usize, 1000);
+            message.* = bytes[i..][0..len];
+            w.* = (try pair.sign(message.*, null)).toBytes();
+        }
+        inline for (copies, testCopies()) |copy, runs| if (runs) {
+            try testing.expect(run(copy, &key, messages[0..n], got[0..n]));
+            try testing.expectEqualSlices([64]u8, want[0..n], got[0..n]);
+        };
+        try testing.expectEqual(want[0], (try key.sign(messages[0])).toBytes());
     }
 }

@@ -192,6 +192,25 @@ pub fn signWith(key: *const signing.Key, entry: *const Entry) !crypto.sign.Ed255
     return key.sign(signedRegion(&header));
 }
 
+/// Fills in the signature of every entry, sharing work between them.
+pub fn signMany(key: *const signing.Key, entries: []Entry) !void {
+    const batch = signing.Key.batch;
+    var headers: [batch][header_len]u8 = undefined;
+    var regions: [batch][]const u8 = undefined;
+    var signatures: [batch][64]u8 = undefined;
+    var rest = entries;
+    while (rest.len != 0) {
+        const n = @min(batch, rest.len);
+        for (rest[0..n], headers[0..n], regions[0..n]) |*entry, *header, *region| {
+            encodeHeader(entry, header);
+            region.* = signedRegion(header);
+        }
+        try key.signMany(regions[0..n], signatures[0..n]);
+        for (rest[0..n], signatures[0..n]) |*entry, signature| entry.signature = signature;
+        rest = rest[n..];
+    }
+}
+
 /// Verifies `entry.signature` over the header fields against the author's
 /// public key. Refusal names the reason; the entry must be rejected as a
 /// whole — a bad signature means the bytes are not what the author wrote.
@@ -312,6 +331,27 @@ test "round trip: encode then decode returns every field" {
     try std.testing.expectEqualSlices(u8, &src.payload_hash, &got.payload_hash);
     try std.testing.expectEqualSlices(u8, &src.signature, &got.signature);
     try std.testing.expectEqualSlices(u8, payload, got.payload);
+}
+
+test "signing many entries gives each the signature it gets alone" {
+    const kp = crypto.sign.Ed25519.KeyPair.generate(std.testing.io);
+    const key = try signing.Key.init(kp);
+    var entries: [2 * signing.Key.batch + 3]Entry = undefined;
+    for ([_]usize{ 0, 1, 2, signing.Key.batch, entries.len }) |n| {
+        for (entries[0..n], 0..) |*entry, i| {
+            entry.* = testEntry(.data, "payload");
+            entry.author_seq = i;
+        }
+        try signMany(&key, entries[0..n]);
+        for (entries[0..n]) |*entry| {
+            const want = try crypto.sign.Ed25519.KeyPair.sign(kp, region: {
+                var header: [header_len]u8 = undefined;
+                encodeHeader(entry, &header);
+                break :region &header[0..signed_region_len].*;
+            }, null);
+            try std.testing.expectEqual(want.toBytes(), entry.signature);
+        }
+    }
 }
 
 test "encode is deterministic for identical entries" {
