@@ -541,6 +541,32 @@ pub const FoldState = struct {
         try self.applyDataChecked(cluster, sl, en, .accepted, &Facts.of(sl, en));
     }
 
+    /// Sets ok[i] where both signatures and the payload hash of records[i]
+    /// hold, as `applyData` would find them under this control chain. The
+    /// others stay as they are.
+    pub fn verifyAhead(
+        cluster: *const FoldState,
+        records: []const segment.Record,
+        ok: []bool,
+    ) void {
+        verifyRange(cluster, records, ok);
+    }
+
+    /// `applyData`, or `applyAccepted` for a record the leader took before,
+    /// after `verifyAhead` accepted the record under the same control chain.
+    pub fn applyDataVerified(
+        self: *FoldState,
+        cluster: *const FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        from: enum { me, leader },
+    ) ApplyError!void {
+        var facts = Facts.of(sl, en);
+        facts.verified = true;
+        const origin: Origin = if (from == .me) .live else .accepted;
+        try self.applyDataChecked(cluster, sl, en, origin, &facts);
+    }
+
     /// Where a record comes from: just authored, accepted before, or slotted
     /// again after a merge.
     const Origin = enum { live, accepted, reslotted };

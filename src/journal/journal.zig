@@ -108,6 +108,15 @@ pub const Node = struct {
     /// Data journal folds, keyed by journal id.
     journals: std.AutoHashMap([16]u8, *JournalState),
     followers: std.ArrayListUnmanaged(Follower),
+    /// `applyReplicated` leaves the queue alone: the caller syncs the store
+    /// later and removes the entry after that.
+    keep_queued: bool = false,
+    /// The data record `applyReplicated` is given has passed
+    /// `chain.FoldState.verifyAhead` under the control chain as it is now.
+    checked: bool = false,
+    /// The record `applyReplicated` is given is one this member slots as the
+    /// leader, not one the leader took before.
+    slotting: bool = false,
 
     // -- open/close ---------------------------------------------------------
 
@@ -872,7 +881,14 @@ pub const Node = struct {
             const js = self.journals.get(journal_id) orelse return error.UnknownJournal;
             if (reslotted) {
                 try js.fold.applyDataReslotted(&self.control, sl, en);
-            } else if (record != null) {
+            } else if (self.checked) {
+                try js.fold.applyDataVerified(
+                    &self.control,
+                    sl,
+                    en,
+                    if (self.slotting) .me else .leader,
+                );
+            } else if (record != null and !self.slotting) {
                 // Bytes from the wire: the leader took this record before.
                 try js.fold.applyAccepted(&self.control, sl, en);
             } else {
@@ -906,7 +922,7 @@ pub const Node = struct {
         } else {
             try self.store.append(journal_id, sl, en);
         }
-        if (std.mem.eql(u8, &en.author, &self.member_id)) {
+        if (!self.keep_queued and std.mem.eql(u8, &en.author, &self.member_id)) {
             self.queue.remove(journal_id, en.id()) catch {};
         }
         self.notifyFollowers(journal_id, sl, en);
