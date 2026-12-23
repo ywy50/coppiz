@@ -549,6 +549,9 @@ pub const ClusterNode = struct {
     next_checkpoint_ms: std.AutoHashMapUnmanaged([16]u8, u64) = .empty,
     last_scan_head: std.AutoHashMapUnmanaged([16]u8, slot.Position) = .empty,
 
+    /// What the chains looked like when the fold refused all that is left in
+    /// the queue (`queueMayDrain`).
+    refused_at: ?u64 = null,
     /// Whether anything has happened since the last tick that a tick could
     /// act on, other than time passing (`nextTick`).
     stirred: bool = true,
@@ -753,6 +756,13 @@ pub const ClusterNode = struct {
     /// makes. The ack goes out on `conn_id` like any other.
     pub fn simSettings(self: *ClusterNode, conn_id: u64, changes: []const u8) !void {
         try self.onSettings(conn_id, .{ .journal = "__cluster__", .changes = changes });
+    }
+
+    /// What the running loop does around a burst of events: share syncs from
+    /// here on, and end the open group. `on` is false for the end alone.
+    pub fn simGroup(self: *ClusterNode, on: bool) void {
+        if (on) self.grouping = true;
+        _ = self.commit();
     }
 
     /// Backdates the last heartbeat heard from `member_id`, which is what a
@@ -1410,8 +1420,7 @@ pub const ClusterNode = struct {
         const suspect_after = self.settingU64("cluster.suspect_after_ms", 5000);
         const evict_after = self.settingU64("membership.evict_after_ms", 0);
         if (self.isLeader()) {
-            // Refused entries are tried again on each tick.
-            if (self.node.queue.queued_bytes != 0) return null;
+            if (self.queueMayDrain()) return null;
             // The checkpoint cadence runs on the wall clock, which can step.
             var it = self.node.journals.valueIterator();
             while (it.next()) |js| if (cleanupEnabled(&js.*.fold)) return null;
@@ -1652,9 +1661,11 @@ pub const ClusterNode = struct {
     /// queued the entry through this member is acked exactly as onSlot
     /// would have.
     fn slotQueuedEntries(self: *ClusterNode) !void {
-        if (self.node.queue.queued_bytes == 0) return;
+        if (!self.queueMayDrain()) return;
         const Ctx = struct {
             self: *ClusterNode,
+            /// Something other than a verdict of the fold stopped an entry.
+            again: bool = false,
         };
         var ctx = Ctx{ .self = self };
         try self.node.queue.scan(&ctx, struct {
@@ -1676,6 +1687,7 @@ pub const ClusterNode = struct {
                     // `reforwardQueue`'s branch acks the waiters and moves
                     // on; both queue-drain paths now do (bug
                     // 2026-08-28-sweep3-slotqueued-refusal-fatal).
+                    if (chain.refusalName(err) == null) c.again = true;
                     c.self.refusePending(en.scopedId(), clientRefusalName(err));
                     return;
                 };
@@ -1687,6 +1699,26 @@ pub const ClusterNode = struct {
                 }
             }
         }.cb);
+        self.refused_at = if (ctx.again) null else self.chainStamp();
+    }
+
+    /// Whether the queue holds an entry this leader may be able to slot. One
+    /// the fold refused is refused again, for the price of its signatures,
+    /// until some chain has moved.
+    fn queueMayDrain(self: *ClusterNode) bool {
+        if (self.node.queue.queued_bytes == 0) return false;
+        const refused_at = self.refused_at orelse return true;
+        return refused_at != self.chainStamp();
+    }
+
+    /// Changes whenever any chain does: each only grows, except in a merge,
+    /// which moves the control chain.
+    fn chainStamp(self: *ClusterNode) u64 {
+        var hash = std.hash.Wyhash.init(self.node.queue.queued_bytes);
+        hash.update(&self.node.control.head_slot_hash);
+        var it = self.node.journals.valueIterator();
+        while (it.next()) |js| hash.update(&js.*.fold.head_slot_hash);
+        return hash.final();
     }
 
     /// The leader's checkpoint cadence (PRD 0002 phase 4): emits a
@@ -2870,7 +2902,6 @@ pub const ClusterNode = struct {
         reslotted: bool,
     ) !slot.Slot {
         _ = self.commit();
-        self.stirred = true;
         const fold = self.foldFor(en.journal) orelse return error.UnknownJournal;
         const sl = try self.node.slotFor(fold, en);
         // Branch facts use the pre-apply epoch number: the fold's epoch
@@ -2881,6 +2912,7 @@ pub const ClusterNode = struct {
         const body = try self.slotFrame(&sl, en, reslotted);
         defer self.allocator.free(body);
         try self.node.applyReplicated(en.journal, &sl, en, reslotted, body[slot_record_at..]);
+        self.stirred = true;
         if (en.kind == .epoch) {
             if (self.node.control.epoch) |ep| {
                 if (ep.number > prev_epoch_number and prev_head != null) {
@@ -8382,4 +8414,418 @@ test "two journals' appends by one author do not share a pending-completion key"
     try std.testing.expect(cn.node.control.entries.contains(
         .{ .author = node.member_id, .author_seq = 1 },
     ));
+}
+
+// -- group commit, pages and ticks ------------------------------------------
+
+/// `tio`, watching what the segment and queue files hold that is not synced.
+const SyncIo = struct {
+    var vtable: std.Io.VTable = undefined;
+    var unsynced: std.AutoArrayHashMapUnmanaged(std.Io.File.Handle, u64) = .empty;
+    var syncs: usize = 0;
+    var failing = false;
+    /// A write that a crash could keep without an earlier unsynced one.
+    var gap = false;
+
+    fn init() std.Io {
+        vtable = tio.vtable.*;
+        vtable.fileWritePositional = write;
+        vtable.fileSync = sync;
+        vtable.fileSetLength = setLength;
+        unsynced = .empty;
+        syncs = 0;
+        failing = false;
+        gap = false;
+        return .{ .userdata = tio.userdata, .vtable = &vtable };
+    }
+
+    fn write(
+        ctx: ?*anyopaque,
+        file: std.Io.File,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+        offset: u64,
+    ) std.Io.File.WritePositionalError!usize {
+        const at = unsynced.getOrPut(test_alloc, file.handle) catch @panic("OOM");
+        if (!at.found_existing) at.value_ptr.* = offset / sync_page_bytes;
+        if (offset / sync_page_bytes != at.value_ptr.*) gap = true;
+        return tio.vtable.fileWritePositional(ctx, file, header, data, splat, offset);
+    }
+
+    fn sync(ctx: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+        if (failing) return error.InputOutput;
+        syncs += 1;
+        _ = unsynced.swapRemove(file.handle);
+        return tio.vtable.fileSync(ctx, file);
+    }
+
+    fn setLength(
+        ctx: ?*anyopaque,
+        file: std.Io.File,
+        len: u64,
+    ) std.Io.File.SetLengthError!void {
+        return tio.vtable.fileSetLength(ctx, file, len);
+    }
+};
+
+/// One member that leads itself, on a copy of a given data directory, with
+/// two clients and a member connected.
+const Leader = struct {
+    tmp: std.testing.TmpDir,
+    node: *journal.Node,
+    cn: *ClusterNode,
+    jid: [16]u8,
+    wires: [3]FrameCapture = @splat(.{}),
+
+    const member = 0;
+
+    fn init(self: *Leader, from: std.Io.Dir, io: std.Io) !void {
+        self.* = .{
+            .tmp = std.testing.tmpDir(.{}),
+            .node = undefined,
+            .cn = undefined,
+            .jid = undefined,
+        };
+        try self.tmp.dir.createDir(tio, "data", .default_dir);
+        var walk = try from.walk(test_alloc);
+        defer walk.deinit();
+        const data = try self.tmp.dir.openDir(tio, "data", .{ .iterate = true });
+        while (try walk.next(tio)) |item| switch (item.kind) {
+            .directory => try data.createDir(tio, item.path, .default_dir),
+            .file => {
+                const bytes = try from.readFileAlloc(tio, item.path, test_alloc, .unlimited);
+                defer test_alloc.free(bytes);
+                try data.writeFile(tio, .{ .sub_path = item.path, .data = bytes });
+            },
+            else => {},
+        };
+        self.node = try journal.Node.open(test_alloc, io, data, .{ .now = &ckptFakeClock });
+        self.jid = self.node.journalIdByName("main").?;
+        self.cn = try ClusterNode.init(test_alloc, io, self.node, .{
+            .transport = undefined,
+            .address = "leader",
+        });
+        for (&self.wires, 0..) |*wire, i| try self.cn.conns.put(test_alloc, i, .{
+            .conn = wire.conn(),
+            .role = if (i == member) .member else .operator,
+            .member_id = if (i == member) @as([16]u8, @splat(7)) else null,
+        });
+    }
+
+    fn deinit(self: *Leader) void {
+        self.cn.deinit();
+        self.node.deinit();
+        for (&self.wires) |*wire| wire.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn template() !std.testing.TmpDir {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        test_ckpt_now = 1_700_000_000_000;
+        const data = try tmp.dir.openDir(tio, ".", .{ .iterate = true });
+        try journal.init(test_alloc, tio, data, &.{}, "main", &ckptFakeClock);
+        return tmp;
+    }
+
+    fn segment1(self: *Leader) ![]u8 {
+        var buf: [80]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "data/{x}/seg-00000001", .{self.jid});
+        return self.tmp.dir.readFileAlloc(tio, path, test_alloc, .unlimited);
+    }
+};
+
+test "entries that share a sync are the entries that were written one at a time" {
+    // The same writes, through a node that groups and one that does not: the
+    // segment and every connection must get the same bytes in the same order,
+    // and nothing may leave while a write it could speak of is not synced.
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.unsynced.deinit(test_alloc);
+
+    var nodes: [2]Leader = undefined;
+    var live: usize = 0;
+    defer for (nodes[0..live]) |*n| n.deinit();
+    var syncs: [2]usize = undefined;
+    for (&nodes, &syncs, 0..) |*n, *count, grouped| {
+        try n.init(template.dir, io);
+        live += 1;
+        // Opening leaves a fresh queue's header to the next sync.
+        SyncIo.unsynced.clearRetainingCapacity();
+        n.cn.grouping = grouped == 1;
+        SyncIo.syncs = 0;
+        var prng = std.Random.DefaultPrng.init(42);
+        const random = prng.random();
+        var payload: [9000]u8 = undefined;
+        for (0..200) |i| {
+            const client = 1 + i % 2;
+            const len = if (i % 17 == 0) random.uintLessThan(usize, 9000) else i % 90;
+            random.bytes(payload[0..len]);
+            var sent: usize = 0;
+            for (&n.wires) |*wire| sent += wire.frames.items.len;
+            // A refusal in between must not overtake the acks before it.
+            const name = if (i % 23 == 5) "nowhere" else "main";
+            try n.cn.onAppend(client, .{
+                .journal = name,
+                .payload = payload[0..len],
+                .ttl_ms = 0,
+            });
+            for (&n.wires) |*wire| sent -%= wire.frames.items.len;
+            // Whatever left just now left after a sync of what came before.
+            if (sent != 0) try std.testing.expect(n.cn.slots.items.len <= 1);
+            if (n.cn.slots.items.len == 0) try std.testing.expectEqual(0, SyncIo.unsynced.count());
+            // The loop ends a group whenever nobody else is waiting.
+            if (random.uintLessThan(u8, 12) == 0) try std.testing.expect(n.cn.commit());
+        }
+        try std.testing.expect(n.cn.commit());
+        try std.testing.expect(!SyncIo.gap);
+        try std.testing.expectEqual(0, SyncIo.unsynced.count());
+        try std.testing.expectEqual(0, n.node.queue.queued_bytes);
+        count.* = SyncIo.syncs;
+    }
+
+    const alone = try nodes[0].segment1();
+    defer test_alloc.free(alone);
+    const grouped = try nodes[1].segment1();
+    defer test_alloc.free(grouped);
+    try std.testing.expectEqualSlices(u8, alone, grouped);
+    for (&nodes[0].wires, &nodes[1].wires) |*a, *b| {
+        try std.testing.expectEqual(a.frames.items.len, b.frames.items.len);
+        for (a.frames.items, b.frames.items) |x, y| try std.testing.expectEqualSlices(u8, x, y);
+    }
+    try std.testing.expect(syncs[1] * 3 < syncs[0]);
+}
+
+test "a group whose sync fails acks nothing and broadcasts nothing" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    const io = SyncIo.init();
+    defer SyncIo.unsynced.deinit(test_alloc);
+    var n: Leader = undefined;
+    try n.init(template.dir, io);
+    defer n.deinit();
+    n.cn.grouping = true;
+    SyncIo.failing = true;
+    for (0..3) |_| {
+        try n.cn.onAppend(1, .{ .journal = "main", .payload = "x", .ttl_ms = 0 });
+    }
+    try std.testing.expectEqual(3, n.cn.slots.items.len);
+    try std.testing.expect(!n.cn.commit());
+    SyncIo.failing = false;
+    try std.testing.expectEqual(0, n.wires[Leader.member].frames.items.len);
+    try std.testing.expectEqual(3, n.wires[1].frames.items.len);
+    for (n.wires[1].frames.items) |frame| {
+        var msg = try message.decode(test_alloc, frame);
+        defer msg.deinit(test_alloc);
+        try std.testing.expectEqualStrings("failed", msg.ack.refusal);
+    }
+}
+
+test "a refused write of the leader stays queued, as it did when all of them were queued" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var n: Leader = undefined;
+    try n.init(template.dir, tio);
+    defer n.deinit();
+    const frozen = schema.keyIndex("journal.allow_append").?;
+    try n.node.changeSettings(n.jid, &.{.{ .key = frozen, .value = .{ .boolean = false } }});
+    try n.cn.onAppend(1, .{ .journal = "main", .payload = "later", .ttl_ms = 0 });
+    var msg = try message.decode(test_alloc, n.wires[1].frames.items[0]);
+    defer msg.deinit(test_alloc);
+    try std.testing.expectEqualStrings("journal_frozen", msg.ack.refusal);
+    try std.testing.expect(n.node.queue.queued_bytes != 0);
+    // A tick tries it again when a chain has moved, and only then.
+    try n.cn.onTick();
+    try std.testing.expect(n.node.queue.queued_bytes != 0);
+    try std.testing.expect(!n.cn.queueMayDrain());
+    try std.testing.expectEqual(Mailbox.never, n.cn.nextTick().?);
+    try n.node.changeSettings(n.jid, &.{.{ .key = frozen, .value = .{ .boolean = true } }});
+    try std.testing.expect(n.cn.queueMayDrain());
+    try std.testing.expectEqual(null, n.cn.nextTick());
+    // The bound still refuses, though the entry would not be queued.
+    n.node.queue.max_bytes = n.node.queue.queued_bytes + 100;
+    try n.cn.onAppend(1, .{ .journal = "main", .payload = "full", .ttl_ms = 0 });
+    var full = try message.decode(test_alloc, n.wires[1].frames.items[1]);
+    defer full.deinit(test_alloc);
+    try std.testing.expectEqualStrings("queue_full", full.ack.refusal);
+}
+
+test "a page that is sought is the page a full scan finds" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var n: Leader = undefined;
+    try n.init(template.dir, tio);
+    defer n.deinit();
+    // Epochs 1, 2 and 4 hold 3, 2 and 1 entries; epoch 3 holds none.
+    for ([_]usize{ 3, 2, 0, 1 }) |entries| {
+        for (0..entries) |_| {
+            try n.cn.onAppend(1, .{ .journal = "main", .payload = "some payload", .ttl_ms = 0 });
+        }
+        try n.cn.appendEpoch(.leader_lost);
+    }
+    // Twice, because an empty walk is remembered.
+    for (0..2) |_| for (0..7) |e| for (0..6) |seq| for ([_]u32{ 1, 700, 1 << 20 }) |max| {
+        const from: slot.Position = .{ .epoch = e, .seq = seq };
+        const Ctx = struct {
+            from: slot.Position,
+            max: u32,
+            page: *std.ArrayListUnmanaged(u8),
+            next: slot.Position,
+        };
+        var want = std.ArrayListUnmanaged(u8).empty;
+        defer want.deinit(test_alloc);
+        var ctx = Ctx{ .from = from, .max = max, .page = &want, .next = from };
+        n.node.store.scan(n.jid, &ctx, struct {
+            fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                if (slot.Position.order(sl.position(), c.from) == .lt) return;
+                const size = segment.recordSize(sl, en.?);
+                if (c.page.items.len > 0 and c.page.items.len + size > c.max) return error.Full;
+                segment.encodeRecord(sl, en.?, try c.page.addManyAsSlice(test_alloc, size));
+                c.next = sl.position().next();
+            }
+        }.cb) catch |err| try std.testing.expectEqual(error.Full, err);
+        const more = ctx.next;
+
+        const wire = &n.wires[1];
+        const seen = wire.frames.items.len;
+        try n.cn.onSyncReq(1, .{ .journal_id = n.jid, .from = from, .max_bytes = max });
+        var sync = try message.decode(test_alloc, wire.frames.items[seen]);
+        defer sync.deinit(test_alloc);
+        try std.testing.expectEqualSlices(u8, want.items, sync.sync_page.records);
+        try std.testing.expectEqual(more, sync.sync_page.next);
+
+        if (e == 0 and seq == 0) continue; // the wire read's "from the start"
+        try n.cn.onReadReq(1, .{
+            .journal = "main",
+            .from = from,
+            .include_stale = false,
+            .include_expired = false,
+            .max_bytes = max,
+        });
+        var read = try message.decode(test_alloc, wire.frames.items[seen + 1]);
+        defer read.deinit(test_alloc);
+        try std.testing.expectEqualSlices(u8, want.items, read.read_page.records);
+        const last = slot.Position.order(more, .{ .epoch = 4, .seq = 1 }) == .gt;
+        const end: slot.Position = .{ .epoch = 0, .seq = 0 };
+        try std.testing.expectEqual(if (last) end else more, read.read_page.next);
+    };
+}
+
+test "the pending-bytes probe agrees with the removal set it no longer builds" {
+    var fold = try chain.FoldState.init(test_alloc, false, @splat(1));
+    defer fold.deinit();
+    const cleanup = schema.keyIndex("stale.cleanup").?;
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    fold.head = .{ .epoch = 1, .seq = 64 };
+    for (1..65) |seq| try fold.entries.put(.{ .author = @splat(2), .author_seq = seq }, .{
+        .position = .{ .epoch = 1, .seq = seq },
+        .slot_ts_ms = seq,
+        .entry_hash = @splat(0),
+        .payload_len = random.uintLessThan(u32, 50),
+        .expires_at_ms = if (random.boolean()) random.uintLessThan(u64, 100) else null,
+        .ttl_action = if (random.boolean()) .delete else .mark_stale,
+        .stale_marked = random.boolean(),
+        .stale_position = null,
+        .removed = random.boolean(),
+    });
+    for ([_][]const u8{ "delete", "keep" }) |mode| {
+        const value = schema.enumValue(cleanup, mode) orelse continue;
+        try fold.settings.set(cleanup, .{ .enum_value = value });
+        for ([_][2]bool{ .{ false, false }, .{ false, true }, .{ true, true } }) |may| {
+            fold.may_expire_delete, fold.may_remove_stale = may;
+            for (0..101) |now| {
+                var want: u64 = 0;
+                if (expiry.canRemoveAnything(&fold.settings, may[0], may[1])) {
+                    const all = try fold.expiryCandidates(test_alloc);
+                    defer test_alloc.free(all);
+                    const set = try expiry.removalSet(
+                        test_alloc,
+                        all,
+                        fold.head.?,
+                        now,
+                        &fold.settings,
+                        false,
+                    );
+                    defer test_alloc.free(set);
+                    for (set) |se| want += fold.entries.get(se.id).?.payload_len;
+                }
+                for ([_]u64{ 0, 1, want, want + 1, 1 << 40 }) |cap| try std.testing.expectEqual(
+                    want >= cap,
+                    ClusterNode.removableReaches(&fold, now, cap),
+                );
+            }
+        }
+    }
+}
+
+test "the mailbox keeps every poster's order and puts a tick where it fell due" {
+    var tick_ms = std.atomic.Value(u32).init(1);
+    var mb = Mailbox{ .allocator = test_alloc, .tick_ms = &tick_ms };
+    defer mb.events.deinit(test_alloc);
+    defer mb.taken.deinit(test_alloc);
+
+    // Due before the post: the tick goes first. Not due: there is none.
+    mb.tick_at = 0;
+    try std.testing.expect(mb.post(tio, .{ .peer_gone = 1 }));
+    mb.setTick(tio, monotonicMs(tio) + 60_000);
+    try std.testing.expect(mb.post(tio, .{ .peer_gone = 2 }));
+    try std.testing.expect(try mb.wait(tio) == .tick);
+    try std.testing.expectEqual(1, (try mb.wait(tio)).peer_gone);
+    try std.testing.expectEqual(2, (try mb.wait(tio)).peer_gone);
+
+    // Several posters against a reader that sleeps in between, ticks and all.
+    mb.setTick(tio, 0);
+    const Poster = struct {
+        fn run(box: *Mailbox, who: u64) error{Canceled}!void {
+            for (0..2000) |i| {
+                while (!box.post(tio, .{ .peer_gone = who * 10_000 + i })) {}
+                if (i % 256 == 0) try std.Io.sleep(tio, .fromMilliseconds(1), .awake);
+            }
+        }
+    };
+    var group: std.Io.Group = .init;
+    defer group.cancel(tio);
+    for (0..4) |who| try group.concurrent(tio, Poster.run, .{ &mb, who });
+    var next: [4]u64 = @splat(0);
+    var left: usize = 4 * 2000;
+    var ticks: usize = 0;
+    while (left != 0) switch (try mb.wait(tio)) {
+        .tick => ticks += 1,
+        .peer_gone => |id| {
+            try std.testing.expectEqual(next[id / 10_000], id % 10_000);
+            next[id / 10_000] += 1;
+            left -= 1;
+        },
+        else => unreachable,
+    };
+    try std.testing.expect(ticks > 0);
+}
+
+test "skipped ticks come back at the times they would have had" {
+    var tick_ms = std.atomic.Value(u32).init(250);
+    var mb = Mailbox{ .allocator = test_alloc, .tick_ms = &tick_ms };
+    const base = monotonicMs(tio) + 100_000;
+    mb.tick_at = base;
+    mb.skipTicksUntil(tio, base - 1); // the next one is needed
+    try std.testing.expectEqual(base, mb.tick_at);
+    mb.skipTicksUntil(tio, base + 1);
+    try std.testing.expectEqual(base + 250, mb.tick_at);
+    mb.skipTicksUntil(tio, base + 1000);
+    try std.testing.expectEqual(base + 1000, mb.tick_at);
+    mb.skipTicksUntil(tio, Mailbox.never - 1);
+    mb.skipTicksUntil(tio, Mailbox.never);
+    try std.testing.expectEqual(Mailbox.never, mb.tick_at);
+    // Nothing has come due yet, so the very first one is still ahead.
+    mb.resumeTicks(tio);
+    try std.testing.expectEqual(base, mb.tick_at);
+    // Some would have passed: the next one of the same series.
+    mb.tick_at = Mailbox.never;
+    mb.skipped_from = base - 100_600;
+    mb.resumeTicks(tio);
+    try std.testing.expectEqual(0, (mb.tick_at - (base - 100_600)) % 250);
+    try std.testing.expect(mb.tick_at + 250 > monotonicMs(tio));
+    try std.testing.expect(mb.tick_at <= monotonicMs(tio) + 250);
 }

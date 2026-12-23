@@ -1680,6 +1680,15 @@ pub const LoopWorld = struct {
         try self.pump();
     }
 
+    /// Hands node `i` a frame from its operator connection.
+    pub fn deliverOwn(self: *LoopWorld, i: usize, m: net.message.Message) !void {
+        const body = try self.allocator.alloc(u8, net.message.encodedLen(m));
+        defer self.allocator.free(body);
+        net.message.encode(m, body);
+        const conn_id = self.conn_ids.items[self.wireIndex(i, i)] orelse return error.NoConn;
+        self.nodes.items[i].cn.simDeliver(conn_id, body);
+    }
+
     pub fn memberId(self: *LoopWorld, i: usize) [16]u8 {
         return self.nodes.items[i].node.member_id;
     }
@@ -1987,4 +1996,118 @@ test "LoopWorld: a joiner adopts the cluster's heartbeat cadence before it is su
     try std.testing.expectEqual(@as(usize, 2), world.memberCount(0));
     try std.testing.expectEqual(@as(usize, 2), world.memberCount(1));
     try world.assertConverged();
+}
+
+test "LoopWorld: bursts that share syncs replicate and ack as single writes do" {
+    const text: [500]u8 = @splat(0x70);
+    // Clients of the leader and of both followers write in bursts. One world
+    // syncs every entry alone, the other the way the running loop does. The
+    // entries, their positions and every client's acks must be the same.
+    const Outcome = struct {
+        acks: [3]std.ArrayListUnmanaged(net.message.Ack) = @splat(.empty),
+        chain: std.ArrayListUnmanaged(entry.Id) = .empty,
+    };
+    var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .limited(8) });
+    defer owned.deinit();
+    const oio = owned.io();
+    const admission = schema.keyIndex("cluster.admission").?;
+    const genesis = [_]validate.Change{.{
+        .key = admission,
+        .value = .{ .enum_value = schema.enumValue(admission, "open").? },
+    }};
+    var outcomes: [2]Outcome = @splat(.{});
+    defer for (&outcomes) |*o| {
+        for (&o.acks) |*list| list.deinit(test_alloc);
+        o.chain.deinit(test_alloc);
+    };
+    for (&outcomes, 0..) |*outcome, grouped| {
+        var world = try LoopWorld.init(test_alloc, oio, 3, &genesis);
+        defer world.deinit();
+        try world.connect(1, 0);
+        try world.connect(2, 0);
+        for (0..8) |_| try world.tick();
+        try world.assertConverged();
+
+        for (world.nodes.items, 0..) |*n, i| {
+            n.node.store.fsync = .every;
+            n.node.queue.fsync = .every;
+            if (grouped == 1) n.cn.simGroup(true);
+            // The operator connection's frames stay on its wire, to be read.
+            world.links.items[world.wireIndex(i, i)] = true;
+            try world.deliverOwn(i, .{ .hello = .{
+                .member_id = n.node.member_id,
+                .public_key = n.node.keypair.public_key.toBytes(),
+                .genesis_hash = @splat(0),
+                .address = "",
+            } });
+        }
+        for (0..12) |round| {
+            // The leader handles its own clients' burst before the forwards.
+            for ([_]usize{ 1, 2, 0 }) |i| for (0..round % 5 + 3) |k| {
+                const journal_name = if (k == 4) "nowhere" else "main";
+                try world.deliverOwn(i, .{ .append = .{
+                    .journal = journal_name,
+                    .payload = text[0 .. (round * 37 + k * 101) % 500],
+                    .ttl_ms = 0,
+                } });
+            };
+            for (world.nodes.items) |*n| n.cn.simGroup(false);
+            var moved = true;
+            while (moved) {
+                moved = false;
+                // Every frame a member has waiting is one burst.
+                for (0..3) |to| for (0..3) |from| {
+                    if (from == to) continue;
+                    const wire = &world.wires.items[world.wireIndex(from, to)];
+                    const conn_id = world.conn_ids.items[world.wireIndex(to, from)] orelse continue;
+                    while (wire.frames.items.len != 0) {
+                        const body = wire.frames.orderedRemove(0);
+                        defer test_alloc.free(body);
+                        moved = true;
+                        world.nodes.items[to].cn.simDeliver(conn_id, body);
+                    }
+                    world.nodes.items[to].cn.simGroup(false);
+                };
+            }
+        }
+        const jid = world.nodes.items[0].node.journalIdByName("main").?;
+        for (world.nodes.items, &outcome.acks, 0..) |*n, *acks, i| {
+            try std.testing.expectEqual(0, n.node.queue.queued_bytes);
+            const wire = &world.wires.items[world.wireIndex(i, i)];
+            for (wire.frames.items[1..]) |body| {
+                var msg = try net.message.decode(test_alloc, body);
+                defer msg.deinit(test_alloc);
+                var ack = msg.ack;
+                // Ids start with a member's random key; its number will do.
+                ack.id.author = @splat(0);
+                ack.refusal = if (ack.refusal.len == 0) "" else "refused";
+                try acks.append(test_alloc, ack);
+            }
+            var chain_ids = std.ArrayListUnmanaged(entry.Id).empty;
+            defer chain_ids.deinit(test_alloc);
+            const Ctx = struct { ids: *std.ArrayListUnmanaged(entry.Id), world: *LoopWorld };
+            try n.node.readRange(jid, null, null, true, true, Ctx{
+                .ids = &chain_ids,
+                .world = world,
+            }, struct {
+                fn on(c: Ctx, _: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                    var id = en.?.id();
+                    for (0..3) |m| {
+                        if (!std.mem.eql(u8, &id.author, &c.world.memberId(m))) continue;
+                        id.author = @splat(@intCast(m));
+                        break;
+                    }
+                    try c.ids.append(test_alloc, id);
+                }
+            }.on);
+            if (i == 0) try outcome.chain.appendSlice(test_alloc, chain_ids.items);
+            try std.testing.expectEqualDeep(outcome.chain.items, chain_ids.items);
+        }
+    }
+    try std.testing.expect(outcomes[0].chain.items.len > 150);
+    try std.testing.expectEqualDeep(outcomes[0].chain.items, outcomes[1].chain.items);
+    for (&outcomes[0].acks, &outcomes[1].acks) |*a, *b| {
+        try std.testing.expect(a.items.len > 50);
+        try std.testing.expectEqualDeep(a.items, b.items);
+    }
 }
