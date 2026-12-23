@@ -54,19 +54,19 @@ pub fn verify(
 pub fn accept(items: []const Item, ok: []bool) void {
     std.debug.assert(items.len == ok.len);
     var at: usize = 0;
-    while (items.len - at > small) {
+    while (items.len - at > short) {
         const n = @min(batch, items.len - at);
         acceptBatch(batch, items[at..][0..n], items[at..], ok[at..][0..n]);
         at += n;
     }
-    if (at < items.len) acceptBatch(small, items[at..], items[at..], ok[at..]);
+    if (at < items.len) acceptBatch(short, items[at..], items[at..], ok[at..]);
 }
 
 /// Signatures that share an inversion, which costs them about four
 /// additions each. Safe builds fill a batch's stack with a pattern first, so
 /// a short call uses the smaller size.
 const batch = 256;
-const small = 8;
+const short = 8;
 
 fn acceptBatch(comptime cap: usize, items: []const Item, rest: []const Item, ok: []bool) void {
     var ks: [cap][32]u8 = undefined;
@@ -78,6 +78,9 @@ fn acceptBatch(comptime cap: usize, items: []const Item, rest: []const Item, ok:
     var points: [cap]edwards.Point = undefined;
     var owner: [cap]u8 = undefined;
     var count: usize = 0;
+    var groups: Groups(cap) = .{};
+    var run: SmallRun = .{};
+    defer run.releaseAll();
     for (items, ok, ks[0..items.len], 0..) |*item, *o, *k, i| {
         o.* = false;
         const s = item.signature[32..64];
@@ -94,24 +97,34 @@ fn acceptBatch(comptime cap: usize, items: []const Item, rest: []const Item, ok:
             wide += 1;
         } else {
             const slot = acquire(item.key) orelse continue;
-            defer release(slot);
-            points[count] = edwards.doubleScalar(s.*, k.*, &slot.odd);
-            owner[count] = @intCast(i);
+            if (ifma.supported()) {
+                run.add(slot, s.*, k.*, @intCast(i));
+                if (run.len == 8) run.run(&groups);
+            } else {
+                defer release(slot);
+                points[count] = edwards.doubleScalar(s.*, k.*, &slot.odd);
+                owner[count] = @intCast(i);
+                count += 1;
+            }
+        }
+    }
+    if (run.len > 0) run.run(&groups);
+    // With lanes, a few signatures alone spread over all of them; any more
+    // take one lane each.
+    if (ifma.supported() and (wide > 4 or (wide > 0 and groups.len > 0))) {
+        wideLanes(cap, &groups, jobs[0..wide]);
+    } else if (ifma.supported()) {
+        if (wide > 0) sumWide(&groups, jobs[0..wide]);
+    } else {
+        for (jobs[0..wide]) |*job| {
+            points[count] = .identity;
+            edwards.addWide(&points[count], &base_table, &job.s);
+            edwards.addWide(&points[count], job.table, &job.k);
+            owner[count] = job.item;
             count += 1;
         }
     }
-    if (ifma.supported() and wide > 4) {
-        acceptLanes(cap, items, ok, jobs[0..wide]);
-    } else {
-        var done: usize = 0;
-        while (done < wide) {
-            const n = if (ifma.supported()) wide - done else 1;
-            sumWide(jobs[done..][0..n], points[count..][0..n]);
-            for (jobs[done..][0..n], owner[count..][0..n]) |*job, *o| o.* = job.item;
-            count += n;
-            done += n;
-        }
-    }
+    groups.finish(items, ok);
     if (count == 0) return;
     // One inversion for all, by Montgomery's trick.
     var before: [cap]edwards.Fe = undefined;
@@ -180,8 +193,8 @@ fn challenges(items: []const Item, out: [][32]u8) void {
 /// Up to eight challenges at once, if every message pads to two blocks, as
 /// every slot and entry header does.
 fn challengeLanes(items: []const Item, out: [][32]u8, padded: *[8][2][128]u8) bool {
-    for (padded, 0..) |*blocks, i| {
-        const item = &items[@min(i, items.len - 1)];
+    // Lanes past the items hash what they last held, and nobody reads it.
+    for (padded[0..items.len], items) |*blocks, *item| {
         const len = 64 + item.message.len;
         if (len < 112 or len > 239) return false;
         const bytes: *[256]u8 = @ptrCast(blocks);
@@ -268,12 +281,14 @@ const Slot = struct {
     /// an empty slot, which no key's tag is.
     tag: std.atomic.Value(u64),
     last_use: std.atomic.Value(u32),
-    /// Signatures the key was asked for since it took the slot.
-    uses: std.atomic.Value(u32),
+    /// What the small tables have cost since the key took the slot, in
+    /// thousands of instructions: the rent `lookup` weighs against a table.
+    spent: std.atomic.Value(u32),
     // Written while refs is -1, read while holding a reference.
     key: [32]u8,
     minus_a: edwards.Point,
     odd: edwards.Odd,
+    small: edwards.Small,
 };
 
 /// A key that has a large table, which it keeps for the life of the process.
@@ -366,7 +381,13 @@ fn lookup(key: *const [32]u8, rest: []const Item) ?*const edwards.Wide {
     defer release(slot);
     var n: u32 = 0;
     for (rest) |*item| n += @intFromBool(std.mem.eql(u8, item.key, key));
-    if (slot.uses.fetchAdd(n, .monotonic) +| n < threshold()) return null;
+    const lanes = ifma.supported();
+    // Measured costs: a lane run of up to eight, a portable signature, and
+    // the large tables, in thousands of instructions.
+    const rent = if (lanes) 300 * ((n + 7) / 8) else 450 * n;
+    const one: u32 = if (lanes) 3_000 else 16_000;
+    const buy = if (base_build.state.load(.monotonic) == ready) one else 2 * one;
+    if (slot.spent.fetchAdd(rent, .monotonic) +| rent < buy) return null;
     return widen(slot);
 }
 
@@ -376,13 +397,6 @@ fn readyTable(key: *const [32]u8) ?*const edwards.Wide {
         if (w.build.state.load(.acquire) == ready and std.mem.eql(u8, &w.key, key)) return t;
     }
     return null;
-}
-
-/// The uses of a key after which the small table would have cost what the
-/// large ones do; with lanes a table is cheaper and a small-table use dearer.
-fn threshold() u32 {
-    const one: u32 = if (ifma.supported()) 7 else 43;
-    return if (base_build.state.load(.monotonic) == ready) one else 2 * one;
 }
 
 /// The slot key's table, built with whichever threads want it too. Null when
@@ -469,6 +483,7 @@ fn insert(key: *const [32]u8) ?*Slot {
     a.clearCofactor().rejectIdentity() catch return null;
     const minus_a: edwards.Point = .fromStd(a.neg());
     const odd = edwards.buildOdd(minus_a);
+    const fours = edwards.buildSmall(minus_a);
     lock();
     defer unlock();
     if (find(key)) |slot| return slot; // another thread was first
@@ -483,10 +498,11 @@ fn insert(key: *const [32]u8) ?*Slot {
     const slot = victim orelse return null;
     if (slot.refs.cmpxchgStrong(0, -1, .acquire, .monotonic) != null) return null;
     slot.tag.store(tagOf(key), .monotonic);
-    slot.uses.store(0, .monotonic);
+    slot.spent.store(0, .monotonic);
     slot.key = key.*;
     slot.minus_a = minus_a;
     slot.odd = odd;
+    slot.small = fours;
     slot.refs.store(1, .release);
     return slot;
 }
@@ -495,17 +511,9 @@ fn insert(key: *const [32]u8) ?*Slot {
 // sB - kA from the large tables
 // ---------------------------------------------------------------------------
 
-/// The points of up to four signatures. With lanes, each signature spreads
-/// its 64 additions over two, four or all eight of them.
-fn sumWide(jobs: []const Job, out: []edwards.Point) void {
-    if (!ifma.supported()) {
-        for (jobs, out) |*job, *p| {
-            p.* = .identity;
-            edwards.addWide(p, &base_table, &job.s);
-            edwards.addWide(p, job.table, &job.k);
-        }
-        return;
-    }
+/// Up to four signatures from the large tables, each spread over two, four
+/// or all eight lanes and summed by folding them.
+fn sumWide(groups: anytype, jobs: []const Job) void {
     std.debug.assert(jobs.len <= 4);
     const split: usize = if (jobs.len == 1) 8 else if (jobs.len == 2) 4 else 2;
     const rows = 32 / split;
@@ -518,12 +526,10 @@ fn sumWide(jobs: []const Job, out: []edwards.Point) void {
     }
     ifma.loadDigits(&w, &lanes);
     ifma.addEntries(&w, 2 * rows);
-    for ([_]*ifma.Fe8{ &w.x, &w.y, &w.z }) |fe| ifma.tighten(fe);
-    for (out, 0..) |*p, i| {
-        p.* = w.point(i * split);
-        for (1..split) |part|
-            p.* = p.addCached(&w.point(i * split + part).cached(), false).point();
-    }
+    ifma.fold(&w, split);
+    var members: [4]u8 = undefined;
+    for (jobs, members[0..jobs.len]) |*job, *m| m.* = job.item;
+    groups.addSpread(&w, members[0..jobs.len], split);
 }
 
 fn startLanes(w: *ifma.Work) void {
@@ -548,42 +554,124 @@ fn setLane(
     @memcpy(lanes[lane][32..][0..rows], job.k[first..][0..rows]);
 }
 
-/// Computes and compares, eight signatures per group.
-fn acceptLanes(comptime cap: usize, items: []const Item, ok: []bool, jobs: []const Job) void {
-    const groups = std.math.divCeil(usize, jobs.len, 8) catch unreachable;
-    var x: [cap / 8]ifma.Fe8 = undefined;
-    var y: [cap / 8]ifma.Fe8 = undefined;
-    var z: [cap / 8]ifma.Fe8 = undefined;
-    var inverse: [cap / 8]ifma.Fe8 = undefined;
+/// sB - kA of wide jobs, eight per group.
+fn wideLanes(comptime cap: usize, groups: *Groups(cap), jobs: []const Job) void {
     var w: ifma.Work = undefined;
     var lanes: [8][64]u8 = undefined;
-    for (0..groups) |g| {
+    var at: usize = 0;
+    while (at < jobs.len) : (at += 8) {
         startLanes(&w);
+        var members: [8]u8 = undefined;
+        const n = @min(8, jobs.len - at);
         for (0..8) |lane| {
-            setLane(&w, &lanes, lane, &jobs[@min(8 * g + lane, jobs.len - 1)], 0, 32);
+            const job = &jobs[at + @min(lane, n - 1)];
+            setLane(&w, &lanes, lane, job, 0, 32);
+            members[lane] = job.item;
         }
         ifma.loadDigits(&w, &lanes);
         ifma.addEntries(&w, 64);
-        for ([_]*ifma.Fe8{ &x[g], &y[g], &z[g] }, [_]*ifma.Fe8{ &w.x, &w.y, &w.z }) |to, from| {
-            to.* = from.*;
-            ifma.tighten(to);
-        }
+        groups.add(&w, members[0..n]);
     }
-    if (!ifma.invert(z[0..groups], inverse[0..groups])) return;
-    for (0..groups) |g| {
-        ifma.mul(&x[g], &x[g], &inverse[g]);
-        ifma.mul(&y[g], &y[g], &inverse[g]);
-        const on = ifma.onCurve(&x[g], &y[g]);
-        var px: [4]ifma.Lanes = undefined;
-        var py: [4]ifma.Lanes = undefined;
-        ifma.pack(&px, &x[g]);
-        ifma.pack(&py, &y[g]);
-        for (jobs[8 * g .. @min(8 * g + 8, jobs.len)], 0..) |*job, lane| {
-            const words: [4]u64 = .{ py[0][lane], py[1][lane], py[2][lane], py[3][lane] };
-            const r = items[job.item].signature[0..32];
-            ok[job.item] = on[lane] and encodes(r, words, px[0][lane]);
-        }
+}
+
+/// Signatures whose key has no large table, up to eight run together in the
+/// lanes from the keys' small tables: four doublings and two additions per
+/// four bits, the same in every lane.
+const SmallRun = struct {
+    slots: [8]*Slot = undefined,
+    s: [8][64]i8 = undefined,
+    k: [8][64]i8 = undefined,
+    items: [8]u8 = undefined,
+    len: usize = 0,
+
+    /// Takes the slot reference until the run.
+    fn add(r: *SmallRun, slot: *Slot, s: [32]u8, k: [32]u8, item: u8) void {
+        r.slots[r.len] = slot;
+        r.s[r.len] = edwards.radix16(s);
+        r.k[r.len] = edwards.radix16(k);
+        r.items[r.len] = item;
+        r.len += 1;
     }
+
+    fn run(r: *SmallRun, groups: anytype) void {
+        var w: ifma.Work = undefined;
+        w.reset();
+        w.stride = 0;
+        for (0..8) |lane| {
+            const i = @min(lane, r.len - 1);
+            w.row[0][lane] = @intFromPtr(&edwards.base_small);
+            w.row[1][lane] = @intFromPtr(&r.slots[i].small);
+            for (0..64) |d| {
+                w.digit[2 * d][lane] = r.s[i][63 - d];
+                w.digit[2 * d + 1][lane] = r.k[i][63 - d];
+            }
+        }
+        ifma.addEntriesFrom(&w, 0, 2);
+        for (1..64) |d| {
+            ifma.double(&w, 4);
+            ifma.addEntriesFrom(&w, 2 * d, 2);
+        }
+        groups.add(&w, r.items[0..r.len]);
+        r.releaseAll();
+    }
+
+    fn releaseAll(r: *SmallRun) void {
+        for (r.slots[0..r.len]) |slot| release(slot);
+        r.len = 0;
+    }
+};
+
+/// Lane results waiting for one shared inversion and the comparison.
+fn Groups(comptime cap: usize) type {
+    const most = cap / 8 + 2; // full wide groups, a partial one and a small run
+    return struct {
+        x: [most]ifma.Fe8 = undefined,
+        y: [most]ifma.Fe8 = undefined,
+        z: [most]ifma.Fe8 = undefined,
+        items: [most][8]u8 = undefined,
+        counts: [most]usize = undefined,
+        /// Lanes from one member's result to the next.
+        spread: [most]usize = undefined,
+        len: usize = 0,
+
+        fn add(g: *@This(), w: *const ifma.Work, members: []const u8) void {
+            g.addSpread(w, members, 1);
+        }
+
+        fn addSpread(g: *@This(), w: *const ifma.Work, members: []const u8, spread: usize) void {
+            for ([_]*ifma.Fe8{ &g.x[g.len], &g.y[g.len], &g.z[g.len] }, [_]*const ifma.Fe8{
+                &w.x, &w.y, &w.z,
+            }) |to, from| {
+                to.* = from.*;
+                ifma.tighten(to);
+            }
+            @memcpy(g.items[g.len][0..members.len], members);
+            g.counts[g.len] = members.len;
+            g.spread[g.len] = spread;
+            g.len += 1;
+        }
+
+        fn finish(g: *@This(), items: []const Item, ok: []bool) void {
+            if (g.len == 0) return;
+            var inverse: [most]ifma.Fe8 = undefined;
+            if (!ifma.invert(g.z[0..g.len], inverse[0..g.len])) return;
+            for (0..g.len) |n| {
+                ifma.mul(&g.x[n], &g.x[n], &inverse[n]);
+                ifma.mul(&g.y[n], &g.y[n], &inverse[n]);
+                const on = ifma.onCurve(&g.x[n], &g.y[n]);
+                var px: [4]ifma.Lanes = undefined;
+                var py: [4]ifma.Lanes = undefined;
+                ifma.pack(&px, &g.x[n]);
+                ifma.pack(&py, &g.y[n]);
+                for (g.items[n][0..g.counts[n]], 0..) |item, member| {
+                    const lane = member * g.spread[n];
+                    const words: [4]u64 = .{ py[0][lane], py[1][lane], py[2][lane], py[3][lane] };
+                    const r = items[item].signature[0..32];
+                    ok[item] = on[lane] and encodes(r, words, px[0][lane]);
+                }
+            }
+        }
+    };
 }
 
 // ---------------------------------------------------------------------------

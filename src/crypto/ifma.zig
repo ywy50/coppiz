@@ -91,7 +91,7 @@ pub const Work = extern struct {
     /// Bytes from a row to the next one of the same parity.
     stride: u64,
     /// The signed table index each lane adds at each step.
-    digit: [64][8]i8,
+    digit: [128][8]i8,
 
     /// Puts every lane at the identity.
     pub fn reset(w: *Work) void {
@@ -120,6 +120,9 @@ const Constants = extern struct {
     /// 1024p: limb 0, then the others.
     bias0: u64 = 1024 * (edwards.mask51 - 18),
     bias1: u64 = 1024 * edwards.mask51,
+    /// 2048p, for a difference whose subtrahend is a sum of two products.
+    big0: u64 = 2048 * (edwards.mask51 - 18),
+    big1: u64 = 2048 * edwards.mask51,
     /// 2p, the largest multiple with 52-bit limbs: limb 0, then the others.
     twice0: u64 = 2 * (edwards.mask51 - 18),
     twice1: u64 = 2 * edwards.mask51,
@@ -219,13 +222,20 @@ fn add(comptime to: Regs, comptime a: Regs, comptime b: Regs) []const u8 {
 
 /// a - b + 1024p. The difference may wrap, the sum cannot.
 fn sub(comptime to: Regs, comptime a: Regs, comptime b: Regs) []const u8 {
+    return subWith(.{ "bias0", "bias1" }, to, a, b);
+}
+
+fn subWith(
+    comptime bias: [2][]const u8,
+    comptime to: Regs,
+    comptime a: Regs,
+    comptime b: Regs,
+) []const u8 {
     comptime {
         var s: []const u8 = "";
         for (to, a, b, 0..) |r, x, y, i| s = s ++
             ins("vpsubq #, #, #", .{ y, x, tmp }) ++
-            ins("vpaddq " ++ constant(if (i == 0) "bias0" else "bias1") ++ "{1to8}, #, #", .{
-                tmp, r,
-            });
+            ins("vpaddq " ++ constant(bias[@min(i, 1)]) ++ "{1to8}, #, #", .{ tmp, r });
         return s;
     }
 }
@@ -368,6 +378,124 @@ const step_text = blk: {
     break :blk s ++ "addq $8, %%rdi\ncmpq %[end], %%rdi\njne 1b\nkmovq %%r12, %%k1\nvzeroupper\n";
 };
 
+/// One doubling of each lane's point, in completed form as `edwards.double`.
+/// X, Y and Z may be raw; they come out raw, and T tight when `with_t`.
+fn doubleText(comptime with_t: bool) []const u8 {
+    comptime {
+        @setEvalBranchQuota(2_000_000);
+        // Bounds: squares of tight values are raw; 2zz + xx - yy + 1024p and
+        // yy - xx + 1024p stay below 2^62.3, ss - (xx + yy) + 2048p below
+        // 2^62.5; carry takes any of them to tight.
+        var s: []const u8 = load(left, "x") ++ carry(left) ++ load(right, "y") ++ carry(right) ++
+            add(kept, left, right) ++ carry(kept) ++
+            mulRaw(left, left) ++ store("f", raw) ++
+            mulRaw(right, right) ++ store("g", raw) ++
+            mulRaw(kept, kept) ++ store("s", raw) ++
+            load(left, "z") ++ carry(left) ++ mulRaw(left, left);
+        // raw = zz. F = 2zz + xx - yy, G = yy - xx, H = yy + xx, E = ss - H.
+        s = s ++ load(spare, "f") ++ load(left, "g") ++
+            add(right, raw, raw) ++ add(right, right, spare) ++ sub(right, right, left) ++
+            sub(kept, left, spare) ++ add(left, left, spare) ++
+            load(raw, "s") ++ subWith(.{ "big0", "big1" }, raw, raw, left) ++
+            carry(right) ++ carry(kept) ++ carry(left) ++ carry(raw) ++ store("f", raw);
+        // E in memory, F in right, G in kept, H in left.
+        s = s ++ mulRaw(kept, left) ++ store("y", raw) ++
+            mulRaw(right, kept) ++ store("z", raw) ++
+            load(kept, "f") ++ mulRaw(kept, right) ++ store("x", raw);
+        if (with_t) s = s ++ mulRaw(kept, left) ++ carry(raw) ++ store("t", raw);
+        return s;
+    }
+}
+
+/// Doubles each lane's point n times.
+pub fn double(w: *Work, n: usize) void {
+    if (comptime !compiled) unreachable;
+    std.debug.assert(n > 0);
+    const text = comptime load_constants ++ "testq %%rcx, %%rcx\njz 2f\n1:\n" ++
+        doubleText(false) ++ "decq %%rcx\njnz 1b\n2:\n" ++ doubleText(true) ++ "vzeroupper\n";
+    _ = asm volatile (text
+        : [_] "={rcx}" (-> usize),
+        : [w] "r" (w),
+          [c] "r" (&constants),
+          [_] "{rcx}" (n - 1),
+        : clobbers);
+}
+
+/// Lane i ^ m, for the three rounds of `fold`, and 2d broadcast.
+const fold_constants: extern struct {
+    lanes: [3][8]u64 = blk: {
+        var r: [3][8]u64 = undefined;
+        for (&r, 0..) |*row, round| for (row, 0..) |*x, lane| {
+            x.* = lane ^ (1 << round);
+        };
+        break :blk r;
+    },
+    d2: [5]u64 = edwards.d2,
+} = .{};
+
+/// Each lane adds the point of lane i ^ m: the full addition of `edwards`,
+/// with (Y - X), (Y + X), T and Z of the other lane by permutation.
+fn foldText(comptime round: usize) []const u8 {
+    comptime {
+        @setEvalBranchQuota(2_000_000);
+        const perm = 29;
+        const f = struct {
+            fn permute(comptime to: Regs, comptime from: Regs) []const u8 {
+                var t: []const u8 = "";
+                for (to, from) |r, x| t = t ++ ins("vpermq #, #, #", .{ x, perm, r });
+                return t;
+            }
+        };
+        var s: []const u8 = ins(std.fmt.comptimePrint("vmovdqu64 {d}(%[f]), #", .{
+            64 * round,
+        }), .{perm}) ++
+            load(left, "x") ++ carry(left) ++ load(right, "y") ++ carry(right) ++
+            sub(kept, right, left) ++ carry(kept) ++ add(left, right, left) ++ carry(left) ++
+            store("s", left) ++
+            // A = (Y - X)(Y' - X'), then B = (Y + X)(Y' + X').
+            f.permute(right, kept) ++ mulRaw(kept, right) ++ store("f", raw) ++
+            load(left, "s") ++ f.permute(right, left) ++ mulRaw(left, right) ++
+            load(spare, "f") ++ sub(left, raw, spare) ++ add(right, raw, spare) ++
+            carry(left) ++ carry(right) ++ store("f", left) ++ store("g", right) ++
+            // C = T T' 2d, D = 2 Z Z'; F = D - C, G = D + C.
+            load(left, "t") ++ f.permute(right, left) ++ mulRaw(left, right) ++ carry(raw) ++
+            move(left, raw);
+        for (right, 0..) |r, i| s = s ++
+            ins(std.fmt.comptimePrint("vpbroadcastq {d}(%[f]), #", .{
+                @offsetOf(@TypeOf(fold_constants), "d2") + 8 * i,
+            }), .{r});
+        s = s ++ mulRaw(left, right) ++ store("s", raw) ++
+            load(left, "z") ++ carry(left) ++ f.permute(right, left) ++ mulRaw(left, right) ++
+            add(raw, raw, raw) ++ load(spare, "s") ++ sub(left, raw, spare) ++
+            add(right, raw, spare) ++ carry(left) ++ carry(right) ++
+            // E in f, H in g, F in left, G in right.
+            load(kept, "f") ++ mulRaw(kept, left) ++ store("x", raw) ++
+            mulRaw(left, right) ++ store("z", raw) ++
+            load(left, "g") ++ mulRaw(right, left) ++ store("y", raw) ++
+            mulRaw(kept, left) ++ carry(raw) ++ store("t", raw);
+        return s;
+    }
+}
+
+/// Sums the points of each aligned block of `width` lanes (2, 4 or 8) into
+/// every lane of the block. X, Y and Z may be raw; T is tight.
+pub fn fold(w: *Work, width: usize) void {
+    if (comptime !compiled) unreachable;
+    const texts = comptime blk: {
+        var t: [3][]const u8 = undefined;
+        for (&t, 0..) |*x, round| x.* = load_constants ++ foldText(round) ++ "vzeroupper\n";
+        break :blk t;
+    };
+    inline for (texts, 0..) |text, round| {
+        if (width > 1 << round) asm volatile (text
+            :
+            : [w] "r" (w),
+              [c] "r" (&constants),
+              [f] "r" (&fold_constants),
+            : clobbers);
+    }
+}
+
 const clobbers: std.lang.assembly.Clobbers = .{
     // zig fmt: off
     .zmm0 = true, .zmm1 = true, .zmm2 = true, .zmm3 = true, .zmm4 = true, .zmm5 = true,
@@ -383,8 +511,13 @@ const clobbers: std.lang.assembly.Clobbers = .{
 /// selects. Every address read is `row + stride * (step / 2)` plus at most 128
 /// entries; the caller vouches for those rows.
 pub fn addEntries(w: *Work, steps: usize) void {
+    addEntriesFrom(w, 0, steps);
+}
+
+/// `addEntries` for the digits of steps `first` to `first + steps - 1`.
+pub fn addEntriesFrom(w: *Work, first: usize, steps: usize) void {
     if (comptime !compiled) unreachable;
-    std.debug.assert(steps > 0 and steps <= w.digit.len);
+    std.debug.assert(steps > 0 and first + steps <= w.digit.len);
     comptime var c = clobbers;
     inline for (.{ "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "r12" }) |r|
         @field(c, r) = true;
@@ -392,8 +525,8 @@ pub fn addEntries(w: *Work, steps: usize) void {
         : [_] "={rdi}" (-> usize),
         : [w] "r" (w),
           [c] "r" (&constants),
-          [end] "r" (8 * steps),
-          [_] "{rdi}" (@as(usize, 0)),
+          [end] "r" (8 * (first + steps)),
+          [_] "{rdi}" (8 * first),
         : c);
 }
 
@@ -575,21 +708,12 @@ pub fn invert(z: []const Fe8, out: []Fe8) bool {
         o.* = acc;
         mul(&acc, &acc, v);
     }
-    var before: [8]edwards.Fe = undefined;
-    var all = edwards.one;
-    for (&before, 0..) |*b, i| {
-        b.* = all;
-        all = edwards.mul(all, laneOf(&acc, i));
+    var words: [4]Lanes = undefined;
+    pack(&words, &acc);
+    for (0..8) |lane| {
+        if (words[0][lane] | words[1][lane] | words[2][lane] | words[3][lane] == 0) return false;
     }
-    if (@as(u256, @bitCast(edwards.pack(all))) == 0) return false;
-    all = edwards.invert(all);
-    var i: usize = 8;
-    while (i > 0) {
-        i -= 1;
-        const inverse = edwards.mul(all, before[i]);
-        all = edwards.mul(all, laneOf(&acc, i));
-        for (&acc, inverse) |*limb, v| limb[i] = v;
-    }
+    acc = invertLanes(&acc);
     var n = z.len;
     while (n > 0) {
         n -= 1;
@@ -597,6 +721,58 @@ pub fn invert(z: []const Fe8, out: []Fe8) bool {
         mul(&acc, &acc, &z[n]);
     }
     return true;
+}
+
+/// 1 / a in each lane, by the chain of `edwards.invert`. `a` is tight.
+pub fn invertLanes(a: *const Fe8) Fe8 {
+    // In place on five values: safe builds fill every fresh local first.
+    var a2: Fe8 = undefined;
+    var a9: Fe8 = undefined;
+    var a11: Fe8 = undefined;
+    var e: Fe8 = undefined;
+    var t: Fe8 = undefined;
+    squareN(&a2, a, 1);
+    squareN(&a9, &a2, 2);
+    mul(&a9, &a9, a);
+    mul(&a11, &a9, &a2);
+    squareN(&e, &a11, 1);
+    mul(&e, &e, &a9); // a^(2^5 - 1), and so on below
+    squareN(&t, &e, 5);
+    mul(&e, &t, &e); // 10
+    squareN(&t, &e, 10);
+    mul(&t, &t, &e); // 20
+    squareN(&a2, &t, 20);
+    mul(&t, &a2, &t); // 40
+    squareN(&t, &t, 10);
+    mul(&e, &t, &e); // 50
+    squareN(&t, &e, 50);
+    mul(&t, &t, &e); // 100
+    squareN(&a2, &t, 100);
+    mul(&t, &a2, &t); // 200
+    squareN(&t, &t, 50);
+    mul(&t, &t, &e); // 250
+    squareN(&t, &t, 5);
+    mul(&t, &t, &a11);
+    return t;
+}
+
+/// r = a^(2^n), tight, for a with limbs below 2^52 and n > 0.
+pub fn squareN(r: *Fe8, a: *const Fe8, n: usize) void {
+    if (comptime !compiled) unreachable;
+    std.debug.assert(n > 0);
+    const text = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk load_constants ++ loadFrom(left, "%[a]", 0) ++ "1:\n" ++
+            mulRaw(left, left) ++ carry(raw) ++ move(left, raw) ++
+            "decq %%rcx\njnz 1b\n" ++ storeTo("%[r]", 0, left) ++ "vzeroupper\n";
+    };
+    _ = asm volatile (text
+        : [_] "={rcx}" (-> usize),
+        : [r] "r" (r),
+          [a] "r" (a),
+          [c] "r" (&constants),
+          [_] "{rcx}" (n),
+        : clobbers);
 }
 
 /// `edwards.buildWide`, eight rows at a time.
@@ -873,6 +1049,81 @@ test "eight-lane SHA-512 agrees with std" {
     const state = sha512(&padded);
     for (&want, 0..) |*w, i| for (state, 0..) |word, n|
         try testing.expectEqual(std.mem.readInt(u64, w[8 * n ..][0..8], .big), word[i]);
+}
+
+test "eight lanes double as the portable route does" {
+    if (!supported()) return error.SkipZigTest;
+    const Curve = std.crypto.ecc.Edwards25519;
+    var w: Work = undefined;
+    var want: [8]edwards.Point = undefined;
+    for (&want, 0..) |*p, lane| {
+        const q = try Curve.basePoint.mul(@as([32]u8, @splat(@intCast(3 + lane))));
+        p.* = .fromStd(q);
+        for ([_]*Fe8{ &w.x, &w.y, &w.z, &w.t }, [_]edwards.Fe{ p.x, p.y, p.z, p.t }) |fe, v|
+            for (fe, v) |*limb, l| {
+                limb[lane] = l;
+            };
+    }
+    for ([_]usize{ 1, 4, 3 }) |n| {
+        double(&w, n);
+        for (&want) |*p| for (0..n) |_| {
+            p.* = p.dbl();
+        };
+        for ([_]*Fe8{ &w.x, &w.y, &w.z }) |fe| tighten(fe);
+        for (&want, 0..) |*p, lane| {
+            const got = w.point(lane);
+            const t_got = edwards.mul(got.x, got.y);
+            for ([3][2]edwards.Fe{
+                .{ p.x, got.x }, .{ p.y, got.y }, .{ edwards.mul(p.x, p.y), t_got },
+            }, [3]edwards.Fe{ got.z, got.z, edwards.mul(got.t, got.z) }, [3]edwards.Fe{
+                p.z, p.z, edwards.mul(p.t, p.z),
+            }) |pair, gz, wz| try testing.expectEqual(
+                edwards.pack(edwards.mul(pair[0], gz)),
+                edwards.pack(edwards.mul(pair[1], wz)),
+            );
+        }
+    }
+}
+
+test "lanes fold into sums and invert as the portable route does" {
+    if (!supported()) return error.SkipZigTest;
+    const Curve = std.crypto.ecc.Edwards25519;
+    for ([_]usize{ 2, 4, 8 }) |width| {
+        var w: Work = undefined;
+        var points: [8]edwards.Point = undefined;
+        for (&points, 0..) |*p, lane| {
+            const q = try Curve.basePoint.mul(@as([32]u8, @splat(@intCast(9 + lane))));
+            p.* = .fromStd(q);
+            for ([_]*Fe8{ &w.x, &w.y, &w.z, &w.t }, [_]edwards.Fe{ p.x, p.y, p.z, p.t }) |fe, v|
+                for (fe, v) |*limb, l| {
+                    limb[lane] = l;
+                };
+        }
+        fold(&w, width);
+        for ([_]*Fe8{ &w.x, &w.y, &w.z }) |fe| tighten(fe);
+        for (0..8) |lane| {
+            const first = lane - lane % width;
+            var want = points[first];
+            for (points[first + 1 .. first + width]) |*p| {
+                want = want.addCached(&p.cached(), false).point();
+            }
+            const got = w.point(lane);
+            const pairs = [2][2]edwards.Fe{ .{ want.x, got.x }, .{ want.y, got.y } };
+            for (pairs) |pair| try testing.expectEqual(
+                edwards.pack(edwards.mul(pair[0], got.z)),
+                edwards.pack(edwards.mul(pair[1], want.z)),
+            );
+            try testing.expectEqual(
+                edwards.pack(edwards.mul(got.t, got.z)),
+                edwards.pack(edwards.mul(got.x, got.y)),
+            );
+        }
+        const inverse = invertLanes(&w.z);
+        for (0..8) |lane| try testing.expectEqual(
+            edwards.pack(edwards.invert(laneOf(&w.z, lane))),
+            edwards.pack(laneOf(&inverse, lane)),
+        );
+    }
 }
 
 test "digits load into step order" {

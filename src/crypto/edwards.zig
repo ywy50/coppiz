@@ -395,6 +395,43 @@ const base_odd: [64]Niels = blk: {
 
 pub const Odd = [8]Cached;
 
+/// The multiples 0 to 8 of a point, for signed four-bit digits.
+pub const Small = [9]Niels;
+
+pub fn buildSmall(p: Point) Small {
+    var multiples: [9]Point = undefined;
+    multiples[0] = .identity;
+    multiples[1] = p;
+    const q = p.cached();
+    for (2..9) |i| multiples[i] = multiples[i - 1].addCached(&q, false).point();
+    var scratch: [9]Fe = undefined;
+    var out: Small = undefined;
+    normalize(&multiples, &scratch, &out);
+    return out;
+}
+
+pub const base_small: Small = blk: {
+    @setEvalBranchQuota(1_000_000);
+    break :blk buildSmall(.fromStd(.basePoint));
+};
+
+/// The digits of `s` in base 16, each in -8..8. Requires s < 2^255.
+pub fn radix16(s: [32]u8) [64]i8 {
+    var e: [64]i8 = undefined;
+    for (s, 0..) |byte, i| {
+        e[2 * i] = @intCast(byte & 15);
+        e[2 * i + 1] = @intCast(byte >> 4);
+    }
+    var carry: i8 = 0;
+    for (e[0..63]) |*x| {
+        x.* += carry;
+        carry = (x.* + 8) >> 4;
+        x.* -= carry * 16;
+    }
+    e[63] += carry;
+    return e;
+}
+
 pub fn buildOdd(p: Point) Odd {
     var r: Odd = undefined;
     for (&oddMultiples(p, 8), &r) |*q, *c| c.* = q.cached();
@@ -465,6 +502,26 @@ test "field kernels agree with std over the whole accepted range" {
     }
     const inverse = pack(invert(StdFe.sqrtm1.limbs));
     try testing.expectEqual(StdFe.sqrtm1.invert().toBytes(), @as([32]u8, @bitCast(inverse)));
+}
+
+test "base 16 digits sum to the scalar and stay within -8..8" {
+    var prng = std.Random.DefaultPrng.init(11);
+    for (0..200) |i| {
+        var s: [32]u8 = undefined;
+        prng.random().bytes(&s);
+        s[31] &= 0x7f;
+        if (i < 3) s = @splat(@as([3]u8, .{ 0, 0xff, 0x88 })[i]);
+        if (i < 3) s[31] &= 0x7f;
+        const e = radix16(s);
+        var v: i512 = 0;
+        var i_: usize = 64;
+        while (i_ > 0) {
+            i_ -= 1;
+            try testing.expect(e[i_] >= -8 and e[i_] <= 8);
+            v = v * 16 + e[i_];
+        }
+        try testing.expectEqual(@as(i512, std.mem.readInt(u256, &s, .little)), v);
+    }
 }
 
 test "pack is canonical next to the modulus" {
