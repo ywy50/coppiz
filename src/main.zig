@@ -532,11 +532,6 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
     const settings = node.journalSettings(jid) orelse return error.UnknownJournal;
     const max_bytes = settings.getU64(schema.keyIndex("journal.max_entry_bytes").?);
     if ((group or checkpoint) and node.store.fsync != .every) return error.RequiresEvery;
-    // Groups and a checked suffix share one set of threads. It starts with
-    // the first batch that is large enough, if any.
-    var workers = coppiz.chain.Workers{ .allocator = gpa };
-    defer workers.deinit();
-    node.journals.get(jid).?.fold.workers = &workers;
     if (prefix_mode) {
         try node.store.trackPrefix(node.control.journal_id);
         if (!checkpoint) try node.store.trackPrefix(jid);
@@ -556,6 +551,11 @@ fn cmdAppendBatch(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) 
             if (checkpoint) {
                 if (node.epoch() != 1) return error.UnsupportedHistory;
                 const js = node.journals.get(jid) orelse return error.UnknownJournal;
+                // One set of threads for the suffix, gone before READY.
+                var workers = coppiz.chain.Workers{ .allocator = gpa };
+                defer workers.deinit();
+                js.fold.workers = &workers;
+                defer js.fold.workers = null;
                 var tail = Tail{
                     .control = &node.control,
                     .fold = &js.fold,

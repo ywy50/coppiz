@@ -1690,7 +1690,10 @@ pub const Workers = struct {
     ) error{OutOfMemory}!void {
         std.debug.assert(self.folded == self.published.load(.monotonic));
         const shares = work / self.share;
-        if (!@import("builtin").single_threaded and shares > 1 and cluster.epoch != null) {
+        // Only single-member journals start threads, as documented. With more
+        // members the caller checks everything itself.
+        const solo = cluster.members.items.len == 1 and cluster.epoch != null;
+        if (!@import("builtin").single_threaded and shares > 1 and solo) {
             if (self.cpus == 0) self.cpus = std.Thread.getCpuCount() catch 1;
             const wanted = @min(shares, self.cpus, self.threads.len + 1) - 1;
             self.wanted = @max(self.wanted, wanted);
@@ -4007,6 +4010,32 @@ test "the batch entry points refuse with the errors they always had" {
     try std.testing.expect(
         errorsOf(@TypeOf(FoldState.replayData)) == batch || segment.RecordError,
     );
+}
+
+test "threads are for long journals of a single member on several CPUs" {
+    const fix = Fix.init();
+    var cluster = try clusterWithDataJournal(&fix);
+    defer cluster.control.deinit();
+    defer cluster.data.deinit();
+    const member = cluster.control.members.items[0];
+    // CPUs, members, signatures of work, threads besides the caller.
+    for ([_][4]usize{
+        .{ 4, 1, 2048, 3 },
+        .{ 2, 1, 2048, 1 },
+        .{ 1, 1, 2048, 0 },
+        .{ 4, 1, 1023, 0 },
+        .{ 32, 1, 1 << 20, 7 },
+        .{ 4, 2, 2048, 0 },
+    }) |case| {
+        var workers = Workers{ .allocator = test_alloc, .cpus = case[0] };
+        defer workers.deinit();
+        if (case[1] == 2) try cluster.control.members.append(test_alloc, member);
+        defer if (case[1] == 2) {
+            _ = cluster.control.members.pop();
+        };
+        try workers.prepare(&cluster.control, case[2]);
+        try std.testing.expectEqual(case[3], workers.wanted);
+    }
 }
 
 test "a prefix batch refuses an entry that is not the one its slot names" {
