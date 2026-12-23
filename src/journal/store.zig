@@ -625,10 +625,7 @@ pub const Store = struct {
         jd.next_ordinal += 1;
         const name_buf = try std.fmt.allocPrint(self.allocator, "seg-{d:0>8}", .{ordinal});
         defer self.allocator.free(name_buf);
-        const file = try jd.dir.createFile(self.io, name_buf, .{
-            .read = true,
-            .permissions = data_file_perm,
-        });
+        const file = try self.createSegment(jd.dir, name_buf);
         errdefer file.close(self.io);
 
         const header = try self.readSegmentHeader(&jd.segments.items[0]);
@@ -814,6 +811,24 @@ pub const Store = struct {
     /// only the slot.
     pub const Retain = enum { header, none };
 
+    /// What one compaction takes out.
+    const Drop = struct {
+        removed: std.AutoHashMap(entry.Id, void),
+        retain: Retain,
+
+        /// What the record shrinks to: its own size when it stays as it is.
+        /// Encoding what was decoded gives the same bytes, so that is also
+        /// so for a removed entry with nothing left to drop.
+        fn sizeOf(self: *const Drop, rec: *const segment.Record) usize {
+            const least = if (rec.entry != null and self.retain == .header)
+                segment.headerOnlyRecordSize()
+            else
+                segment.slotOnlyRecordSize();
+            if (rec.next_offset == least) return least;
+            return if (self.removed.contains(rec.entry.?.id())) least else rec.next_offset;
+        }
+    };
+
     /// Rewrites the journal's segments dropping the payloads (and under
     /// `retain = none`, the headers) of the removed entries. The chain is
     /// untouched — slots are rewritten verbatim — so it still verifies after
@@ -831,10 +846,10 @@ pub const Store = struct {
         // segment this store has open (bug
         // 2026-08-28-segment-ordinal-collision-after-compact).
         const first_new = jd.next_ordinal;
-        var removed_set = std.AutoHashMap(entry.Id, void).init(self.allocator);
-        defer removed_set.deinit();
-        try removed_set.ensureTotalCapacity(@intCast(removed.len));
-        for (removed) |id| removed_set.putAssumeCapacity(id, {});
+        var drop = Drop{ .removed = .init(self.allocator), .retain = retain };
+        defer drop.removed.deinit();
+        try drop.removed.ensureTotalCapacity(@intCast(removed.len));
+        for (removed) |id| drop.removed.putAssumeCapacity(id, {});
 
         const header = try self.readSegmentHeader(&jd.segments.items[0]);
         var new_segments = std.ArrayListUnmanaged(Segment).empty;
@@ -847,25 +862,59 @@ pub const Store = struct {
         errdefer {
             if (!adopted) {
                 for (new_segments.items) |seg| seg.file.close(self.io);
+                // The next segment or compaction takes these ordinals again,
+                // and an open would read what is left under them as records.
+                for (first_new..first_new + new_segments.items.len + 1) |ordinal| {
+                    var buf: [32]u8 = undefined;
+                    const name = std.fmt.bufPrint(&buf, "seg-{d:0>8}", .{ordinal}) catch break;
+                    jd.dir.deleteFile(self.io, name) catch {};
+                }
                 new_segments.deinit(self.allocator);
                 index.deinit();
             }
         }
         var rw = Rewriter{ .w = self.newWindow() };
         defer rw.w.deinit();
+        var ahead_buf: [segments_ahead]Ahead = undefined;
+        var ahead: []Ahead = &.{};
+        defer for (ahead) |*a| a.index.deinit();
 
-        for (jd.segments.items) |old| {
+        for (jd.segments.items, 0..) |old, i| {
+            if (i % segments_ahead == 0) {
+                for (ahead) |*a| a.index.deinit();
+                ahead = ahead_buf[0..@min(segments_ahead, old_count - i)];
+                for (ahead, jd.segments.items[i..][0..ahead.len], i..) |*a, seg, n| a.* = .{
+                    .file = seg.file,
+                    .index = .init(std.heap.page_allocator),
+                    .segment = n,
+                    // The head is still written to: it always gets a copy.
+                    .len = if (seg.sealed and n + 1 < old_count)
+                        segment.header_len + seg.records_len + segment.seal_len
+                    else
+                        0,
+                };
+                try self.walkAhead(ahead, journal_id, &drop);
+            }
             const ordinal = first_new + new_segments.items.len;
             const name_buf = try std.fmt.allocPrint(self.allocator, "seg-{d:0>8}", .{ordinal});
             defer self.allocator.free(name_buf);
-            // Truncate: a later compaction reuses these ordinals, and a
-            // shorter rewrite over the old bytes would leave a stale tail
-            // that the next open scans as records.
-            const file = try jd.dir.createFile(self.io, name_buf, .{
-                .read = true,
-                .truncate = true,
-                .permissions = data_file_perm,
-            });
+            if (ahead[i % segments_ahead].whole) |whole| {
+                if (std.mem.eql(u8, &whole.group_id, &header.group_id)) {
+                    if (try self.linkSegment(jd, &old, name_buf)) |file| {
+                        errdefer file.close(self.io);
+                        try index.absorb(&ahead[i % segments_ahead].index);
+                        if (self.fsync != .never) try file.sync(self.io);
+                        try new_segments.append(self.allocator, .{
+                            .file = file,
+                            .ordinal = ordinal,
+                            .records_len = old.records_len,
+                            .sealed = true,
+                        });
+                        continue;
+                    }
+                }
+            }
+            const file = try self.createSegment(jd.dir, name_buf);
             // Adopt immediately: the shared errdefer above closes every
             // segment in the list once, whichever iteration errored (a
             // per-iteration errdefer would close it a second time when a
@@ -883,20 +932,14 @@ pub const Store = struct {
                     .segment = new_segments.items.len - 1,
                     .offset = rw.offset(),
                 });
-                // Encoding what was decoded gives the same bytes, so a record
-                // with nothing left to drop is copied like one that stays.
-                const least = if (rec.entry != null and retain == .header)
-                    segment.headerOnlyRecordSize()
-                else
-                    segment.slotOnlyRecordSize();
-                if (rec.next_offset == least or !removed_set.contains(rec.entry.?.id())) {
+                const size = drop.sizeOf(&rec);
+                if (size == rec.next_offset) {
                     rw.keep(&rec);
                 } else if (retain == .header) {
                     // Keep the slot and the entry header; drop the payload.
-                    const buf = rw.room(segment.headerOnlyRecordSize());
-                    segment.encodeHeaderOnlyRecord(&rec.slot, &rec.entry.?, buf);
+                    segment.encodeHeaderOnlyRecord(&rec.slot, &rec.entry.?, rw.room(size));
                 } else {
-                    segment.encodeSlotOnlyRecord(&rec.slot, rw.room(segment.slotOnlyRecordSize()));
+                    segment.encodeSlotOnlyRecord(&rec.slot, rw.room(size));
                 }
             }
             try rw.flush(0);
@@ -948,6 +991,40 @@ pub const Store = struct {
         }
     }
 
+    /// A new, empty segment file. A rewrite that failed may have left a file
+    /// of this name behind, and that can be another name of a segment still
+    /// in use (`linkSegment`): it is unlinked, never truncated.
+    fn createSegment(self: *Store, dir: std.Io.Dir, name: []const u8) !std.Io.File {
+        const options = std.Io.Dir.CreateFileOptions{
+            .read = true,
+            .exclusive = true,
+            .permissions = data_file_perm,
+        };
+        return dir.createFile(self.io, name, options) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
+            try dir.deleteFile(self.io, name);
+            return dir.createFile(self.io, name, options);
+        };
+    }
+
+    /// Gives a sealed segment that a compaction leaves as it is its name in
+    /// the new generation, instead of a copy: nothing writes to it again, and
+    /// deleting the old generation leaves the one name. Null when the file
+    /// system does not do that, or the file is not under the old name.
+    fn linkSegment(
+        self: *Store,
+        jd: *JournalDir,
+        old: *const Segment,
+        name: []const u8,
+    ) !?std.Io.File {
+        const len = segment.header_len + old.records_len + segment.seal_len;
+        if (try old.file.length(self.io) != len) return null;
+        var buf: [32]u8 = undefined;
+        const old_name = try std.fmt.bufPrint(&buf, "seg-{d:0>8}", .{old.ordinal});
+        jd.dir.hardLink(old_name, jd.dir, name, self.io, .{}) catch return null;
+        return try jd.dir.openFile(self.io, name, .{ .mode = .read_write });
+    }
+
     /// The group id a journal's segments name (PRD 0006): the header of its
     /// first segment. For the control journal this is the cluster's genesis
     /// entry hash — the value a follower must use when a replicated
@@ -977,10 +1054,7 @@ pub const Store = struct {
         const fresh_ordinal = jd.next_ordinal;
         const fresh_name = try std.fmt.allocPrint(self.allocator, "seg-{d:0>8}", .{fresh_ordinal});
         defer self.allocator.free(fresh_name);
-        const file = try jd.dir.createFile(self.io, fresh_name, .{
-            .read = true,
-            .permissions = data_file_perm,
-        });
+        const file = try self.createSegment(jd.dir, fresh_name);
         var index = PositionIndex.init(self.allocator);
         // The fresh head file is adopted into jd.segments below; an errdefer
         // must not close it after adoption (Store.deinit closes it again —
@@ -1410,18 +1484,13 @@ pub const Store = struct {
                     break err;
                 ahead[opened] = .{
                     .file = file,
+                    .len = l.len,
                     .index = .init(std.heap.page_allocator),
                     .segment = first + opened,
                 };
                 opened += 1;
             } else null;
-            if (opened > 1) {
-                var group: std.Io.Group = .init;
-                for (ahead[1..opened], listed[1..opened]) |*a, *l|
-                    group.async(self.io, Ahead.walk, .{ a, self, l.len, journal_id });
-                ahead[0].walk(self, listed[0].len, journal_id);
-                try group.await(self.io);
-            }
+            if (opened > 1) try self.walkAhead(ahead[0..opened], journal_id, null);
             for (ahead[0..opened], listed[0..opened]) |*a, *l| {
                 const loaded = if (a.whole) |whole| blk: {
                     try jd.index.absorb(&a.index);
@@ -1464,11 +1533,18 @@ pub const Store = struct {
     /// then `loadSegment` walks it again once the segments before it are in.
     const Ahead = struct {
         file: std.Io.File,
+        /// The file's size; 0 = leave it.
+        len: u64,
         index: PositionIndex,
         segment: usize,
         whole: ?Walked = null,
 
-        fn walk(self: *Ahead, store: *const Store, len: u64, journal_id: [16]u8) void {
+        fn walk(
+            self: *Ahead,
+            store: *const Store,
+            journal_id: [16]u8,
+            drop: ?*const Drop,
+        ) void {
             var w = store.newWindow();
             w.allocator = self.index.allocator;
             defer w.deinit();
@@ -1476,13 +1552,33 @@ pub const Store = struct {
                 &self.index,
                 self.segment,
                 self.file,
-                len,
+                self.len,
                 journal_id,
                 &w,
+                drop,
             ) catch return;
             if (walked.good == walked.end) self.whole = walked;
         }
     };
+
+    fn walkAhead(
+        self: *const Store,
+        ahead: []Ahead,
+        journal_id: [16]u8,
+        drop: ?*const Drop,
+    ) !void {
+        // The last one is walked here, so one alone needs no thread.
+        var group: std.Io.Group = .init;
+        var mine: ?*Ahead = null;
+        for (ahead) |*a| {
+            if (a.len == 0) continue;
+            if (mine) |other|
+                group.async(self.io, Ahead.walk, .{ other, self, journal_id, drop });
+            mine = a;
+        }
+        if (mine) |a| a.walk(self, journal_id, drop);
+        try group.await(self.io);
+    }
 
     const Walked = struct {
         /// File offsets: past the last good record, and past all records.
@@ -1505,7 +1601,7 @@ pub const Store = struct {
         journal_id: [16]u8,
         w: *Window,
     ) !Walked {
-        const walked = try self.walkSegment(index, n, file, len, journal_id, w);
+        const walked = try self.walkSegment(index, n, file, len, journal_id, w, null);
         const left = walked.end - walked.good;
         if (left == 0) return walked;
         // Whether the break is a torn tail (truncate) or mid-file
@@ -1529,6 +1625,7 @@ pub const Store = struct {
 
     /// Checks and indexes one segment in a single pass: the header, every
     /// record's CRC and, for a sealed segment, the hash over the same bytes.
+    /// With `drop` it gives up at the first record that would shrink.
     fn walkSegment(
         self: *const Store,
         index: *PositionIndex,
@@ -1537,6 +1634,7 @@ pub const Store = struct {
         len: u64,
         journal_id: [16]u8,
         w: *Window,
+        drop: ?*const Drop,
     ) !Walked {
         w.file = file;
         w.pos = 0;
@@ -1579,6 +1677,9 @@ pub const Store = struct {
                 continue;
             };
             const rec = segment.decodeRecord(bytes) catch break;
+            if (drop) |d| {
+                if (d.sizeOf(&rec) != rec.next_offset) return error.NotAsItIs;
+            }
             if (off == segment.header_len) {
                 if (rec.entry) |*en| first_kind = en.kind;
             }
@@ -2982,10 +3083,13 @@ test "one pass over a segment decides like several did, wherever it is damaged" 
 /// nothing reaches the disk any more, as after a kill.
 const DyingIo = struct {
     var writes_left: usize = 0;
+    /// Whether only writing fails, as on a full disk, and unlinking goes on.
+    var full: bool = false;
     var vtable: std.Io.VTable = undefined;
 
-    fn init(writes: usize) std.Io {
+    fn init(writes: usize, disk_full: bool) std.Io {
         writes_left = writes;
+        full = disk_full;
         vtable = tio.vtable.*;
         vtable.fileWritePositional = write;
         vtable.fileSync = sync;
@@ -3016,7 +3120,7 @@ const DyingIo = struct {
         dir: std.Io.Dir,
         name: []const u8,
     ) std.Io.Dir.DeleteFileError!void {
-        if (writes_left == 0) return error.FileSystem;
+        if (writes_left == 0 and !full) return error.FileSystem;
         return tio.vtable.dirDeleteFile(ctx, dir, name);
     }
 };
@@ -3045,10 +3149,12 @@ test "a kill between any two writes of a rewrite loses no record" {
                     try appendN(store, id, 8);
                 }
                 {
-                    const store = try Store.open(test_alloc, tio, try env.dataDir(), .{});
+                    const store = try Store.open(test_alloc, tio, try env.dataDir(), .{
+                        .seal_threshold = threshold,
+                    });
                     defer store.deinit();
                     store.window = 400;
-                    store.io = DyingIo.init(writes);
+                    store.io = DyingIo.init(writes, false);
                     const result = switch (rewrite) {
                         .compact => store.compact(id, &.{testEntry(2, "").id()}, .header),
                         .truncate => store.truncate(id, .{ .epoch = 1, .seq = 6 }),
@@ -3149,4 +3255,90 @@ test "segments walked side by side load, refuse and repair as if one by one" {
         error.Corrupt,
         Store.open(test_alloc, tio, try env.dataDir(), options),
     );
+}
+
+test "a compaction that fails leaves nothing that later writes could harm" {
+    const id = "0123456789abcdef".*;
+    const Check = struct {
+        n: u64 = 0,
+        fn cb(c: *@This(), sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+            c.n += 1;
+            try std.testing.expectEqual(c.n, sl.seq);
+            // Entry 6 may be compacted; everything else is as written.
+            if (en.?.payload_omitted) return try std.testing.expectEqual(6, sl.seq);
+            try std.testing.expectEqualStrings("payload", en.?.payload);
+        }
+    };
+    for ([_]enum { seal, compact, truncate }{ .seal, .compact, .truncate }) |next| {
+        var writes: usize = 0;
+        var died = true;
+        while (died) : (writes += 1) {
+            var env = TestEnv.init();
+            defer env.deinit();
+            const options = OpenOptions{ .seal_threshold = 600 };
+            var n: u64 = 8;
+            {
+                const store = try Store.open(test_alloc, tio, try env.dataDir(), options);
+                defer store.deinit();
+                try store.createJournal(id, @splat(0));
+                try appendN(store, id, n);
+                const jd = store.journals.get(id).?;
+                try std.testing.expectEqual(4, jd.segments.items.len);
+
+                // Segments 1 and 2 need no copy, so they are linked first.
+                store.io = DyingIo.init(writes, true);
+                const removed = [_]entry.Id{testEntry(6, "").id()};
+                died = if (store.compact(id, &removed, .header)) false else |_| true;
+                store.io = tio;
+                switch (next) {
+                    .seal => for (0..3) |_| {
+                        n += 1;
+                        try store.append(id, &testSlot(n), &testEntry(n, "payload"));
+                    },
+                    .compact => try store.compact(id, &removed, .header),
+                    .truncate => {
+                        n = 7;
+                        try store.truncate(id, .{ .epoch = 1, .seq = n });
+                    },
+                }
+                var check = Check{};
+                try store.scan(id, &check, Check.cb);
+                try std.testing.expectEqual(n, check.n);
+            }
+            // What a failed rewrite left behind is not a complete generation.
+            const store = try Store.open(test_alloc, tio, try env.dataDir(), options);
+            defer store.deinit();
+            var check = Check{};
+            try store.scan(id, &check, Check.cb);
+            try std.testing.expectEqual(n, check.n);
+        }
+        try std.testing.expect(writes > 2);
+    }
+}
+
+test "a compaction writes only the segments it changes" {
+    const id = "0123456789abcdef".*;
+    var env = TestEnv.init();
+    defer env.deinit();
+    const options = OpenOptions{ .seal_threshold = 600 };
+    const store = try Store.open(test_alloc, tio, try env.dataDir(), options);
+    defer store.deinit();
+    try store.createJournal(id, @splat(0));
+    try appendN(store, id, 40);
+    const jd = store.journals.get(id).?;
+    const n = jd.segments.items.len;
+    try std.testing.expectEqual(20, n);
+    var inodes: [20]std.Io.File.INode = undefined;
+    for (jd.segments.items, &inodes) |seg, *inode| inode.* = (try seg.file.stat(tio)).inode;
+    try store.compact(id, &.{ testEntry(6, "").id(), testEntry(30, "").id() }, .none);
+    var kept: usize = 0;
+    for (jd.segments.items, inodes, n + 1..) |seg, inode, ordinal| {
+        try std.testing.expectEqual(ordinal, seg.ordinal);
+        const now = try seg.file.stat(tio);
+        // The old name is gone, so this is an ordinary file again.
+        try std.testing.expectEqual(1, now.nlink);
+        kept += @intFromBool(now.inode == inode);
+    }
+    // All but the two that hold a removed entry, and the head.
+    try std.testing.expectEqual(n - 3, kept);
 }
