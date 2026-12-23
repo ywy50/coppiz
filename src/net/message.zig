@@ -1437,3 +1437,176 @@ test "operator retention requests preserve their kind and validate the target le
     try std.testing.expectEqualStrings("a\nb", checked.checked_append.payload);
     try std.testing.expectEqual(@as(u64, 5), checked.checked_append.ttl_ms);
 }
+
+/// One message of every kind, with fixed contents, for the pinned-bytes tests.
+fn goldenMessages(members: *[2]MemberInfo) [18]Message {
+    members.* = .{
+        .{ .id = test_id, .seniority = .{ .epoch = 1, .seq = 1 }, .address = "" },
+        .{ .id = @splat(7), .seniority = test_pos, .address = "127.0.0.1:6402" },
+    };
+    const append_msg = Append{ .journal = "events", .payload = "a payload", .ttl_ms = 5000 };
+    const id = entry.Id{ .author = test_id, .author_seq = 0x0102030405060708 };
+    var en = entry.Entry{
+        .kind = .data,
+        .journal = test_id,
+        .author = test_id,
+        .author_seq = 1,
+        .author_ts_ms = 1_700_000_000_000,
+        .ttl_ms = 9,
+        .payload_hash = entry.payloadHash("hi"),
+        .payload_len = 2,
+        .payload_omitted = false,
+        .signature = @splat(0xA5),
+        .payload = "hi",
+    };
+    return .{
+        .{ .hello = .{
+            .member_id = test_id,
+            .public_key = test_key,
+            .genesis_hash = test_hash,
+            .address = "127.0.0.1:6401",
+        } },
+        .{ .hello_ack = .{
+            .admitted = true,
+            .refusal = .prompt_pending,
+            .member_id = test_id,
+            .address = "node-a",
+            .genesis_hash = test_hash,
+            .epoch = 4,
+            .leader = @splat(9),
+        } },
+        .{ .append = append_msg },
+        .{ .checked_append = append_msg },
+        .{ .mark_stale = .{ .journal = "events", .target = id } },
+        .{ .ack = .{ .id = id, .position = test_pos, .refusal = "no_leader" } },
+        .{ .forward = .{ .entry_bytes = "entry bytes" } },
+        .{ .slot = .{
+            .reslotted = true,
+            .record = &.{},
+            .sl = .{
+                .epoch = 1,
+                .seq = 2,
+                .slot_ts_ms = 1_700_000_000_001,
+                .entry_hash = entry.entryHash(&en),
+                .prev_slot_hash = @splat(3),
+                .leader = test_id,
+                .signature = @splat(0x5A),
+            },
+            .en = en,
+        } },
+        .{ .sync_req = .{ .journal_id = test_id, .from = test_pos, .max_bytes = 65536 } },
+        .{ .sync_page = .{ .journal_id = test_id, .next = test_pos, .records = "records" } },
+        .{ .heartbeat = .{
+            .member_id = test_id,
+            .epoch = 3,
+            .head = test_pos,
+            .last_ack = .{ .epoch = 1, .seq = 8 },
+        } },
+        .{ .read_req = .{
+            .journal = "events",
+            .from = test_pos,
+            .include_stale = true,
+            .include_expired = false,
+            .max_bytes = 4096,
+        } },
+        .{ .read_page = .{ .next = test_pos, .records = "records", .refusal = "refused" } },
+        .{ .settings = .{ .journal = "events", .changes = "\x01\x00\x02\x00\x01\x00\x2a" } },
+        .{ .merge_offer = .{ .branch_leader = test_id, .branch_head = test_pos } },
+        .merge_ack,
+        .members_req,
+        .{ .members_page = .{ .epoch = 3, .leader = test_id, .members = members } },
+    };
+}
+
+/// The bytes `goldenMessages` encoded to before the codec was last optimised. The slot is
+/// pinned by digest: it is long, and its layout has its own tests in segment.zig.
+const golden_hex = [18][]const u8{
+    "01013031323334353637383961626364656642424242424242424242424242424242424242424242" ++
+        "42424242424242424242131313131313131313131313131313131313131313131313131313131313" ++
+        "13130e003132372e302e302e313a36343031",
+    "010201033031323334353637383961626364656606006e6f64652d61131313131313131313131313" ++
+        "13131313131313131313131313131313131313130400000000000000090909090909090909090909" ++
+        "09090909",
+    "010306006576656e74730900000061207061796c6f61648813000000000000",
+    "011106006576656e74730900000061207061796c6f61648813000000000000",
+    "01126576656e7473303132333435363738396162636465660807060504030201",
+    "01043031323334353637383961626364656608070605040302010200000000000000030000000000" ++
+        "000009006e6f5f6c6561646572",
+    "01050b000000656e747279206279746573",
+    "ca6e9a311a1d8d7fec54c0937e494d12bd1cd9e1b2aa04387c44274359fa4649",
+    "0107303132333435363738396162636465660200000000000000030000000000000000000100",
+    "01083031323334353637383961626364656602000000000000000300000000000000070000007265" ++
+        "636f726473",
+    "01093031323334353637383961626364656603000000000000000200000000000000030000000000" ++
+        "000001000000000000000800000000000000",
+    "010a06006576656e747302000000000000000300000000000000010000100000",
+    "010b02000000000000000300000000000000070000007265636f726473070072656675736564",
+    "010c06006576656e7473070000000100020001002a",
+    "010d3031323334353637383961626364656602000000000000000300000000000000",
+    "010e",
+    "010f",
+    "01100300000000000000303132333435363738396162636465660200303132333435363738396162" ++
+        "63646566010000000000000001000000000000000000070707070707070707070707070707070200" ++
+        "00000000000003000000000000000e003132372e302e302e313a36343032",
+};
+
+test "every message kind encodes to its pinned bytes" {
+    var infos: [2]MemberInfo = undefined;
+    var seen: std.EnumSet(Kind) = .empty;
+    for (goldenMessages(&infos), golden_hex) |m, want| {
+        seen.insert(m.kind());
+        const buf = try test_alloc.alloc(u8, encodedLen(m));
+        defer test_alloc.free(buf);
+        @memset(buf, 0xEE); // a byte the encoder forgets shows up
+        encode(m, buf);
+        var digest: [32]u8 = undefined;
+        crypto.hash.sha2.Sha256.hash(buf, &digest, .{});
+        const got = if (m.kind() == .slot) &digest else buf;
+        const hex = try std.fmt.allocPrint(test_alloc, "{x}", .{got});
+        defer test_alloc.free(hex);
+        try std.testing.expectEqualStrings(want, hex);
+    }
+    try std.testing.expectEqual(seen.count(), std.enums.values(Kind).len);
+}
+
+/// Folds what `decode` makes of `body` into `hash`: the refusal's name, or the message encoded
+/// again. Hashing the outcome of a whole corpus pins every refusal and its precedence at once.
+fn hashOutcome(hash: *crypto.hash.sha2.Sha256, body: []const u8) !void {
+    var got = decode(test_alloc, body) catch |err| {
+        hash.update(@errorName(err));
+        return;
+    };
+    defer got.deinit(test_alloc);
+    const again = try test_alloc.alloc(u8, encodedLen(got));
+    defer test_alloc.free(again);
+    encode(got, again);
+    hash.update(again);
+}
+
+test "every truncation, extension and damaged byte decodes to its pinned outcome" {
+    var infos: [2]MemberInfo = undefined;
+    var hash = crypto.hash.sha2.Sha256.init(.{});
+    for (goldenMessages(&infos)) |m| {
+        const len = encodedLen(m);
+        const buf = try test_alloc.alloc(u8, len + 1);
+        defer test_alloc.free(buf);
+        encode(m, buf[0..len]);
+        buf[len] = 0;
+        for (0..len + 2) |n| {
+            // `mark_stale` takes its name's length from the body's, so a shorter body is a
+            // shorter name; everything else refuses a body that is not exactly as long.
+            if (n < len and m.kind() != .mark_stale)
+                try std.testing.expectError(error.InvalidLength, decode(test_alloc, buf[0..n]));
+            try hashOutcome(&hash, buf[0..n]);
+        }
+        for (0..len) |i| for ([_]u8{ 1, 2, 0x80, 0xFF }) |flip| {
+            buf[i] ^= flip;
+            try hashOutcome(&hash, buf[0..len]);
+            buf[i] ^= flip;
+        };
+    }
+    const hex = try std.fmt.allocPrint(test_alloc, "{x}", .{&hash.finalResult()});
+    defer test_alloc.free(hex);
+    const want = "2ee1c8f3d6692c937c33b6b4c1ec8e10688e3c0e1b79ddc56623753375b5a9a2";
+    try std.testing.expectEqualStrings(want, hex);
+}
