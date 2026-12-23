@@ -66,10 +66,13 @@ pub const OpenError = error{
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// The most a group encodes before it writes: enough for an ordinary group
-/// to reach each file in one call, small enough that a group of large
-/// payloads does not hold a second copy of all of them.
-pub const write_buffer_max: usize = 1 << 20;
+/// The most a group encodes before it writes. Measured per 4 MiB written:
+/// past this size, touching fresh pages costs more than the calls it saves.
+pub const write_buffer_max: usize = 256 << 10;
+
+/// A record this large is written straight from its payload: by now the
+/// extra call is cheaper than copying the payload next to its neighbours.
+pub const write_direct_min: usize = 32 << 10;
 
 /// Writes one record whose payload still sits in the caller's buffer.
 pub fn writeRecord(
@@ -343,12 +346,11 @@ pub const Store = struct {
                 if (used != 0 and jd.head_records_len + used >= self.seal_threshold) break;
                 const rec = &records[i];
                 const size = segment.recordSize(&rec.slot, &rec.entry.?);
-                if (size > buf.len - used) break;
+                if (size > buf.len - used or size >= write_direct_min) break;
                 segment.encodeRecord(&rec.slot, &rec.entry.?, buf[used..][0..size]);
                 used += size;
             }
             if (used == 0) {
-                // Larger than the buffer: written straight from the payload.
                 try self.append(journal_id, &records[i].slot, &records[i].entry.?);
                 i += 1;
                 continue;
@@ -2525,8 +2527,8 @@ fn expectSameFiles(a: std.Io.Dir, b: std.Io.Dir) !usize {
 
 test "a group leaves the files, index and digests of single appends" {
     const id = "0123456789abcdef".*;
-    const sizes = [_]usize{ 0, 7, 900, 1, 64, 3000, 12, 0, 400, 5, 5, 700 };
-    const payload: [3000]u8 = @splat('p');
+    const sizes = [_]usize{ 0, 7, 900, 1, 64, 3000, 12, write_direct_min, 400, 5, 5, 700 };
+    const payload: [write_direct_min]u8 = @splat('p');
     var records: [sizes.len]segment.Record = undefined;
     for (&records, sizes, 1..) |*rec, size, seq| rec.* = .{
         .slot = testSlot(seq),
@@ -2569,7 +2571,7 @@ test "a group leaves the files, index and digests of single appends" {
                 defer test_alloc.free(got);
                 try std.testing.expectEqualDeep(want, got);
                 if (streaming) continue;
-                var read_buf: [4096]u8 = undefined;
+                var read_buf: [write_direct_min + 512]u8 = undefined;
                 for (&records) |*rec| {
                     const found = (try group.read(id, rec.slot.position(), &read_buf)).?;
                     try std.testing.expectEqualDeep(rec.slot, found.slot);
@@ -2611,7 +2613,7 @@ test "tracking a prefix hashes a segment larger than its read buffer" {
     const store = try env.openStore();
     defer store.deinit();
     try store.createJournal(id, @splat(0));
-    const payload = try test_alloc.alloc(u8, write_buffer_max + 12345);
+    const payload = try test_alloc.alloc(u8, 2 * write_buffer_max + 12345);
     defer test_alloc.free(payload);
     for (payload, 0..) |*byte, i| byte.* = @truncate(i *% 31 >> 3);
     try store.append(id, &testSlot(1), &testEntry(1, payload));

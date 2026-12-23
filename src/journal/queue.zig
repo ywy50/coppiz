@@ -184,14 +184,15 @@ pub const Queue = struct {
         for (group) |*item| {
             const en = entryOf(item);
             const size = recordSize(en);
-            if (size > buf.len - used) {
+            const direct = size > buf.len or size >= store.write_direct_min;
+            if (direct or size > buf.len - used) {
                 try self.file.writePositionalAll(self.io, buf[0..used], offset);
                 offset += used;
                 used = 0;
             }
             var head: [record_head_len]u8 = undefined;
             encodeRecordHead(en, &head);
-            if (size > buf.len) {
+            if (direct) {
                 try store.writeRecord(self.file, self.io, &head, en.payload, offset);
                 offset += size;
                 continue;
@@ -701,9 +702,10 @@ test "remove leaves the kept records' bytes, and only cuts the file when the las
 }
 
 test "staging a group writes the bytes of single appends whatever its buffer holds" {
-    const payload: [3000]u8 = @splat('q');
-    var entries: [7]entry.Entry = undefined;
-    for (&entries, [_]usize{ 5, 0, 3000, 40, 700, 0, 9 }, 1..) |*en, size, seq| {
+    const large = store.write_direct_min;
+    const payload: [large]u8 = @splat('q');
+    var entries: [8]entry.Entry = undefined;
+    for (&entries, [_]usize{ 5, 0, 3000, 40, 700, 0, 9, large }, 1..) |*en, size, seq| {
         en.* = testEntry(payload[0..size]);
         en.author_seq = seq;
     }
@@ -726,7 +728,8 @@ test "staging a group writes the bytes of single appends whatever its buffer hol
         try queue.stage(&entries, buf[0..room]);
         const ops = store.TestIo.take();
         for (ops, 1..) |op, i| try std.testing.expectEqual(i == ops.len, op.kind == .sync);
-        if (room == buf.len) try std.testing.expectEqual(2, ops.len);
+        // The small ones together, the large one alone, one sync.
+        if (room == buf.len) try std.testing.expectEqual(3, ops.len);
         const got = try env.tmp.dir.readFileAlloc(tio, "unslotted.queue", test_alloc, .unlimited);
         defer test_alloc.free(got);
         try std.testing.expectEqualSlices(u8, want, got);

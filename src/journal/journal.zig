@@ -2777,10 +2777,16 @@ test "a group torn at any byte recovers to a prefix that keeps every acknowledge
             base = GroupFixture.segment_ends[kept];
         const end = fx.before.len + cut;
         torn[end - 1] = fx.after[end - 1];
-        for ([_][]const u8{ torn, torn[0..end] }) |seg| {
-            try fx.restore(seg, fx.queued);
-            if (cut - base < 2) try fx.expectRecovers(3) else try fx.expectRepairs(kept, 3);
+        try fx.restore(torn[0..end], fx.queued);
+        if (cut - base < 2) try fx.expectRecovers(3) else try fx.expectRepairs(kept, 3);
+        // A record whose lost bytes were zeros anyway is not torn at all.
+        var whole = kept;
+        for (GroupFixture.segment_ends[kept..]) |n| {
+            const to = fx.before.len + n;
+            whole += @intFromBool(std.mem.eql(u8, torn[0..to], fx.after[0..to]));
         }
+        try fx.restore(torn, fx.queued);
+        if (cut - base < 2) try fx.expectRecovers(3) else try fx.expectRepairs(whole, 3);
     }
 }
 
