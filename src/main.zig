@@ -1084,14 +1084,7 @@ fn cmdHead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
 fn headViaWire(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) !void {
     var session = try wireHello(gpa, io, dir);
     defer session.client.deinit();
-    const Head = struct { pos: ?slot.Position = null };
-    var head = Head{};
-    try session.client.read(name, null, false, false, &head, struct {
-        fn cb(h: *Head, sl: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {
-            h.pos = sl.position();
-        }
-    }.cb);
-    const pos = head.pos orelse return error.EmptyJournal;
+    const pos = try session.client.head(name, session.ack.epoch) orelse return error.EmptyJournal;
     var buf: [64]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "{f}\n", .{pos});
     var out_writer = std.Io.File.stdout().writerStreaming(io, &stderr_buf);
