@@ -97,22 +97,32 @@ pub fn encodeSlotOnlyRecord(sl: *const slot.Slot, buf: []u8) void {
     std.mem.writeInt(u32, buf[4..8], crc, .little);
 }
 
+/// Everything of a full record that precedes its payload.
+pub const record_head_len = record_prefix_len + slot.encoded_len + entry.header_len;
+
+/// Encodes a record up to its payload. The CRC covers the payload too, so
+/// a writer can put `head` and the caller's own payload bytes on disk side
+/// by side without copying the payload into a record buffer first.
+pub fn encodeRecordHead(
+    sl: *const slot.Slot,
+    en: *const entry.Entry,
+    head: *[record_head_len]u8,
+) void {
+    const body_len = record_head_len - record_prefix_len + en.payload.len;
+    std.mem.writeInt(u32, head[0..4], @intCast(body_len), .little);
+    slot.encode(sl, head[record_prefix_len..][0..slot.encoded_len]);
+    entry.encodeHeader(en, head[record_prefix_len + slot.encoded_len ..][0..entry.header_len]);
+    var crc = std.hash.Crc32.init();
+    crc.update(head[record_prefix_len..]);
+    crc.update(en.payload);
+    std.mem.writeInt(u32, head[4..8], crc.final(), .little);
+}
+
 /// Encodes one record (len | crc | slot | entry) into `buf`, which must
 /// hold `recordSize`.
 pub fn encodeRecord(sl: *const slot.Slot, en: *const entry.Entry, buf: []u8) void {
-    std.mem.writeInt(u32, buf[0..4], @intCast(buf.len - record_prefix_len), .little);
-    // The body is written in place: slot at 8..176, entry header then
-    // payload after it.
-    var tmp_slot: [slot.encoded_len]u8 = undefined;
-    slot.encode(sl, &tmp_slot);
-    @memcpy(buf[8 .. 8 + slot.encoded_len], &tmp_slot);
-    var tmp_header: [entry.header_len]u8 = undefined;
-    entry.encodeHeader(en, &tmp_header);
-    @memcpy(buf[8 + slot.encoded_len .. 8 + slot.encoded_len + entry.header_len], &tmp_header);
-    const payload_off = 8 + slot.encoded_len + entry.header_len;
-    @memcpy(buf[payload_off..], en.payload);
-    const crc = std.hash.Crc32.hash(buf[8..]);
-    std.mem.writeInt(u32, buf[4..8], crc, .little);
+    encodeRecordHead(sl, en, buf[0..record_head_len]);
+    @memcpy(buf[record_head_len..], en.payload);
 }
 
 /// A decoded record. `entry.payload` borrows from the bytes handed to

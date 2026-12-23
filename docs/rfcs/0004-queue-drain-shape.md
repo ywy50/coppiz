@@ -53,6 +53,11 @@ this problem. The queue file is `magic (4) | version u16 | records`; a
 record is `len u32 | crc u32 | entry bytes` (queue.zig:22-25). `remove` no
 longer syncs (RFC 0003), so a non-rewriting drain needs no barrier either.
 
+Update 2026-12-23: removing the last record in the file, which is every
+removal while one entry at a time is in flight, now cuts the file with one
+`setLength`. Any other removal still rewrites the whole file, so the burst
+cost described above, and this decision, stay open.
+
 ## Options considered
 
 ### Option A - drained-up-to watermark

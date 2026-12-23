@@ -20,6 +20,7 @@ pub const slot = @import("slot.zig");
 pub const store = @import("store.zig");
 const chain = @import("chain.zig");
 const queue = @import("queue.zig");
+const segment = @import("segment.zig");
 const schema = @import("../settings/schema.zig");
 const validate = @import("../settings/validate.zig");
 const settings_fold = @import("../settings/fold.zig");
@@ -437,6 +438,20 @@ pub const Node = struct {
         }
         const records = try self.allocator.alloc(@import("segment.zig").Record, ids.len);
         defer self.allocator.free(records);
+        // One buffer serves both files in turn.
+        var bytes: usize = 0;
+        for (payloads) |payload| bytes +|= segment.record_head_len + payload.len;
+        const buf = try self.allocator.alloc(u8, @min(bytes, store.write_buffer_max));
+        defer self.allocator.free(buf);
+        try self.queue.stage(entries, buf);
+        // The queue holds no slots, so a large group signs them while the
+        // disk works. Neither the fold nor the segment sees any of it until
+        // the sync has returned.
+        var staged: std.Io.Future(std.Io.File.SyncError!void) = if (ids.len >= 64)
+            self.io.async(queue.Queue.sync, .{self.queue})
+        else
+            .{ .any_future = null, .result = self.queue.sync() };
+        defer staged.await(self.io) catch {};
         var cursor = SlotCursor.from(fold);
         for (entries, ids, records) |*en, *result, *rec| {
             const sl = try self.slotAfter(cursor, en);
@@ -448,14 +463,11 @@ pub const Node = struct {
             };
             result.* = en.id();
         }
-        try self.queue.stageGroup(entries);
+        try staged.await(self.io);
         // Failure closes this exclusive writer. The synced queue recovers
         // any suffix missing from the segment on the next open.
         try fold.applyBatch(&self.control, records, .group);
-        self.store.fsync = .batched;
-        defer self.store.fsync = .every;
-        for (records, entries) |*rec, *en| try self.store.append(jid, &rec.slot, en);
-        try self.store.syncHead(jid);
+        try self.store.appendGroup(jid, records, buf);
         try self.queue.clear();
     }
 
@@ -974,6 +986,8 @@ pub const Node = struct {
     }
 
     fn replayQueue(self: *Node) !void {
+        // `Queue.open` just read the file: nothing to scan, nothing to trim.
+        if (self.queue.queued_bytes == 0) return;
         const Ctx = struct {
             list: *std.ArrayListUnmanaged(entry.Entry),
             allocator: std.mem.Allocator,
@@ -997,13 +1011,27 @@ pub const Node = struct {
         // while slotted. Re-slot each queued entry that is not already in
         // the chain (a crash after slotting but before the trim redelivers
         // it; the fold's dedup accepts it as a no-op).
+        //
+        // A single member only leaves several entries behind when a group
+        // crashed, so the rest of that group shares one sync here as it did
+        // there: the queue keeps every entry until the sync has returned.
+        const policy = self.store.fsync;
+        if (policy == .every and self.control.members.items.len == 1) self.store.fsync = .batched;
+        const shared = self.store.fsync != policy;
+        defer self.store.fsync = policy;
+        var unsynced: ?[16]u8 = null;
         for (pending.items) |en| {
             const js = self.journals.get(en.journal) orelse continue;
             if (js.fold.entries.contains(en.id())) continue;
             const sl = try self.slotFor(&js.fold, &en);
+            if (unsynced) |jid| {
+                if (!std.mem.eql(u8, &jid, &en.journal)) try self.store.syncHead(jid);
+            }
             try self.store.append(en.journal, &sl, &en);
+            if (shared) unsynced = en.journal;
             try js.fold.applyData(&self.control, &sl, &en);
         }
+        if (unsynced) |jid| try self.store.syncHead(jid);
         try self.queue.clear();
     }
 
@@ -2198,6 +2226,256 @@ test "a backwards clock is clamped to the previous slot (failure mode)" {
         @as(u64, 1_700_000_000_000),
         info.slot_ts_ms,
     );
+}
+
+/// One group on disk, and the pieces to put a crashed version of it back.
+const GroupFixture = struct {
+    env: TestEnv,
+    jid: [16]u8,
+    /// The segment before the group, holding one acknowledged entry.
+    before: []u8,
+    /// The segment and the queue once the group is in them.
+    after: []u8,
+    queued: []u8,
+
+    const payloads = [_][]const u8{ "first", "", "the third and longest payload" };
+    const queue_ends = [_]usize{ 177, 349, 550 };
+    const segment_ends = [_]usize{ 345, 685, 1054 };
+
+    fn init_(self: *GroupFixture) !void {
+        self.env = TestEnv.init();
+        test_now = 1_700_000_000_000;
+        try init(test_alloc, tio, try self.env.dataDir(), &.{}, "main", &fakeClock);
+        {
+            const node = try openNode(&self.env);
+            defer node.deinit();
+            self.jid = node.journalIdByName("main").?;
+            _ = try node.append(self.jid, "acknowledged", 0);
+        }
+        self.before = try self.read(true);
+        // A disk that fills up right after the queue holds the group.
+        try std.testing.expectError(error.NoSpaceLeft, self.append(queue_ends[2]));
+        self.queued = try self.read(false);
+        try self.restore(self.before, self.queued[0..queue.header_len]);
+        try self.append(1 << 20);
+        self.after = try self.read(true);
+        try std.testing.expectEqual(segment_ends[2], self.after.len - self.before.len);
+        try std.testing.expectEqual(queue_ends[2], self.queued.len - queue.header_len);
+    }
+
+    fn deinit(self: *GroupFixture) void {
+        test_alloc.free(self.before);
+        test_alloc.free(self.after);
+        test_alloc.free(self.queued);
+        self.env.deinit();
+    }
+
+    fn append(self: *GroupFixture, room: usize) !void {
+        const node = try Node.open(
+            test_alloc,
+            store.TestIo.init(room),
+            try self.env.dataDir(),
+            .{ .now = &fakeClock },
+        );
+        defer node.deinit();
+        var ids: [payloads.len]entry.Id = undefined;
+        try node.appendGroup(self.jid, &payloads, &ids);
+    }
+
+    fn path(self: *GroupFixture, is_segment: bool, buf: []u8) ![]u8 {
+        if (!is_segment) return std.fmt.bufPrint(buf, "data/unslotted.queue", .{});
+        return std.fmt.bufPrint(buf, "data/{x}/seg-00000001", .{self.jid});
+    }
+
+    fn read(self: *GroupFixture, is_segment: bool) ![]u8 {
+        var buf: [80]u8 = undefined;
+        const name = try self.path(is_segment, &buf);
+        return self.env.tmp.dir.readFileAlloc(tio, name, test_alloc, .unlimited);
+    }
+
+    fn restore(self: *GroupFixture, seg: []const u8, queued: []const u8) !void {
+        for ([_]bool{ true, false }, [_][]const u8{ seg, queued }) |is_segment, bytes| {
+            var buf: [80]u8 = undefined;
+            const name = try self.path(is_segment, &buf);
+            try self.env.tmp.dir.writeFile(tio, .{ .sub_path = name, .data = bytes });
+        }
+    }
+
+    /// Opens the two files alone, which decides what `Node.open` replays:
+    /// each must be cut back to its complete group records.
+    fn expectRepairs(self: *GroupFixture, slotted: usize, staged: usize) !void {
+        const st = try store.Store.open(test_alloc, tio, try self.env.dataDir(), .{
+            .fsync = .never,
+        });
+        defer st.deinit();
+        var q = try queue.Queue.open(test_alloc, tio, st.data_dir, 1 << 20, .never);
+        defer q.deinit();
+        const seg = try self.read(true);
+        defer test_alloc.free(seg);
+        const seg_len = self.before.len + if (slotted == 0) 0 else segment_ends[slotted - 1];
+        try std.testing.expectEqualSlices(u8, self.after[0..seg_len], seg);
+        const queued = try self.read(false);
+        defer test_alloc.free(queued);
+        const queue_len = queue.header_len + if (staged == 0) 0 else queue_ends[staged - 1];
+        try std.testing.expectEqualSlices(u8, self.queued[0..queue_len], queued);
+    }
+
+    /// Reopens after a crash. Replay signs the same slots at the same time,
+    /// so the segment must hold exactly the first `kept` group records.
+    fn expectRecovers(self: *GroupFixture, kept: usize) !void {
+        const node = try Node.open(test_alloc, tio, try self.env.dataDir(), .{
+            .now = &fakeClock,
+            .fsync = .never,
+        });
+        try std.testing.expectEqual(1 + kept, node.head(self.jid).?.seq);
+        node.deinit();
+        const seg = try self.read(true);
+        defer test_alloc.free(seg);
+        const len = self.before.len + if (kept == 0) 0 else segment_ends[kept - 1];
+        try std.testing.expectEqualSlices(u8, self.after[0..len], seg);
+        const queued = try self.read(false);
+        defer test_alloc.free(queued);
+        try std.testing.expectEqualSlices(u8, self.queued[0..queue.header_len], queued);
+    }
+};
+
+test "a group writes and syncs the queue, then the segment, then trims, once each" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    const io = store.TestIo.init(1 << 20);
+    const node = try Node.open(test_alloc, io, try env.dataDir(), .{ .now = &fakeClock });
+    defer node.deinit();
+    const jid = node.journalIdByName("main").?;
+    const q = node.queue.file.handle;
+    const s = node.store.journals.get(jid).?.segments.items[0].file.handle;
+    const sequence = [_]store.TestIo.Op{
+        .{ .kind = .write, .handle = q },
+        .{ .kind = .sync, .handle = q },
+        .{ .kind = .write, .handle = s },
+        .{ .kind = .sync, .handle = s },
+        .{ .kind = .truncate, .handle = q },
+    };
+    _ = store.TestIo.take();
+    _ = try node.append(jid, "single", 0);
+    try std.testing.expectEqualDeep(&sequence, store.TestIo.take());
+    var ids: [100]entry.Id = undefined;
+    const payloads: [100][]const u8 = @splat("grouped");
+    try node.appendGroup(jid, &payloads, &ids);
+    try std.testing.expectEqualDeep(&sequence, store.TestIo.take());
+}
+
+test "a group whose queue sync fails never reaches the segment or the fold" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    // Signed in line, and signed while the sync runs.
+    for ([_]usize{ 3, 100 }) |n| {
+        const before = blk: {
+            const io = store.TestIo.init(1 << 20);
+            const node = try Node.open(test_alloc, io, try env.dataDir(), .{ .now = &fakeClock });
+            defer node.deinit();
+            const jid = node.journalIdByName("main").?;
+            const head_before = node.head(jid);
+            var ids: [100]entry.Id = undefined;
+            const payloads: [100][]const u8 = @splat("grouped");
+            _ = store.TestIo.take();
+            store.TestIo.sync_fails = true;
+            try std.testing.expectError(
+                error.InputOutput,
+                node.appendGroup(jid, payloads[0..n], ids[0..n]),
+            );
+            const q = node.queue.file.handle;
+            try std.testing.expectEqualDeep(&[_]store.TestIo.Op{
+                .{ .kind = .write, .handle = q },
+                .{ .kind = .sync, .handle = q },
+            }, store.TestIo.take());
+            try std.testing.expectEqual(head_before, node.head(jid));
+            break :blk if (head_before) |h| h.seq else 0;
+        };
+        // The bytes did reach the file, so the reopen still slots them.
+        const node = try openNode(&env);
+        defer node.deinit();
+        const jid = node.journalIdByName("main").?;
+        try std.testing.expectEqual(before + n, node.head(jid).?.seq);
+    }
+}
+
+test "a group torn at any byte recovers to a prefix that keeps every acknowledged entry" {
+    var fx: GroupFixture = undefined;
+    try fx.init_();
+    defer fx.deinit();
+    // Before the queue's sync returns no slot is written: the queue may be
+    // torn anywhere, and what it still holds whole is slotted at open.
+    var kept: usize = 0;
+    var base: usize = 0;
+    for (0..fx.queued.len - queue.header_len + 1) |cut| {
+        while (kept < 3 and cut >= GroupFixture.queue_ends[kept]) : (kept += 1)
+            base = GroupFixture.queue_ends[kept];
+        try fx.restore(fx.before, fx.queued[0 .. queue.header_len + cut]);
+        if (cut - base < 2) try fx.expectRecovers(kept) else try fx.expectRepairs(0, kept);
+    }
+    // After it the segment may be torn anywhere, by length or with zeros
+    // where data never arrived, and the queue supplies the rest.
+    const torn = try test_alloc.dupe(u8, fx.after);
+    defer test_alloc.free(torn);
+    @memset(torn[fx.before.len..], 0);
+    kept = 0;
+    base = 0;
+    for (0..fx.after.len - fx.before.len + 1) |cut| {
+        while (kept < 3 and cut >= GroupFixture.segment_ends[kept]) : (kept += 1)
+            base = GroupFixture.segment_ends[kept];
+        const end = fx.before.len + cut;
+        torn[end - 1] = fx.after[end - 1];
+        try fx.restore(torn[0..end], fx.queued);
+        if (cut - base < 2) try fx.expectRecovers(3) else try fx.expectRepairs(kept, 3);
+        // A record whose lost bytes were zeros anyway is not torn at all.
+        var whole = kept;
+        for (GroupFixture.segment_ends[kept..]) |n| {
+            const to = fx.before.len + n;
+            whole += @intFromBool(std.mem.eql(u8, torn[0..to], fx.after[0..to]));
+        }
+        try fx.restore(torn, fx.queued);
+        if (cut - base < 2) try fx.expectRecovers(3) else try fx.expectRepairs(whole, 3);
+    }
+}
+
+test "a disk that fills up at any byte of a group loses nothing acknowledged" {
+    var fx: GroupFixture = undefined;
+    try fx.init_();
+    defer fx.deinit();
+    const total = GroupFixture.queue_ends[2] + GroupFixture.segment_ends[2];
+    var room: usize = 0;
+    while (room < total) : (room += 97) {
+        try fx.restore(fx.before, fx.queued[0..queue.header_len]);
+        try std.testing.expectError(error.NoSpaceLeft, fx.append(room));
+        var kept: usize = 0;
+        while (kept < 3 and room >= GroupFixture.queue_ends[kept]) kept += 1;
+        try fx.expectRecovers(kept);
+    }
+}
+
+test "recovering a crashed group shares one sync, and trims only after it" {
+    var fx: GroupFixture = undefined;
+    try fx.init_();
+    defer fx.deinit();
+    try fx.restore(fx.before, fx.queued);
+    {
+        const io = store.TestIo.init(1 << 20);
+        const node = try Node.open(test_alloc, io, try fx.env.dataDir(), .{ .now = &fakeClock });
+        defer node.deinit();
+        const q = node.queue.file.handle;
+        const s = node.store.journals.get(fx.jid).?.segments.items[0].file.handle;
+        const write = store.TestIo.Op{ .kind = .write, .handle = s };
+        try std.testing.expectEqualDeep(&[_]store.TestIo.Op{
+            write,                           write,                               write,
+            .{ .kind = .sync, .handle = s }, .{ .kind = .truncate, .handle = q },
+        }, store.TestIo.take());
+        try std.testing.expectEqual(store.Fsync.every, node.store.fsync);
+    }
+    try fx.expectRecovers(3);
 }
 
 test "journal.max_entry_bytes and the queue bound trip at the node (G6)" {
