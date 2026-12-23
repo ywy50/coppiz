@@ -1378,14 +1378,22 @@ fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void
     };
     try doc.ok("data dir {s}", .{dir});
 
-    const has_toml = try fileExists(io, data_dir, "coppiz.toml");
-    var cfg: config.Config = loadConfig(gpa, io, dir, null) catch |err| blk: {
-        try doc.fail("config: coppiz.toml does not parse ({s})", .{@errorName(err)});
-        break :blk config.Config{ .allocator = gpa };
-    };
+    var cfg = config.Config{ .allocator = gpa };
     defer cfg.deinit();
+    const toml: ?std.Io.File = data_dir.openFile(io, "coppiz.toml", .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (toml) |file| {
+        defer file.close(io);
+        config.loadOpened(gpa, io, file, &cfg) catch |err| {
+            try doc.fail("config: coppiz.toml does not parse ({s})", .{@errorName(err)});
+            cfg.deinit();
+            cfg = .{ .allocator = gpa };
+        };
+    }
     if (!doc.failed) {
-        if (has_toml) {
+        if (toml != null) {
             try doc.ok("config: coppiz.toml parses", .{});
         } else {
             try doc.ok("config: no coppiz.toml, defaults in force", .{});
@@ -1660,8 +1668,7 @@ fn readFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
 
     // A pipe reports length zero regardless of its contents. Read to EOF
     // with a hard ceiling even before we know the journal's tighter limit.
-    var buf: [8192]u8 = undefined;
-    var reader = file.readerStreaming(io, &buf);
+    var reader = file.readerStreaming(io, &stdin_buf);
     const limit: std.Io.Limit = .limited(net.framing.max_body_bytes);
     return reader.interface.allocRemaining(gpa, limit) catch |err| switch (err) {
         error.StreamTooLong => error.TooLarge,

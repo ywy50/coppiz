@@ -87,6 +87,16 @@ pub fn loadFile(
         else => return error.InputOutput,
     };
     defer file.close(io);
+    return loadOpened(allocator, io, file, config_out);
+}
+
+/// `loadFile` for a caller that already opened the file.
+pub fn loadOpened(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    config_out: *Config,
+) ParseError!void {
     const len = file.length(io) catch return error.InputOutput;
     const text = allocator.alloc(u8, @intCast(len)) catch return error.OutOfMemory;
     defer allocator.free(text);
