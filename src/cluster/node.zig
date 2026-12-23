@@ -9185,6 +9185,23 @@ test "a page that is sought is the page a full scan finds" {
         const end: slot.Position = .{ .epoch = 0, .seq = 0 };
         try std.testing.expectEqual(if (last) end else more, read.read_page.next);
     };
+
+    // A fold behind its store, as between a partition's losing side folding
+    // back and its data being fetched: the records past the head are served.
+    n.cn.tails.clearRetainingCapacity();
+    n.node.journals.get(n.jid).?.fold.head = .{ .epoch = 1, .seq = 3 };
+    try n.cn.onSyncReq(1, .{
+        .journal_id = n.jid,
+        .from = .{ .epoch = 1, .seq = 4 },
+        .max_bytes = 1 << 20,
+    });
+    const frames = n.wires[1].frames.items;
+    var sync = try message.decode(test_alloc, frames[frames.len - 1]);
+    defer sync.deinit(test_alloc);
+    try std.testing.expectEqual(
+        slot.Position{ .epoch = 4, .seq = 2 },
+        sync.sync_page.next,
+    );
 }
 
 test "the mailbox keeps every poster's order and puts a tick where it fell due" {
@@ -9254,4 +9271,45 @@ test "skipped ticks come back at the times they would have had" {
     try std.testing.expectEqual(0, (mb.tick_at - (base - 100_600)) % 250);
     try std.testing.expect(mb.tick_at + 250 > monotonicMs(tio));
     try std.testing.expect(mb.tick_at <= monotonicMs(tio) + 250);
+}
+
+test "the next tick is due when the first thing that waits for one is" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var n: Leader = undefined;
+    try n.init(template.dir, tio);
+    defer n.deinit();
+    try std.testing.expectEqual(null, n.cn.nextTick()); // none has run yet
+    n.cn.stirred = false;
+    try std.testing.expectEqual(Mailbox.never, n.cn.nextTick().?);
+
+    const id: [16]u8 = @splat(9);
+    try n.cn.members.put(test_alloc, id, .{
+        .address = try test_alloc.dupe(u8, "peer"),
+        .state = .member,
+        .last_heard_ms = 1_000,
+        .dial_at_ms = 90_000,
+    });
+    const ms = n.cn.members.getPtr(id).?;
+    // Without a connection: suspected after 5 s, unless dialed before.
+    try std.testing.expectEqual(6_000, n.cn.nextTick().?);
+    ms.dial_at_ms = 2_000;
+    try std.testing.expectEqual(2_000, n.cn.nextTick().?);
+    // With one: the next heartbeat, or the suspicion.
+    ms.conn_id = Leader.member;
+    ms.next_heartbeat_ms = 3_000;
+    try std.testing.expectEqual(3_000, n.cn.nextTick().?);
+    ms.next_heartbeat_ms = 7_000;
+    try std.testing.expectEqual(6_000, n.cn.nextTick().?);
+    // A seed is retried for as long as nobody at its address is connected.
+    try n.cn.seed_retry.put(test_alloc, try test_alloc.dupe(u8, "peer"), 10);
+    try std.testing.expectEqual(6_000, n.cn.nextTick().?);
+    try n.cn.seed_retry.put(test_alloc, try test_alloc.dupe(u8, "elsewhere"), 4_000);
+    try std.testing.expectEqual(4_000, n.cn.nextTick().?);
+    // Work that ticks drive takes the very next one.
+    n.cn.sync_in_flight = true;
+    try std.testing.expectEqual(null, n.cn.nextTick());
+    n.cn.sync_in_flight = false;
+    n.cn.setSyncing(true);
+    try std.testing.expectEqual(null, n.cn.nextTick());
 }
