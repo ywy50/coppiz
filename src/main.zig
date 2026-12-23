@@ -1025,7 +1025,10 @@ const Records = struct {
             else => return err,
         };
         defer node.deinit();
-        self.writer.buffer = &stdout_buf;
+        // Started without a stdout, the lock file has its descriptor and gets
+        // what a small buffer pushes out. Leave that as it always was.
+        const no_stdout = guard.handle == std.Io.File.stdout().handle;
+        self.writer.buffer = stdout_buf[0..if (no_stdout) unsettled_buf_len else stdout_buf.len];
         const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
         try node.streamRange(jid, self.next, stale, expired, self, emit);
     }
