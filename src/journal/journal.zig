@@ -564,13 +564,21 @@ pub const Node = struct {
         requireEntries(fold);
         const through = fold.head orelse return null;
 
-        // Asked before anything is built, because the usual answer for an
-        // idle journal is "nothing" and it would cost two signatures. The
-        // stamp is the one the slot gets, unless the clock moves on first.
-        if (self.control.epoch == null) return error.NoEpoch;
+        // The clock is the host's, so it is read as often and in the order it
+        // always was: for the entry, then for the slot.
+        const author_ts_ms: u64 = @intCast(@max(@as(i64, 0), self.now(self.io)));
         const now_ms: u64 = @intCast(@max(@as(i64, 0), self.now(self.io)));
+        if (self.control.epoch == null) return error.NoEpoch;
+
+        // The removal set is computed against the checkpoint's own stamp —
+        // the slot's timestamp, not the raw clock (PRD 0002: the leader's
+        // clock chose the instant once, in the chain). The G7 question skips
+        // entries an earlier checkpoint already reclaimed, so an idle
+        // journal emits nothing (bug
+        // 2026-08-30-removed-entries-re-enter-the-removal-set). It is asked
+        // before anything is signed, because "nothing" is the usual answer.
         const stamp = @max(now_ms, fold.last_slot_ts_ms);
-        var removed = try self.removalIds(fold, through, @intCast(stamp), true);
+        const removed = try self.removalIds(fold, through, @intCast(stamp), true);
         defer self.allocator.free(removed);
         if (removed.len == 0) return null; // never emit an empty removal set (G7)
 
@@ -581,7 +589,7 @@ pub const Node = struct {
             .journal = journal_id,
             .author = self.member_id,
             .author_seq = self.nextAuthorSeq(fold),
-            .author_ts_ms = @intCast(@max(@as(i64, 0), self.now(self.io))),
+            .author_ts_ms = author_ts_ms,
             .ttl_ms = 0,
             .payload_hash = entry.payloadHash(&buf),
             .payload_len = @intCast(buf.len),
@@ -592,23 +600,7 @@ pub const Node = struct {
         en.payload = try self.allocator.dupe(u8, &buf);
         errdefer self.allocator.free(en.payload);
         en.signature = (try entry.sign(self.keypair, &en)).toBytes();
-        const sl = try self.slotFor(fold, &en);
-
-        // The removal set is computed against the checkpoint's own stamp —
-        // the slot's timestamp, not the raw clock (PRD 0002: the leader's
-        // clock chose the instant once, in the chain). The G7 question skips
-        // entries an earlier checkpoint already reclaimed, so an idle
-        // journal emits nothing (bug
-        // 2026-08-30-removed-entries-re-enter-the-removal-set).
-        if (sl.slot_ts_ms != stamp) {
-            const at_slot = try self.removalIds(fold, through, @intCast(sl.slot_ts_ms), true);
-            self.allocator.free(removed);
-            removed = at_slot;
-        }
-        if (removed.len == 0) {
-            self.allocator.free(en.payload); // never emit an empty removal set (G7)
-            return null;
-        }
+        const sl = try self.slotAt(SlotCursor.from(fold), &en, now_ms);
 
         try fold.applyData(&self.control, &sl, &en);
         try self.store.append(journal_id, &sl, &en);
@@ -726,7 +718,10 @@ pub const Node = struct {
     };
 
     fn slotAfter(self: *Node, fold: SlotCursor, en: *const entry.Entry) !slot.Slot {
-        const now_ms = @as(u64, @intCast(@max(@as(i64, 0), self.now(self.io))));
+        return self.slotAt(fold, en, @intCast(@max(@as(i64, 0), self.now(self.io))));
+    }
+
+    fn slotAt(self: *Node, fold: SlotCursor, en: *const entry.Entry, now_ms: u64) !slot.Slot {
         // A member with a key and a queue but no folded epoch cannot slot
         // anything: there is no term to slot into, and unwrapping the epoch
         // here was a panic on the whole write path.
@@ -1948,6 +1943,48 @@ test "checkpoint removes expired entries and compaction keeps the chain verifiab
     try std.testing.expect(info2.removed);
     const fold_hash2 = try node2.journals.get(s.jid).?.fold.hash(test_alloc);
     try std.testing.expectEqualSlices(u8, &s.fold_hash, &fold_hash2);
+}
+
+fn tickingClock(_: std.Io) i64 {
+    test_now += 1;
+    return test_now;
+}
+
+test "a checkpoint reads the host's clock for its entry and then for its slot" {
+    // A clock can move on every call, as a simulator's does, and its values
+    // end up in the chain. One call more or less would change them all.
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    const node = try openNode(&env);
+    defer node.deinit();
+    const jid = node.journalIdByName("main").?;
+    const enforce = expiry.k_ttl_enforce;
+    try node.changeSettings(jid, &.{
+        .{
+            .key = enforce,
+            .value = .{ .enum_value = schema.enumValue(enforce, "per_entry").? },
+        },
+        .{
+            .key = expiry.k_ttl_action,
+            .value = .{ .enum_value = schema.enumValue(expiry.k_ttl_action, "delete").? },
+        },
+    });
+    _ = try node.append(jid, "expires", 10);
+    node.now = &tickingClock;
+
+    var before = test_now;
+    try std.testing.expect(try node.checkpointForBroadcast(jid) == null);
+    try std.testing.expectEqual(before + 2, test_now);
+
+    test_now += 100;
+    before = test_now;
+    const done = (try node.checkpointForBroadcast(jid)).?;
+    defer test_alloc.free(done.en.payload);
+    try std.testing.expectEqual(before + 2, test_now);
+    try std.testing.expectEqual(@as(u64, @intCast(before + 1)), done.en.author_ts_ms);
+    try std.testing.expectEqual(@as(u64, @intCast(before + 2)), done.sl.slot_ts_ms);
 }
 
 test "an entry stamped delete is still removable after ttl.enforce goes back to off" {
