@@ -56,32 +56,14 @@ pub const read_chunk_bytes: usize = 64 * 1024;
 /// the decoded message, which is two steps later. That is not a defence
 /// against a hostile peer, which the trust model does not claim (RFC 0009);
 /// it keeps a truncated or dead connection from costing what a complete one
-/// would. Each step asks for as much as has already arrived, so no buffer is
-/// larger than the first chunk or twice the delivery, and a large body costs a
-/// handful of steps rather than one per chunk.
+/// would. Each step past the first two asks for half as much again as has
+/// arrived, so a large body costs a handful of steps rather than one per
+/// chunk, and no more room than an array list growing by chunks would take.
 pub fn readFrame(allocator: std.mem.Allocator, reader: *std.Io.Reader) ReadError![]u8 {
     var hdr: [len_bytes]u8 = undefined;
     try reader.readSliceAll(&hdr);
     const len = std.mem.readInt(u32, &hdr, .little);
     if (len > max_body_bytes) return error.OversizedFrame;
-    return readBody(allocator, reader, len);
-}
-
-/// `readFrame` without a copy when the body fits the reader's own buffer: the
-/// body is then a slice of that buffer, overwritten by the next read. A larger
-/// one is allocated and committed as it arrives, like any other. Either way
-/// the result is not the caller's to free, so `allocator` is best an arena.
-pub fn readFrameInPlace(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-) ReadError![]u8 {
-    const len = std.mem.readInt(u32, try reader.takeArray(len_bytes), .little);
-    if (len > max_body_bytes) return error.OversizedFrame;
-    if (len <= reader.buffer.len) return reader.take(len);
-    return readBody(allocator, reader, len);
-}
-
-fn readBody(allocator: std.mem.Allocator, reader: *std.Io.Reader, len: u32) ReadError![]u8 {
     var body = try allocUnfilled(allocator, @min(len, read_chunk_bytes));
     errdefer allocator.free(body);
     var got: usize = 0;
@@ -89,7 +71,7 @@ fn readBody(allocator: std.mem.Allocator, reader: *std.Io.Reader, len: u32) Read
         try reader.readSliceAll(body[got..]);
         got = body.len;
         if (got == len) return body;
-        const want = @min(len, got * 2);
+        const want = @min(len, got + @max(read_chunk_bytes, got / 2));
         if (allocator.remap(body, want)) |grown| {
             body = grown;
         } else {
@@ -204,58 +186,6 @@ test "an oversized frame is refused by name, not buffered" {
     try std.testing.expectError(error.OversizedFrame, readFrame(test_alloc, &chunked.reader));
 }
 
-test "frames read in place come out whole, in order and at every buffer fit" {
-    // Bodies shorter than, equal to and longer than the reader's buffer, back
-    // to back, delivered in pieces that line up with none of it.
-    const buffer_len = 64;
-    const sizes = [_]usize{ 0, 1, 59, 60, 61, 64, 65, 0, 200, 3, 64, 64, 2 };
-    var stream: [2048]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&stream);
-    var body: [200]u8 = undefined;
-    for (&body, 0..) |*b, i| b.* = @truncate(i *% 31);
-    for (sizes) |size| try writeFrame(&writer, body[0..size]);
-
-    for ([_]usize{ 1, 3, 7, 64, 2048 }) |piece| {
-        var buffer: [buffer_len]u8 = undefined;
-        var chunked = ChunkedReader.init(writer.buffered(), piece);
-        chunked.reader.buffer = &buffer;
-        var arena = std.heap.ArenaAllocator.init(test_alloc);
-        defer arena.deinit();
-        for (sizes) |size| {
-            const got = try readFrameInPlace(arena.allocator(), &chunked.reader);
-            try std.testing.expectEqualSlices(u8, body[0..size], got);
-            const borrowed = @intFromPtr(got.ptr) >= @intFromPtr(&buffer) and
-                @intFromPtr(got.ptr) <= @intFromPtr(&buffer) + buffer.len;
-            try std.testing.expectEqual(size <= buffer_len, borrowed);
-        }
-        try std.testing.expectError(
-            error.EndOfStream,
-            readFrameInPlace(arena.allocator(), &chunked.reader),
-        );
-    }
-}
-
-test "a frame read in place is refused like any other" {
-    var buffer: [16]u8 = undefined;
-    var hdr: [len_bytes]u8 = undefined;
-    std.mem.writeInt(u32, &hdr, max_body_bytes + 1, .little);
-    var oversized = ChunkedReader.init(&hdr, 1);
-    oversized.reader.buffer = &buffer;
-    // An allocator that has nothing: refused before any room is made.
-    try std.testing.expectError(
-        error.OversizedFrame,
-        readFrameInPlace(std.testing.failing_allocator, &oversized.reader),
-    );
-    for ([_]usize{ 0, 1, 3, 4, 7 }) |sent| {
-        var cut = ChunkedReader.init("\x08\x00\x00\x00bodybody"[0..sent], 2);
-        cut.reader.buffer = &buffer;
-        try std.testing.expectError(
-            error.EndOfStream,
-            readFrameInPlace(std.testing.failing_allocator, &cut.reader),
-        );
-    }
-}
-
 test "a close mid-frame is EndOfStream, not a partial body" {
     const body = "truncated payload";
     var out_buf: [256]u8 = undefined;
@@ -293,7 +223,7 @@ test "a frame body is committed as it arrives, not as it is announced" {
     );
 }
 
-test "a stalled large frame commits at most twice what it delivered" {
+test "a stalled large frame commits little more than it delivered" {
     // The header claims the largest body the wire allows; the peer delivers a little of it and
     // goes away. However much arrived, what was allocated at once must follow it.
     const Peak = struct {
@@ -333,7 +263,7 @@ test "a stalled large frame commits at most twice what it delivered" {
             error.EndOfStream,
             readFrame(peak.allocator(), &chunked.reader),
         );
-        try std.testing.expect(peak.largest <= @max(read_chunk_bytes, 2 * sent));
+        try std.testing.expect(peak.largest <= sent + @max(read_chunk_bytes, sent / 2));
         try std.testing.expectEqual(@as(usize, 0), peak.live);
     }
 }

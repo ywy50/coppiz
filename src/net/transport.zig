@@ -28,7 +28,6 @@ pub const Conn = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         deadline: std.Io.Timeout,
-        expected: usize,
     ) RecvUntilError!?[]u8 = null,
     send_frame: *const fn (ctx: *anyopaque, io: std.Io, body: []const u8) SendError!void,
     shutdown_fn: *const fn (ctx: *anyopaque, io: std.Io) void,
@@ -39,27 +38,20 @@ pub const Conn = struct {
     }
 
     /// `recv` that gives up with `error.Timeout` when the whole frame has not
-    /// arrived by `deadline`, however steadily its bytes trickle in. What had
-    /// arrived by then is still used, so a frame landing in the same instant
-    /// is delivered. Null, with nothing read, when this connection or this
-    /// `Io` cannot bound a read; the caller then needs a second task. A
-    /// timeout can leave part of a frame consumed, so the connection is of no
-    /// further use.
-    ///
-    /// The bytes are only good until the next receive on this connection and
-    /// are not the caller's to free: they are usually the connection's own
-    /// buffer. `allocator`, which should be an arena, is for a frame that does
-    /// not fit it. `expected` is the largest reply the caller asked for, or
-    /// zero; the buffer grows to hold it, so that it can arrive in one read.
+    /// arrived by `deadline`, however steadily its bytes trickle in. The
+    /// stream is shut down at that moment and what had arrived by then is
+    /// still used, so a frame landing in the same instant is delivered - on a
+    /// connection of no further use. Null, with nothing read, when this
+    /// connection or this `Io` cannot bound a read; the caller then needs a
+    /// second task.
     pub fn recvUntil(
         self: *const Conn,
         io: std.Io,
         allocator: std.mem.Allocator,
         deadline: std.Io.Timeout,
-        expected: usize,
     ) RecvUntilError!?[]u8 {
         const recv_until = self.recv_until_fn orelse return null;
-        return recv_until(self.ctx, io, allocator, deadline, expected);
+        return recv_until(self.ctx, io, allocator, deadline);
     }
 
     pub fn send(self: *const Conn, io: std.Io, body: []const u8) SendError!void {
@@ -163,29 +155,34 @@ fn sendAtOnce(socket: net.Socket) void {
     );
 }
 
-/// `net.Stream.Reader` with an optional deadline on its socket reads.
-const TcpReader = struct {
+/// Reads what a connection's own reader would, over the same buffer, until a
+/// deadline. The deadline is met the way the client met it with a second task:
+/// the stream is shut down at that moment, what had arrived by then is still
+/// used, and a frame that is not whole after that is the timeout.
+const TimedReader = struct {
     io: std.Io,
     stream: net.Stream,
     interface: std.Io.Reader,
-    deadline: std.Io.Timeout = .none,
-    /// Why a read under a deadline stopped, when that was not the socket.
+    /// `.none` once the stream has been shut down.
+    deadline: std.Io.Timeout,
+    /// Why it was, if it was.
     stopped: ?error{ Timeout, Canceled } = null,
-
-    fn init(stream: net.Stream, io: std.Io, buffer: []u8) TcpReader {
-        return .{ .io = io, .stream = stream, .interface = .{
-            .vtable = &.{ .stream = streamImpl, .readVec = readVec },
-            .buffer = buffer,
-            .seek = 0,
-            .end = 0,
-        } };
-    }
 
     /// `std.Io.Uring` and `std.Io.Dispatch` panic on a socket read with a
     /// timeout ("TODO implement batched net_read"), so only the threaded `Io`
-    /// is asked for one. It waits in `poll`, then reads.
+    /// is asked for one. A host that limits its tasks keeps the read that
+    /// asks for a task, with what that does when it cannot have one.
     fn canTime(io: std.Io) bool {
-        return io.vtable == std.Io.Threaded.global_single_threaded.io().vtable;
+        const threaded = std.Io.Threaded.global_single_threaded.io();
+        if (@import("builtin").single_threaded or io.vtable != threaded.vtable) return false;
+        const pool: *const std.Io.Threaded = @ptrCast(@alignCast(io.userdata));
+        return pool.concurrent_limit == .unlimited;
+    }
+
+    fn stop(self: *TimedReader, why: error{ Timeout, Canceled }) void {
+        self.stopped = why;
+        self.deadline = .none;
+        self.stream.shutdown(self.io, .both) catch {};
     }
 
     fn streamImpl(
@@ -200,26 +197,28 @@ const TcpReader = struct {
     }
 
     fn readVec(io_r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
-        const self: *TcpReader = @alignCast(@fieldParentPtr("interface", io_r));
+        const self: *TimedReader = @alignCast(@fieldParentPtr("interface", io_r));
         var buffers: [8][]u8 = undefined;
         const count, const asked = try io_r.writableVector(&buffers, data);
         const read: std.Io.Operation = .{ .net_read = .{
             .socket_handle = self.stream.socket.handle,
             .data = buffers[0..count],
         } };
-        // Past the deadline this still takes what is already queued, and
-        // reports the timeout once nothing is.
-        const result = self.io.operateTimeout(read, self.deadline) catch |err| switch (err) {
-            error.Timeout, error.Canceled => |e| {
-                self.stopped = e;
-                return error.ReadFailed;
-            },
-            // No timed wait to be had: read without one, as the client did
-            // when it could not get a second task.
-            else => self.io.operate(read) catch |e| {
-                self.stopped = e;
-                return error.ReadFailed;
-            },
+        const result = while (true) {
+            // The clock decides, not `poll`, which rounds its wait down to a
+            // millisecond and reports data that is there however late it is.
+            if (self.deadline.toDurationFromNow(self.io)) |left| {
+                if (left.raw.nanoseconds <= 0) self.stop(error.Timeout);
+            }
+            break self.io.operateTimeout(read, self.deadline) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => {
+                    self.stop(error.Canceled);
+                    continue;
+                },
+                error.ConcurrencyUnavailable => self.io.operate(read) catch
+                    return error.ReadFailed,
+            };
         };
         const n = (result.net_read catch return error.ReadFailed).data_len;
         if (n == 0) return error.EndOfStream;
@@ -235,10 +234,11 @@ pub const TcpConn = struct {
     allocator: std.mem.Allocator,
     stream: net.Stream,
     /// The read buffer and the reader over it belong to the connection, not
-    /// to one `recvFrame` call. A socket read is greedy: the reader hands
-    /// the kernel both the caller's slice and its own buffer, and keeps
-    /// whatever came back beyond what was asked for
-    /// (`TcpReader.readVec`). TCP coalesces frames freely - the leader's tick
+    /// to one `recvFrame` call. A socket read is greedy: `Stream.Reader`
+    /// hands the kernel both the caller's slice and its own buffer, and
+    /// keeps whatever came back beyond what was asked for
+    /// (`std.Io.net`'s `readVec`: `if (n > data_size) r.interface.end +=
+    /// n - data_size`). TCP coalesces frames freely - the leader's tick
     /// sends a heartbeat and a slot broadcast back to back - so those extra
     /// bytes are routinely the start of the next frame. A per-call stack
     /// buffer threw them away *after* they had already been consumed from
@@ -250,15 +250,12 @@ pub const TcpConn = struct {
     /// `TcpConn` is always heap-allocated, so `read_buf`'s address is
     /// stable for the reader that points into it. The reader is built on
     /// first use because that is the first call that has an `Io`.
-    /// Large enough for a run of small frames to arrive in one read.
-    read_buf: [16 * 1024]u8 = undefined,
-    /// Takes the place of `read_buf` once a caller expects larger frames.
-    large_buf: []u8 = &.{},
-    reader: ?TcpReader = null,
+    read_buf: [4096]u8 = undefined,
+    reader: ?net.Stream.Reader = null,
 
     fn recvFrame(ctx: *anyopaque, io: std.Io, allocator: std.mem.Allocator) framing.ReadError![]u8 {
         const self: *TcpConn = @ptrCast(@alignCast(ctx));
-        if (self.reader == null) self.reader = .init(self.stream, io, &self.read_buf);
+        if (self.reader == null) self.reader = self.stream.reader(io, &self.read_buf);
         return framing.readFrame(allocator, &self.reader.?.interface);
     }
 
@@ -267,32 +264,29 @@ pub const TcpConn = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         deadline: std.Io.Timeout,
-        expected: usize,
     ) RecvUntilError!?[]u8 {
-        if (!TcpReader.canTime(io)) return null;
+        if (!TimedReader.canTime(io)) return null;
         const self: *TcpConn = @ptrCast(@alignCast(ctx));
-        if (self.reader == null) self.reader = .init(self.stream, io, &self.read_buf);
-        const reader = &self.reader.?;
-        const in = &reader.interface;
-        // Only an empty buffer can be replaced. Growing it is optional: a
-        // frame that does not fit is allocated instead.
-        const room = framing.len_bytes + expected;
-        if (room > in.buffer.len and in.bufferedLen() == 0) {
-            if (framing.allocUnfilled(self.allocator, room)) |buffer| {
-                self.allocator.free(self.large_buf);
-                self.large_buf = buffer;
-                in.buffer = buffer;
-                in.seek = 0;
-                in.end = 0;
-            } else |_| {}
-        }
-        reader.deadline = deadline;
-        defer reader.deadline = .none;
-        reader.stopped = null;
-        return framing.readFrameInPlace(allocator, in) catch |err| {
-            if (err == error.ReadFailed) if (reader.stopped) |stopped| return stopped;
-            return err;
+        if (self.reader == null) self.reader = self.stream.reader(io, &self.read_buf);
+        const in = &self.reader.?.interface;
+        // Borrows the connection's buffer and gives it back as it leaves it,
+        // so timed and untimed reads can follow each other.
+        var timed = TimedReader{
+            .io = io,
+            .stream = self.stream,
+            .interface = in.*,
+            .deadline = deadline,
         };
+        timed.interface.vtable = &.{
+            .stream = TimedReader.streamImpl,
+            .readVec = TimedReader.readVec,
+        };
+        defer {
+            in.seek = timed.interface.seek;
+            in.end = timed.interface.end;
+        }
+        return framing.readFrame(allocator, &timed.interface) catch |err|
+            (timed.stopped orelse err);
     }
 
     fn sendFrame(ctx: *anyopaque, io: std.Io, body: []const u8) !void {
@@ -314,7 +308,6 @@ pub const TcpConn = struct {
     fn closeFn(ctx: *anyopaque, io: std.Io) void {
         const self: *TcpConn = @ptrCast(@alignCast(ctx));
         self.stream.close(io);
-        self.allocator.free(self.large_buf);
         self.allocator.destroy(self);
     }
 
@@ -471,10 +464,7 @@ pub const Direction = struct {
     /// yet to come will look at the queue first, and skips the system call.
     waiting: u32 = 0,
     chunks: std.ArrayListUnmanaged([]u8) = .empty,
-    /// Leading entries of `chunks` that were read and freed. Always fewer
-    /// than half of them, so `chunks` is empty exactly when nothing is left.
-    taken: usize = 0,
-    /// How much of the first unread chunk has been read.
+    /// How much of the first chunk has been read.
     offset: usize = 0,
     closed: bool = false,
     /// Overridable so a test can pin the timeout in milliseconds rather
@@ -482,22 +472,8 @@ pub const Direction = struct {
     read_timeout_ms: i64 = default_read_timeout_ms,
 
     pub fn deinit(self: *Direction) void {
-        for (self.chunks.items[self.taken..]) |chunk| self.allocator.free(chunk);
+        for (self.chunks.items) |chunk| self.allocator.free(chunk);
         self.chunks.deinit(self.allocator);
-    }
-
-    /// Removes the first unread chunk, for the caller to free. The read
-    /// entries are dropped once they are half the list, so a queue costs the
-    /// same per chunk however long it gets.
-    fn take(self: *Direction) []u8 {
-        const chunk = self.chunks.items[self.taken];
-        self.taken += 1;
-        self.offset = 0;
-        if (self.taken * 2 >= self.chunks.items.len) {
-            self.chunks.replaceRangeAssumeCapacity(0, self.taken, &.{});
-            self.taken = 0;
-        }
-        return chunk;
     }
 
     /// Pushes a body, copying it into the hub's memory. No-op once closed -
@@ -560,23 +536,31 @@ pub const Direction = struct {
     /// Returns 0 on a clean close with nothing left, and `error.Timeout`
     /// once `read_timeout_ms` has passed with neither.
     pub fn readInto(self: *Direction, io: std.Io, dest: []u8) !usize {
-        // Converted to an absolute deadline once, before the first wait: the
-        // budget is the total wait, not a fresh allowance handed out per
-        // wakeup. A read that finds data never looks at the clock.
-        var first_wait: ?std.Io.Timeout = null;
+        // Converted to an absolute deadline once, on entry: the budget is
+        // the total wait, not a fresh allowance handed out per wakeup.
+        const budget: std.Io.Timeout = .{ .duration = .{
+            .raw = std.Io.Duration.fromMilliseconds(self.read_timeout_ms),
+            .clock = .awake,
+        } };
+        const deadline = budget.toDeadline(io);
         while (true) {
             self.mutex.lockUncancelable(io);
             if (self.chunks.items.len > 0) {
-                const rest = self.chunks.items[self.taken][self.offset..];
+                const rest = self.chunks.items[0][self.offset..];
                 const n = @min(rest.len, dest.len);
                 @memcpy(dest[0..n], rest[0..n]);
-                self.offset += n;
-                const finished = if (n == rest.len) self.take() else null;
-                self.mutex.unlock(io);
-                if (finished) |chunk| self.allocator.free(chunk);
-                // An empty frame body (a legal zero-length frame) is data,
-                // not a close: keep reading instead of returning 0.
-                if (n == 0 and finished != null) continue;
+                if (n == rest.len) {
+                    const taken = self.chunks.orderedRemove(0);
+                    self.offset = 0;
+                    self.mutex.unlock(io);
+                    self.allocator.free(taken);
+                    // An empty frame body (a legal zero-length frame) is
+                    // data, not a close: keep reading instead of returning 0.
+                    if (n == 0) continue;
+                } else {
+                    self.offset += n;
+                    self.mutex.unlock(io);
+                }
                 return n;
             }
             const closed = self.closed;
@@ -584,14 +568,6 @@ pub const Direction = struct {
             if (!closed) self.waiting += 1;
             self.mutex.unlock(io);
             if (closed) return 0;
-            const deadline = first_wait orelse blk: {
-                const budget: std.Io.Timeout = .{ .duration = .{
-                    .raw = std.Io.Duration.fromMilliseconds(self.read_timeout_ms),
-                    .clock = .awake,
-                } };
-                first_wait = budget.toDeadline(io);
-                break :blk first_wait.?;
-            };
             const waited = io.futexWaitTimeout(u32, &self.seq, expected, deadline);
             self.mutex.lockUncancelable(io);
             self.waiting -= 1;
@@ -1678,7 +1654,7 @@ test "a deadline bounds the whole frame, not each read of it" {
     const start = std.Io.Clock.awake.now(tio);
     try std.testing.expectError(
         error.Timeout,
-        pair.near.recvUntil(tio, test_alloc, afterMs(100), 0),
+        pair.near.recvUntil(tio, test_alloc, afterMs(100)),
     );
     const took = start.durationTo(std.Io.Clock.awake.now(tio)).toMilliseconds();
     try std.testing.expect(took >= 90 and took < 3_000);
@@ -1692,7 +1668,8 @@ test "a frame that trickles in before the deadline is delivered" {
     try group.concurrent(tio, trickle, .{ pair.far, "\x06\x00\x00\x00slowly", 5 });
     // Null would mean the threaded `Io` no longer takes the timed path, and
     // that every CLI command is back to a second thread per reply.
-    const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(20_000), 0)).?;
+    const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(20_000))).?;
+    defer test_alloc.free(body);
     try std.testing.expectEqualStrings("slowly", body);
     try group.await(tio);
 }
@@ -1701,11 +1678,12 @@ test "a frame already queued is delivered even past the deadline" {
     const pair = try TcpPair.open();
     defer pair.close();
     try pair.far.send(tio, "in time");
-    const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(-50), 0)).?;
+    const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(-50))).?;
+    defer test_alloc.free(body);
     try std.testing.expectEqualStrings("in time", body);
     try std.testing.expectError(
         error.Timeout,
-        pair.near.recvUntil(tio, test_alloc, afterMs(-50), 0),
+        pair.near.recvUntil(tio, test_alloc, afterMs(-50)),
     );
 }
 
@@ -1718,12 +1696,12 @@ test "a read under a deadline reports a close and an oversized frame by name" {
     try writer.interface.writeAll(&prefix);
     try std.testing.expectError(
         error.OversizedFrame,
-        pair.near.recvUntil(tio, test_alloc, afterMs(20_000), 0),
+        pair.near.recvUntil(tio, test_alloc, afterMs(20_000)),
     );
     pair.far.shutdown(tio);
     try std.testing.expectError(
         error.EndOfStream,
-        pair.near.recvUntil(tio, test_alloc, afterMs(20_000), 0),
+        pair.near.recvUntil(tio, test_alloc, afterMs(20_000)),
     );
 }
 
@@ -1758,7 +1736,6 @@ test "a queue of frames is read in order however it is split" {
             read +%= 1;
         }
         queued -= n;
-        try std.testing.expect(dir.taken * 2 <= dir.chunks.items.len);
     }
     try std.testing.expectEqual(@as(u32, 0), dir.waiting);
 }
@@ -1784,29 +1761,108 @@ fn readOnce(dir: *Direction, count: *usize) error{Canceled}!void {
     count.* = dir.readInto(tio, &buf) catch 77;
 }
 
-test "replies of any size arrive whole whether or not they were expected" {
+test "a timed read delivers replies of any size whole" {
     const pair = try TcpPair.open();
     defer pair.close();
     var arena = std.heap.ArenaAllocator.init(test_alloc);
     defer arena.deinit();
-    const Reply = struct { size: usize, expected: usize };
-    const replies = [_]Reply{
-        .{ .size = 10, .expected = 0 },            .{ .size = 16 * 1024 + 1, .expected = 0 },
-        .{ .size = 100_000, .expected = 0 },       .{ .size = 65_536, .expected = 65_536 },
-        .{ .size = 5, .expected = 65_536 },        .{ .size = 200_000, .expected = 65_536 },
-        .{ .size = 262_144, .expected = 262_144 }, .{ .size = 0, .expected = 262_144 },
-        .{ .size = 7, .expected = 0 },
-    };
     const body = try test_alloc.alloc(u8, 262_144);
     defer test_alloc.free(body);
     for (body, 0..) |*b, i| b.* = @truncate(i *% 31);
-    for (replies) |reply| {
+    for ([_]usize{ 10, 4096, 4097, 100_000, 65_536, 5, 200_000, 262_144, 0, 7 }) |size| {
         _ = arena.reset(.retain_capacity);
         var group: std.Io.Group = .init;
-        try group.concurrent(tio, sendQuietly, .{ pair.far, body[0..reply.size] });
+        try group.concurrent(tio, sendQuietly, .{ pair.far, body[0..size] });
         const deadline = afterMs(20_000);
-        const got = (try pair.near.recvUntil(tio, arena.allocator(), deadline, reply.expected)).?;
-        try std.testing.expectEqualSlices(u8, body[0..reply.size], got);
+        const got = (try pair.near.recvUntil(tio, arena.allocator(), deadline)).?;
+        try std.testing.expectEqualSlices(u8, body[0..size], got);
         try group.await(tio);
     }
+}
+
+/// Writes without a pause until the peer stops taking it.
+fn flood(conn: Conn, prefix: []const u8) error{Canceled}!void {
+    var writer = TcpPair.stream(conn).writer(tio, &.{});
+    writer.interface.writeAll(prefix) catch return;
+    const block: [32 * 1024]u8 = @splat('x');
+    while (true) writer.interface.writeAll(&block) catch return;
+}
+
+test "the stream is shut down at the deadline and what is queued then is still read" {
+    // What the client's second task did: past the deadline a peer that never
+    // pauses cannot keep the read going, and a frame that is whole in time
+    // comes back from a connection that is of no further use.
+    {
+        const pair = try TcpPair.open();
+        defer pair.close();
+        var arena = std.heap.ArenaAllocator.init(test_alloc);
+        defer arena.deinit();
+        try pair.far.send(tio, "in time");
+        try pair.far.send(tio, "next");
+        const past = afterMs(-50);
+        const body = (try pair.near.recvUntil(tio, arena.allocator(), past)).?;
+        try std.testing.expectEqualStrings("in time", body);
+        // Shut down in both directions: the peer reads the end of the stream.
+        try std.testing.expectError(error.EndOfStream, pair.far.recv(tio, test_alloc));
+        const rest = (try pair.near.recvUntil(tio, arena.allocator(), afterMs(20_000))).?;
+        try std.testing.expectEqualStrings("next", rest);
+        try std.testing.expectError(
+            error.EndOfStream,
+            pair.near.recvUntil(tio, arena.allocator(), afterMs(20_000)),
+        );
+    }
+    const pair = try TcpPair.open();
+    defer pair.close();
+    var arena = std.heap.ArenaAllocator.init(test_alloc);
+    defer arena.deinit();
+    var prefix: [framing.len_bytes]u8 = undefined;
+    std.mem.writeInt(u32, &prefix, framing.max_body_bytes, .little);
+    var group: std.Io.Group = .init;
+    try group.concurrent(tio, flood, .{ pair.far, &prefix });
+    // Already past: nothing may be read beyond what the socket holds.
+    try std.testing.expectError(
+        error.Timeout,
+        pair.near.recvUntil(tio, arena.allocator(), afterMs(-1)),
+    );
+    try group.await(tio);
+}
+
+test "a deadline is never early" {
+    const pair = try TcpPair.open();
+    defer pair.close();
+    // Not a whole number of milliseconds, which `poll` cannot wait for.
+    const wait = std.Io.Duration.fromNanoseconds(3_900_000);
+    const limit: std.Io.Timeout = .{ .duration = .{ .raw = wait, .clock = .awake } };
+    const start = std.Io.Clock.awake.now(tio);
+    try std.testing.expectError(
+        error.Timeout,
+        pair.near.recvUntil(tio, test_alloc, limit.toDeadline(tio)),
+    );
+    const took = start.durationTo(std.Io.Clock.awake.now(tio));
+    try std.testing.expect(took.nanoseconds >= wait.nanoseconds);
+}
+
+test "a host that limits its tasks keeps the read that asks for one" {
+    var limited = std.Io.Threaded.init(test_alloc, .{ .concurrent_limit = .limited(1) });
+    defer limited.deinit();
+    try std.testing.expect(!TimedReader.canTime(limited.io()));
+    try std.testing.expect(TimedReader.canTime(tio));
+}
+
+test "timed and untimed reads of one connection share its buffer" {
+    const pair = try TcpPair.open();
+    defer pair.close();
+    var arena = std.heap.ArenaAllocator.init(test_alloc);
+    defer arena.deinit();
+    for ([_][]const u8{ "one", "two", "three", "four" }) |body| try pair.far.send(tio, body);
+    const first = (try pair.near.recvUntil(tio, arena.allocator(), afterMs(20_000))).?;
+    try std.testing.expectEqualStrings("one", first);
+    const second = try pair.near.recv(tio, test_alloc);
+    defer test_alloc.free(second);
+    try std.testing.expectEqualStrings("two", second);
+    const third = (try pair.near.recvUntil(tio, arena.allocator(), afterMs(20_000))).?;
+    try std.testing.expectEqualStrings("three", third);
+    const fourth = try pair.near.recv(tio, test_alloc);
+    defer test_alloc.free(fourth);
+    try std.testing.expectEqualStrings("four", fourth);
 }

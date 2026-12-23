@@ -33,8 +33,7 @@ pub const Client = struct {
     member_id: [16]u8,
     public_key: [32]u8,
     address: []const u8,
-    /// Message parts live here or in the connection's read buffer and are
-    /// valid until the next recv; the
+    /// Message parts are arena-owned and valid until the next recv; the
     /// arena outlives each `recvMessage` so a returned `read_page`'s records
     /// are safe to process before the next request.
     arena: std.heap.ArenaAllocator,
@@ -107,14 +106,15 @@ pub const Client = struct {
     }
 
     /// Reads one frame and decodes it into the client's arena; the result
-    /// is valid until the next `recvMessage`. `expected` is the size of reply
-    /// that was asked for, zero for the small fixed ones.
-    fn recvMessage(self: *Client, expected: usize) !message.Message {
+    /// is valid until the next `recvMessage`.
+    fn recvMessage(self: *Client) !message.Message {
+        const body = try self.recvBody();
+        return message.decode(self.arena.allocator(), body);
+    }
+
+    fn recvBody(self: *Client) ![]u8 {
         _ = self.arena.reset(.retain_capacity);
-        // The body lives in the connection's buffer or in the arena, and in
-        // both for as long as the message may be used.
-        const body = try self.recvBounded(expected);
-        return message.decodeBorrowed(self.arena.allocator(), body);
+        return self.recvBounded();
     }
 
     /// Reads one frame with a deadline, returning `error.Timeout` when the
@@ -144,7 +144,7 @@ pub const Client = struct {
     /// connection - rather than with `Future.cancel`, whose ability to
     /// interrupt a blocked `readv` is implementation-dependent. The task is
     /// always awaited before `task` leaves scope, since it writes into it.
-    fn recvBounded(self: *Client, expected: usize) ![]u8 {
+    fn recvBounded(self: *Client) ![]u8 {
         const arena_alloc = self.arena.allocator();
         if (self.recv_timeout_ms <= 0) return self.conn.recv(self.io, arena_alloc);
         // Converted to an absolute deadline once, on entry: the budget is
@@ -154,11 +154,7 @@ pub const Client = struct {
             .clock = .awake,
         } };
         const deadline = budget.toDeadline(self.io);
-        const timed = self.conn.recvUntil(self.io, arena_alloc, deadline, expected) catch |err| {
-            // Part of a frame may be gone, so nothing more can be read here.
-            if (err == error.Timeout or err == error.Canceled) self.conn.shutdown(self.io);
-            return err;
-        };
+        const timed = try self.conn.recvUntil(self.io, arena_alloc, deadline);
         if (timed) |body| return body;
         var task: RecvTask = .{
             .conn = &self.conn,
@@ -194,7 +190,7 @@ pub const Client = struct {
 
     /// The hello reply: admission, the node's identity and its cluster view.
     pub fn helloAck(self: *Client) !message.HelloAck {
-        const reply = try self.recvMessage(0);
+        const reply = try self.recvMessage();
         return switch (reply) {
             .hello_ack => |a| a,
             else => error.ProtocolError,
@@ -253,7 +249,7 @@ pub const Client = struct {
     }
 
     fn receiveAck(self: *Client) !message.Ack {
-        return switch (try self.recvMessage(0)) {
+        return switch (try self.recvMessage()) {
             .ack => |a| a,
             else => error.ProtocolError,
         };
@@ -284,8 +280,10 @@ pub const Client = struct {
                 .include_expired = include_expired,
                 .max_bytes = page_bytes,
             } });
-            // The records plus the page's own few fields.
-            const reply = try self.recvMessage(page_bytes + 64);
+            // The records are read where they arrived. They only go to the
+            // callback, and the arena keeps the body as long as a copy.
+            const body = try self.recvBody();
+            const reply = try message.decodeBorrowed(self.arena.allocator(), body);
             const page = switch (reply) {
                 .read_page => |p| p,
                 else => return error.ProtocolError,
@@ -312,10 +310,11 @@ pub const Client = struct {
     }
 
     /// The member listing: the node's control fold's members plus its
-    /// epoch and leader view. The reply is valid until the next request.
+    /// epoch and leader view. The reply is arena-owned; it lives until
+    /// `deinit`.
     pub fn members(self: *Client) !message.MembersPage {
         try self.send(.members_req);
-        const reply = try self.recvMessage(0);
+        const reply = try self.recvMessage();
         return switch (reply) {
             .members_page => |p| p,
             else => error.ProtocolError,
