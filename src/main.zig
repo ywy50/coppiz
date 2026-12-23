@@ -980,7 +980,7 @@ fn cmdRead(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, follow:
             std.math.maxInt(u64),
     };
     var kept = Kept{ .follow = follow };
-    defer kept.deinit();
+    defer kept.deinit(io);
     while (records.remaining != 0) {
         records.scan(gpa, io, dir, name, include_stale, include_expired, &kept) catch |err| {
             if (err != error.LimitReached) return err;
@@ -1004,16 +1004,23 @@ const unsettled_buf_len = 4096;
 /// it verifies each byte once and an idle look costs a few system calls.
 const Kept = struct {
     follow: bool,
+    /// One of the two, while following: the node this process verified, or a
+    /// connection to the node that serves the directory `place`.
     parked: ?journal.Parked = null,
-    /// Open to the node that serves the directory with this lock file.
     session: ?net.client.Client = null,
-    lock: std.Io.File.INode = 0,
+    place: std.Io.File.INode = 0,
+    /// The CLI lock file, open with either and locked only during a look.
+    guard: ?std.Io.File = null,
 
-    fn deinit(self: *Kept) void {
+    fn deinit(self: *Kept, io: std.Io) void {
         if (self.parked) |*parked| parked.deinit();
-        self.parked = null;
         if (self.session) |*session| session.deinit();
-        self.session = null;
+        if (self.guard) |guard| guard.close(io);
+        self.* = .{ .follow = self.follow };
+    }
+
+    fn placeOf(io: std.Io, dir: []const u8) !std.Io.File.INode {
+        return (try std.Io.Dir.cwd().statFile(io, dir, .{})).inode;
     }
 };
 
@@ -1033,35 +1040,24 @@ const Records = struct {
         expired: bool,
         kept: *Kept,
     ) !void {
-        const guard = try cliLock(io, dir);
-        defer guard.close(io);
-        if (kept.session) |*session| {
-            // A node that is gone, or that serves another directory by now,
-            // is an ordinary reason to look again from the start.
-            if ((try guard.stat(io)).inode == kept.lock) {
-                const before = self.remaining;
-                if (session.read(name, self.next, stale, expired, self, emit)) return else |err| {
-                    if (self.remaining != before) return err;
-                }
-            }
-            kept.deinit();
+        if (kept.guard) |guard| {
+            try guard.lock(io, .exclusive);
+            if (try self.lookAgain(io, dir, name, stale, expired, kept)) return guard.unlock(io);
+            kept.deinit(io);
         }
+        const guard = try cliLock(io, dir);
+        defer if (kept.guard == null) guard.close(io) else guard.unlock(io);
         const since = std.Io.Timestamp.now(io, .real).nanoseconds;
-        if (kept.parked) |*parked| switch (parked.wake()) {
-            .idle => return,
-            .ready => {
-                const jid = parked.node.journalIdByName(name) orelse return error.UnknownJournal;
-                try parked.node.readRange(jid, self.next, null, stale, expired, self, emit);
-                return parked.release();
-            },
-            .gone => kept.deinit(),
-        };
         const node = openNode(gpa, io, dir) catch |err| switch (err) {
             error.AlreadyOpen => {
                 kept.session = (try wireHello(gpa, io, dir)).client;
                 self.writer.buffer = stdout_buf[0..unsettled_buf_len];
-                if (kept.follow) kept.lock = (try guard.stat(io)).inode;
-                return kept.session.?.read(name, self.next, stale, expired, self, emit);
+                try kept.session.?.read(name, self.next, stale, expired, self, emit);
+                if (kept.follow) {
+                    kept.place = try Kept.placeOf(io, dir);
+                    kept.guard = guard;
+                }
+                return;
             },
             else => return err,
         };
@@ -1070,7 +1066,43 @@ const Records = struct {
         const read_at = node.now(io);
         const jid = node.journalIdByName(name) orelse return error.UnknownJournal;
         try node.readRange(jid, self.next, null, stale, expired, self, emit);
-        if (kept.follow) kept.parked = journal.Parked.init(node, dir, since, read_at) catch null;
+        if (!kept.follow) return;
+        kept.parked = journal.Parked.init(node, dir, since, read_at) catch null;
+        if (kept.parked != null) kept.guard = guard;
+    }
+
+    /// Prints what is new through whatever the last look kept. False when it
+    /// no longer speaks for the directory, which has to be opened again.
+    fn lookAgain(
+        self: *Records,
+        io: std.Io,
+        dir: []const u8,
+        name: []const u8,
+        stale: bool,
+        expired: bool,
+        kept: *Kept,
+    ) !bool {
+        if (kept.session) |*session| {
+            if (try Kept.placeOf(io, dir) != kept.place) return false;
+            const before = self.remaining;
+            session.read(name, self.next, stale, expired, self, emit) catch |err| {
+                // A server that went away since the last look is no error.
+                if (self.remaining != before) return err;
+                return false;
+            };
+            return true;
+        }
+        const parked = &kept.parked.?;
+        switch (parked.wake()) {
+            .idle => {},
+            .ready => {
+                const jid = parked.node.journalIdByName(name) orelse return error.UnknownJournal;
+                try parked.node.readRange(jid, self.next, null, stale, expired, self, emit);
+                parked.release();
+            },
+            .gone => return false,
+        }
+        return true;
     }
 
     /// The longest head of a record: position, id and kind.

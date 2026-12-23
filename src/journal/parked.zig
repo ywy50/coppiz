@@ -64,6 +64,8 @@ pub const Parked = struct {
     heads: std.ArrayListUnmanaged(Head) = .empty,
     dir: Mark = .{},
     queued: Mark = .{},
+    /// The lock file that the caller may keep open over a `release`.
+    cli_lock: Mark = .{},
 
     pub const Wake = enum {
         /// Nothing to read. The directory is released again.
@@ -98,7 +100,8 @@ pub const Parked = struct {
         }
         try self.survey(&self.fixed);
         self.dir = try self.dirMark();
-        self.queued = try self.queueMark();
+        self.queued = try self.nameMark("unslotted.queue");
+        self.cli_lock = try self.nameMark("CLI.LOCK");
         var settled = self.dir.changed < since;
         for (self.fixed.items) |mark| settled = settled and mark.changed < since;
         for (self.heads.items) |head| settled = settled and head.mark.changed < since;
@@ -146,9 +149,8 @@ pub const Parked = struct {
         return Mark.of(cwd.statFile(self.node.io, self.path, .{}));
     }
 
-    fn queueMark(self: *Parked) !Mark {
-        const dir = self.node.store.data_dir;
-        return Mark.of(dir.statFile(self.node.io, "unslotted.queue", .{}));
+    fn nameMark(self: *Parked, name: []const u8) !Mark {
+        return Mark.of(self.node.store.data_dir.statFile(self.node.io, name, .{}));
     }
 
     /// Marks every file an open reads, except the queue and the heads.
@@ -157,7 +159,7 @@ pub const Parked = struct {
         const gpa = self.node.allocator;
         const st = self.node.store;
         for ([_][]const u8{ "coppiz.toml", "member.key" }) |name|
-            try marks.append(gpa, try Mark.of(st.data_dir.statFile(io, name, .{})));
+            try marks.append(gpa, try self.nameMark(name));
         var it = st.journals.iterator();
         while (it.next()) |kv| {
             const jd = kv.value_ptr.*;
@@ -185,11 +187,14 @@ pub const Parked = struct {
 
         const dir = try self.dirMark();
         if (!std.meta.eql(dir, self.dir)) {
-            if (dir.inode != self.dir.inode) return error.Reopen;
+            // A lock file that was replaced no longer keeps anyone out.
+            const cli_lock = try self.nameMark("CLI.LOCK");
+            if (dir.inode != self.dir.inode or cli_lock.inode != self.cli_lock.inode)
+                return error.Reopen;
             try self.sameJournals();
             self.dir = dir;
         }
-        const queued = try self.queueMark();
+        const queued = try self.nameMark("unslotted.queue");
         if (!std.meta.eql(queued, self.queued)) {
             if (queued.inode != self.queued.inode) return error.Reopen;
             try self.emptyQueue();
@@ -451,6 +456,7 @@ test "a parked node gives up on any change but an append" {
         key,
         queued,
         locked,
+        cli_lock,
         sealed_segment,
     };
     for (std.enums.values(Change)) |change| {
@@ -504,6 +510,7 @@ test "a parked node gives up on any change but an append" {
                 try pending.writePositionalAll(tio, "\x00", queue.header_len);
             },
             .locked => other = try dir.node(),
+            .cli_lock => try data.writeFile(tio, .{ .sub_path = "CLI.LOCK", .data = "" }),
             .sealed_segment => {
                 const n = try dir.node();
                 defer n.deinit();
