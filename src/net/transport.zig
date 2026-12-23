@@ -25,9 +25,33 @@ pub const Conn = struct {
     send_frame: *const fn (ctx: *anyopaque, io: std.Io, body: []const u8) SendError!void,
     shutdown_fn: *const fn (ctx: *anyopaque, io: std.Io) void,
     close_fn: *const fn (ctx: *anyopaque, io: std.Io) void,
+    /// See `recvUntil`; an implementation that cannot bound a read leaves it out.
+    recv_until_fn: ?*const fn (
+        ctx: *anyopaque,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        deadline: std.Io.Timeout,
+    ) RecvUntilError!?[]u8 = null,
 
     pub fn recv(self: *const Conn, io: std.Io, allocator: std.mem.Allocator) RecvError![]u8 {
         return self.recv_frame(self.ctx, io, allocator);
+    }
+
+    /// `recv` that gives up with `error.Timeout` when the whole frame has not
+    /// arrived by `deadline`, however steadily its bytes trickle in. What had
+    /// arrived by then is still used, so a frame landing in the same instant
+    /// is delivered. Null, with nothing read, when this connection or this
+    /// `Io` cannot bound a read; the caller then needs a second task. A
+    /// timeout can leave part of a frame consumed, so the connection is of no
+    /// further use.
+    pub fn recvUntil(
+        self: *const Conn,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        deadline: std.Io.Timeout,
+    ) RecvUntilError!?[]u8 {
+        const recv_until = self.recv_until_fn orelse return null;
+        return recv_until(self.ctx, io, allocator, deadline);
     }
 
     pub fn send(self: *const Conn, io: std.Io, body: []const u8) SendError!void {
@@ -57,6 +81,9 @@ pub const SendError = error{ SendFailed, OversizedFrame } || std.Io.Writer.Error
 
 /// What a frame recv may fail with.
 pub const RecvError = framing.ReadError;
+
+/// What a frame recv with a deadline may fail with.
+pub const RecvUntilError = RecvError || error{ Timeout, Canceled };
 
 /// The accept side of a transport. `accept` blocks until a dialer connects.
 pub const Listener = struct {
@@ -110,17 +137,100 @@ pub const Transport = struct {
 // TCP
 // ---------------------------------------------------------------------------
 
+/// Turns Nagle's algorithm off. Every frame leaves in one write, so there is
+/// nothing for it to merge; all it does is hold a small frame back until the
+/// previous one is acknowledged, which a peer with nothing to say puts off for
+/// 40 ms. A socket that refuses the option still works, so the answer is
+/// ignored - and not taken through `std.posix.setsockopt`, which calls the
+/// EINVAL macOS gives for an already disconnected socket unreachable.
+fn sendAtOnce(socket: net.Socket) void {
+    if (@import("builtin").os.tag == .windows) return;
+    const on: c_int = 1;
+    _ = std.posix.system.setsockopt(
+        socket.handle,
+        std.posix.IPPROTO.TCP,
+        std.posix.TCP.NODELAY,
+        std.mem.asBytes(&on),
+        @sizeOf(c_int),
+    );
+}
+
+/// `net.Stream.Reader` with an optional deadline on its socket reads.
+const TcpReader = struct {
+    io: std.Io,
+    stream: net.Stream,
+    interface: std.Io.Reader,
+    deadline: std.Io.Timeout = .none,
+    /// Why a read under a deadline stopped, when that was not the socket.
+    stopped: ?error{ Timeout, Canceled } = null,
+
+    fn init(stream: net.Stream, io: std.Io, buffer: []u8) TcpReader {
+        return .{ .io = io, .stream = stream, .interface = .{
+            .vtable = &.{ .stream = streamImpl, .readVec = readVec },
+            .buffer = buffer,
+            .seek = 0,
+            .end = 0,
+        } };
+    }
+
+    /// `std.Io.Uring` and `std.Io.Dispatch` panic on a socket read with a
+    /// timeout ("TODO implement batched net_read"), so only the threaded `Io`
+    /// is asked for one. It waits in `poll`, then reads.
+    fn canTime(io: std.Io) bool {
+        return io.vtable == std.Io.Threaded.global_single_threaded.io().vtable;
+    }
+
+    fn streamImpl(
+        io_r: *std.Io.Reader,
+        io_w: *std.Io.Writer,
+        limit: std.Io.Limit,
+    ) std.Io.Reader.StreamError!usize {
+        var data: [1][]u8 = .{limit.slice(try io_w.writableSliceGreedy(1))};
+        const n = try readVec(io_r, &data);
+        io_w.advance(n);
+        return n;
+    }
+
+    fn readVec(io_r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+        const self: *TcpReader = @alignCast(@fieldParentPtr("interface", io_r));
+        var buffers: [8][]u8 = undefined;
+        const count, const asked = try io_r.writableVector(&buffers, data);
+        const read: std.Io.Operation = .{ .net_read = .{
+            .socket_handle = self.stream.socket.handle,
+            .data = buffers[0..count],
+        } };
+        // Past the deadline this still takes what is already queued, and
+        // reports the timeout once nothing is.
+        const result = self.io.operateTimeout(read, self.deadline) catch |err| switch (err) {
+            error.Timeout, error.Canceled => |e| {
+                self.stopped = e;
+                return error.ReadFailed;
+            },
+            // No timed wait to be had: read without one, as the client did
+            // when it could not get a second task.
+            else => self.io.operate(read) catch |e| {
+                self.stopped = e;
+                return error.ReadFailed;
+            },
+        };
+        const n = (result.net_read catch return error.ReadFailed).data_len;
+        if (n == 0) return error.EndOfStream;
+        // Bytes past the caller's slices landed in the reader's own buffer.
+        io_r.end += n -| asked;
+        return @min(n, asked);
+    }
+};
+
 /// A connected TCP stream. Owned by whoever accepted or dialed it; `close`
 /// frees it.
 pub const TcpConn = struct {
     allocator: std.mem.Allocator,
     stream: net.Stream,
     /// The read buffer and the reader over it belong to the connection, not
-    /// to one `recvFrame` call. A socket read is greedy: `Stream.Reader`
-    /// hands the kernel both the caller's slice and its own buffer, and
-    /// keeps whatever came back beyond what was asked for
-    /// (`std.Io.net`'s `readVec`: `if (n > data_size) r.interface.end +=
-    /// n - data_size`). TCP coalesces frames freely - the leader's tick
+    /// to one `recvFrame` call. A socket read is greedy: the reader hands
+    /// the kernel both the caller's slice and its own buffer, and keeps
+    /// whatever came back beyond what was asked for
+    /// (`TcpReader.readVec`). TCP coalesces frames freely - the leader's tick
     /// sends a heartbeat and a slot broadcast back to back - so those extra
     /// bytes are routinely the start of the next frame. A per-call stack
     /// buffer threw them away *after* they had already been consumed from
@@ -132,25 +242,44 @@ pub const TcpConn = struct {
     /// `TcpConn` is always heap-allocated, so `read_buf`'s address is
     /// stable for the reader that points into it. The reader is built on
     /// first use because that is the first call that has an `Io`.
-    read_buf: [4096]u8 = undefined,
-    reader: ?net.Stream.Reader = null,
+    /// Large enough for a run of small frames to arrive in one read.
+    read_buf: [16 * 1024]u8 = undefined,
+    reader: ?TcpReader = null,
 
     fn recvFrame(ctx: *anyopaque, io: std.Io, allocator: std.mem.Allocator) framing.ReadError![]u8 {
         const self: *TcpConn = @ptrCast(@alignCast(ctx));
-        if (self.reader == null) self.reader = self.stream.reader(io, &self.read_buf);
+        if (self.reader == null) self.reader = .init(self.stream, io, &self.read_buf);
         return framing.readFrame(allocator, &self.reader.?.interface);
+    }
+
+    fn recvFrameUntil(
+        ctx: *anyopaque,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        deadline: std.Io.Timeout,
+    ) RecvUntilError!?[]u8 {
+        if (!TcpReader.canTime(io)) return null;
+        const self: *TcpConn = @ptrCast(@alignCast(ctx));
+        if (self.reader == null) self.reader = .init(self.stream, io, &self.read_buf);
+        const reader = &self.reader.?;
+        reader.deadline = deadline;
+        defer reader.deadline = .none;
+        reader.stopped = null;
+        return framing.readFrame(allocator, &reader.interface) catch |err| {
+            if (err == error.ReadFailed) if (reader.stopped) |stopped| return stopped;
+            return err;
+        };
     }
 
     fn sendFrame(ctx: *anyopaque, io: std.Io, body: []const u8) !void {
         const self: *TcpConn = @ptrCast(@alignCast(ctx));
-        // Keeps page-sized frames (sync/read) to a few large sends rather
-        // than many small ones. A single frame's stack use is short-lived.
-        var buf: [64 * 1024]u8 = undefined;
-        var writer = self.stream.writer(io, &buf);
+        // Room for the length prefix alone: the body then does not fit, so
+        // the writer hands the kernel both in one vectored write and the
+        // body is never copied.
+        var prefix: [framing.len_bytes]u8 = undefined;
+        var writer = self.stream.writer(io, &prefix);
         try framing.writeFrame(&writer.interface, body);
-        // The stream writer buffers; without the flush a small frame never
-        // leaves the stack buffer (the hub's send is unbuffered, which is
-        // why only the TCP path needed this).
+        // An empty body leaves the prefix in the buffer.
         try writer.interface.flush();
     }
 
@@ -176,6 +305,7 @@ pub const TcpConn = struct {
             .send_frame = sendFrame,
             .shutdown_fn = shutdownFn,
             .close_fn = closeFn,
+            .recv_until_fn = recvFrameUntil,
         };
     }
 };
@@ -226,6 +356,7 @@ pub const TcpTransport = struct {
         // A failed TcpConn allocation must not leak the OS socket (bug
         // 2026-08-29-tcp-conn-fd-leak-on-oom).
         errdefer stream.close(io);
+        sendAtOnce(stream.socket);
         const conn = try allocator.create(TcpConn);
         errdefer allocator.destroy(conn);
         conn.* = .{ .allocator = allocator, .stream = stream };
@@ -257,6 +388,8 @@ pub fn tcpListen(
     // as bug 2026-08-29-tcp-conn-fd-leak-on-oom, which fixed the dial and
     // accept sides but missed listen).
     errdefer server.deinit(io);
+    // Accepted sockets inherit it, so this is once per listener.
+    sendAtOnce(server.socket);
     const l = try allocator.create(TcpListener);
     errdefer allocator.destroy(l);
     l.* = .{ .allocator = allocator, .server = server };
@@ -1392,4 +1525,158 @@ test "closing a hub listener frees its address for a new one" {
     defer test_alloc.free(reply);
     try std.testing.expectEqualStrings("pong", reply);
     try group.await(tio);
+}
+
+/// A dialed TCP connection and its accepted peer, on a port the system chose.
+const TcpPair = struct {
+    listener: Listener,
+    near: Conn,
+    far: Conn,
+
+    fn open() !TcpPair {
+        const listener = try tcpListen(test_alloc, tio, "127.0.0.1:0");
+        errdefer listener.close(tio);
+        const tcp: *TcpListener = @ptrCast(@alignCast(listener.ctx));
+        var buf: [32]u8 = undefined;
+        const port = tcp.server.socket.address.getPort();
+        const address = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{port});
+        const dial = TcpTransport{ .allocator = test_alloc };
+        const near = try dial.transport().connect(tio, test_alloc, address);
+        errdefer near.close(tio);
+        return .{ .listener = listener, .near = near, .far = try listener.accept(tio) };
+    }
+
+    fn close(self: *const TcpPair) void {
+        self.near.close(tio);
+        self.far.close(tio);
+        self.listener.close(tio);
+    }
+
+    fn stream(conn: Conn) net.Stream {
+        const tcp: *TcpConn = @ptrCast(@alignCast(conn.ctx));
+        return tcp.stream;
+    }
+};
+
+fn afterMs(ms: i64) std.Io.Timeout {
+    const wait: std.Io.Timeout = .{ .duration = .{
+        .raw = std.Io.Duration.fromMilliseconds(ms),
+        .clock = .awake,
+    } };
+    return wait.toDeadline(tio);
+}
+
+test "a TCP frame of any size, the empty one included, arrives whole" {
+    const pair = try TcpPair.open();
+    defer pair.close();
+    // Around the length prefix, the read buffer and the first body chunk.
+    const chunk = framing.read_chunk_bytes;
+    const sizes = [_]usize{ 0, 1, 3, 16380, 16384, chunk - 4, chunk, chunk + 1, 3 * chunk + 17 };
+    const body = try test_alloc.alloc(u8, sizes[sizes.len - 1]);
+    defer test_alloc.free(body);
+    for (body, 0..) |*b, i| b.* = @truncate(i *% 31);
+    for (sizes) |size| {
+        var group: std.Io.Group = .init;
+        try group.concurrent(tio, sendQuietly, .{ pair.near, body[0..size] });
+        const got = try pair.far.recv(tio, test_alloc);
+        defer test_alloc.free(got);
+        try std.testing.expectEqualSlices(u8, body[0..size], got);
+        try group.await(tio);
+    }
+}
+
+fn sendQuietly(conn: Conn, body: []const u8) error{Canceled}!void {
+    conn.send(tio, body) catch {};
+}
+
+test "both ends of a TCP connection send small frames at once" {
+    // With Nagle's algorithm on, the second of two small frames waits for the
+    // acknowledgement of the first, which the peer may delay by 40 ms.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const pair = try TcpPair.open();
+    defer pair.close();
+    for ([_]Conn{ pair.near, pair.far }) |conn| {
+        var on: [4]u8 = @splat(0);
+        var len: std.posix.socklen_t = on.len;
+        const rc = std.os.linux.getsockopt(
+            TcpPair.stream(conn).socket.handle,
+            std.posix.IPPROTO.TCP,
+            std.posix.TCP.NODELAY,
+            &on,
+            &len,
+        );
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+        try std.testing.expect(!std.mem.eql(u8, &on, &@as([4]u8, @splat(0))));
+    }
+}
+
+/// Sends a frame's bytes one at a time, `gap_ms` apart.
+fn trickle(conn: Conn, frame: []const u8, gap_ms: i64) error{Canceled}!void {
+    var writer = TcpPair.stream(conn).writer(tio, &.{});
+    for (frame) |*byte| {
+        writer.interface.writeAll(byte[0..1]) catch return;
+        try std.Io.sleep(tio, std.Io.Duration.fromMilliseconds(gap_ms), .awake);
+    }
+}
+
+test "a deadline bounds the whole frame, not each read of it" {
+    const pair = try TcpPair.open();
+    defer pair.close();
+    // A peer that always has one more byte never lets a single read wait
+    // long. This frame would take five seconds to arrive.
+    const frame = "\xF4\x01\x00\x00" ++ @as([500]u8, @splat('x'));
+    var group: std.Io.Group = .init;
+    try group.concurrent(tio, trickle, .{ pair.far, frame, 10 });
+    const start = std.Io.Clock.awake.now(tio);
+    try std.testing.expectError(
+        error.Timeout,
+        pair.near.recvUntil(tio, test_alloc, afterMs(100)),
+    );
+    const took = start.durationTo(std.Io.Clock.awake.now(tio)).toMilliseconds();
+    try std.testing.expect(took >= 90 and took < 3_000);
+    group.cancel(tio);
+}
+
+test "a frame that trickles in before the deadline is delivered" {
+    const pair = try TcpPair.open();
+    defer pair.close();
+    var group: std.Io.Group = .init;
+    try group.concurrent(tio, trickle, .{ pair.far, "\x06\x00\x00\x00slowly", 5 });
+    // Null would mean the threaded `Io` no longer takes the timed path, and
+    // that every CLI command is back to a second thread per reply.
+    const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(20_000))).?;
+    defer test_alloc.free(body);
+    try std.testing.expectEqualStrings("slowly", body);
+    try group.await(tio);
+}
+
+test "a frame already queued is delivered even past the deadline" {
+    const pair = try TcpPair.open();
+    defer pair.close();
+    try pair.far.send(tio, "in time");
+    const body = (try pair.near.recvUntil(tio, test_alloc, afterMs(-50))).?;
+    defer test_alloc.free(body);
+    try std.testing.expectEqualStrings("in time", body);
+    try std.testing.expectError(
+        error.Timeout,
+        pair.near.recvUntil(tio, test_alloc, afterMs(-50)),
+    );
+}
+
+test "a read under a deadline reports a close and an oversized frame by name" {
+    const pair = try TcpPair.open();
+    defer pair.close();
+    var writer = TcpPair.stream(pair.far).writer(tio, &.{});
+    var prefix: [framing.len_bytes]u8 = undefined;
+    std.mem.writeInt(u32, &prefix, framing.max_body_bytes + 1, .little);
+    try writer.interface.writeAll(&prefix);
+    try std.testing.expectError(
+        error.OversizedFrame,
+        pair.near.recvUntil(tio, test_alloc, afterMs(20_000)),
+    );
+    pair.far.shutdown(tio);
+    try std.testing.expectError(
+        error.EndOfStream,
+        pair.near.recvUntil(tio, test_alloc, afterMs(20_000)),
+    );
 }

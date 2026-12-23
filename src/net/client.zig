@@ -109,8 +109,9 @@ pub const Client = struct {
     /// is valid until the next `recvMessage`.
     fn recvMessage(self: *Client) !message.Message {
         _ = self.arena.reset(.retain_capacity);
+        // The body lives in the arena, exactly as long as the message may.
         const body = try self.recvBounded();
-        return message.decode(self.arena.allocator(), body);
+        return message.decodeBorrowed(self.arena.allocator(), body);
     }
 
     /// Reads one frame with a deadline, returning `error.Timeout` when the
@@ -129,8 +130,11 @@ pub const Client = struct {
     /// `Io.Threaded`'s `netReadPosix` routes through `errnoBug` (a
     /// `std.debug.panic` in a debug build), while `Io.Kqueue`'s `netRead`
     /// treats `EAGAIN` as "register a read filter and yield" and so ignores
-    /// the option entirely. So the read runs as a concurrent task and this
-    /// one waits on its completion event against an absolute deadline.
+    /// the option entirely. So the connection is asked to bound the read
+    /// itself (`Conn.recvUntil`: a timed wait before each socket read, no
+    /// second thread), and where it cannot, the read runs as a concurrent
+    /// task and this one waits on its completion event against an absolute
+    /// deadline.
     ///
     /// On expiry the read is ended with `Conn.shutdown`, which exists for
     /// exactly this - waking a blocked reader without freeing the
@@ -140,6 +144,19 @@ pub const Client = struct {
     fn recvBounded(self: *Client) ![]u8 {
         const arena_alloc = self.arena.allocator();
         if (self.recv_timeout_ms <= 0) return self.conn.recv(self.io, arena_alloc);
+        // Converted to an absolute deadline once, on entry: the budget is
+        // the total wait, not a fresh allowance per wakeup.
+        const budget: std.Io.Timeout = .{ .duration = .{
+            .raw = std.Io.Duration.fromMilliseconds(self.recv_timeout_ms),
+            .clock = .awake,
+        } };
+        const deadline = budget.toDeadline(self.io);
+        const timed = self.conn.recvUntil(self.io, arena_alloc, deadline) catch |err| {
+            // Part of a frame may be gone, so nothing more can be read here.
+            if (err == error.Timeout or err == error.Canceled) self.conn.shutdown(self.io);
+            return err;
+        };
+        if (timed) |body| return body;
         var task: RecvTask = .{
             .conn = &self.conn,
             .io = self.io,
@@ -152,13 +169,7 @@ pub const Client = struct {
             // honest; claiming a bound that is not there would not be.
             return self.conn.recv(self.io, arena_alloc);
         };
-        // Converted to an absolute deadline once, on entry: the budget is
-        // the total wait, not a fresh allowance per wakeup.
-        const budget: std.Io.Timeout = .{ .duration = .{
-            .raw = std.Io.Duration.fromMilliseconds(self.recv_timeout_ms),
-            .clock = .awake,
-        } };
-        const outcome = waitRecv(self.io, &task.done, budget.toDeadline(self.io));
+        const outcome = waitRecv(self.io, &task.done, deadline);
         if (outcome != .ready) self.conn.shutdown(self.io);
         future.await(self.io);
         // The task's own result wins even on expiry: a frame that landed in
