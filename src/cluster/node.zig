@@ -1532,10 +1532,7 @@ pub const ClusterNode = struct {
     ) error{ StopServing, OutOfMemory }!void {
         const size = segment.recordSize(sl, en);
         if (bytes.* > 0 and bytes.* + size > @as(usize, max_bytes)) return error.StopServing;
-        const buf = try self.allocator.alloc(u8, size);
-        defer self.allocator.free(buf);
-        segment.encodeRecord(sl, en, buf);
-        try records.appendSlice(self.allocator, buf);
+        segment.encodeRecord(sl, en, try records.addManyAsSlice(self.allocator, size));
         bytes.* += size;
     }
 
