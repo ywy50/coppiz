@@ -231,6 +231,18 @@ fn addChecks(
     exe_tests_run.step.dependOn(&install_sidecar.step);
     test_step.dependOn(&exe_tests_run.step);
     test_step.dependOn(&b.addRunArtifact(build_tests).step);
+    // The AVX-512 verification kernels are inline assembly the self-hosted
+    // backend cannot assemble, so a Debug test build skips them; this one
+    // runs them through LLVM on a CPU that has them.
+    const crypto_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/crypto/ed25519.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(crypto_tests).step);
     const adapter = exampleModule(b, lib_mod, target, optimize, "embed-c");
     const adapter_tests = b.addTest(.{ .root_module = adapter });
     test_step.dependOn(&b.addRunArtifact(adapter_tests).step);
