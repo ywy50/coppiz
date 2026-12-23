@@ -752,7 +752,14 @@ fn readGroup(
     var out = std.Io.File.stdout().writerStreaming(io, try alloc.alloc(u8, count * ack_len));
     try node.appendGroup(jid, payloads, ids);
     // The whole group became durable at once, so its IDs leave in one write.
-    for (ids) |id| try out.interface.print("{x}:{d}\n", .{ id.author, id.author_seq });
+    // Every ID names this member, so its hex is formatted once.
+    var author: [33]u8 = undefined;
+    _ = try std.fmt.bufPrint(&author, "{x}:", .{node.member_id});
+    for (ids) |id| {
+        try out.interface.writeAll(&author);
+        try out.interface.printInt(id.author_seq, 10, .lower, .{});
+        try out.interface.writeByte('\n');
+    }
     try out.interface.flush();
 }
 
