@@ -67,7 +67,7 @@ pub const OpenError = error{
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// How much of a segment is held in memory while it is walked end to end.
-const window_len: u64 = 1024 * 1024;
+const segment_window: u64 = 1024 * 1024;
 
 /// A bounded view moving forward over part of a segment file, so loading,
 /// sealing or rewriting a segment costs one pass and never holds all of it.
@@ -76,6 +76,8 @@ const window_len: u64 = 1024 * 1024;
 const Window = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    /// How far the buffer grows for the sake of fewer reads.
+    limit: u64,
     file: std.Io.File = undefined,
     /// File offsets: the next byte to read, and where the walk stops.
     pos: u64 = 0,
@@ -120,7 +122,7 @@ const Window = struct {
     fn fill(self: *Window, front: usize, n: usize) !void {
         const kept = self.rest();
         const left = kept.len + (self.end - self.pos);
-        const want = @max(front + n, @min(front + left, window_len));
+        const want = @max(front + n, @min(front + left, self.limit));
         if (self.buf.len < want) {
             const grown = try self.allocator.alloc(u8, @intCast(want));
             @memcpy(grown[0..front], self.buf[0..front]);
@@ -139,6 +141,88 @@ const Window = struct {
         if (self.hash) |*hash| hash.update(fresh);
         self.stop += fresh.len;
         self.pos += fresh.len;
+    }
+};
+
+/// Writes a new segment file from the records of old ones, in the buffer
+/// they are read into: a rewritten record is never longer than the original,
+/// so output gathers in front of the input still to come.
+///
+/// Until the last write the file ends inside a record. The open-time
+/// recovery then sees a torn head, not a complete one, however far a crash
+/// let the rewrite get, and keeps the generation it was made from.
+const Rewriter = struct {
+    /// `w.buf[0..out]` waits to be written at file offset `at`.
+    w: Window,
+    file: std.Io.File = undefined,
+    out: usize = 0,
+    at: u64 = 0,
+    /// Of the records written, for a segment that gets a seal.
+    hash: ?Sha256 = null,
+
+    fn begin(self: *Rewriter, file: std.Io.File, header: segment.Header, sealed: bool) !void {
+        if (self.w.buf.len < segment.header_len) {
+            self.w.buf = try self.w.allocator.realloc(self.w.buf, segment.header_len);
+        }
+        segment.encodeHeader(header, self.w.buf[0..segment.header_len]);
+        self.file = file;
+        self.out = segment.header_len;
+        self.at = 0;
+        self.hash = if (sealed) .init(.{}) else null;
+    }
+
+    fn source(self: *Rewriter, seg: *const Segment) void {
+        self.w.file = seg.file;
+        self.w.pos = segment.header_len;
+        self.w.end = segment.header_len + seg.records_len;
+        self.w.start = self.out;
+        self.w.stop = self.out;
+    }
+
+    /// The source's next record, null at its end. Its payload is only good
+    /// until something is written over it with `room`.
+    fn next(self: *Rewriter) !?segment.Record {
+        while (true) {
+            if (self.w.record()) |bytes| return try segment.decodeRecord(bytes);
+            if (self.w.done()) {
+                if (self.w.rest().len == 0) return null;
+                // The file no longer holds what the open found in it.
+                _ = try segment.decodeRecord(self.w.rest());
+                return error.Truncated;
+            }
+            if (self.out > segment.header_len and self.out >= self.w.buf.len / 2)
+                try self.flush(1);
+            try self.w.fill(self.out, self.w.need());
+        }
+    }
+
+    /// Where the next record lands in the file.
+    fn offset(self: *const Rewriter) u64 {
+        return self.at + self.out;
+    }
+
+    /// Room for `n` bytes of output, at most the size of the last record.
+    fn room(self: *Rewriter, n: usize) []u8 {
+        std.debug.assert(self.out + n <= self.w.start);
+        defer self.out += n;
+        return self.w.buf[self.out..][0..n];
+    }
+
+    /// Outputs the record `next` just returned as it is.
+    fn keep(self: *Rewriter, rec: *const segment.Record) void {
+        const bytes = self.w.buf[self.w.start - rec.next_offset .. self.w.start];
+        @memmove(self.room(bytes.len), bytes);
+    }
+
+    /// Writes all but the last `hold` bytes of the output.
+    fn flush(self: *Rewriter, hold: usize) !void {
+        const n = self.out - hold;
+        try self.file.writePositionalAll(self.w.io, self.w.buf[0..n], self.at);
+        if (self.hash) |*hash|
+            hash.update(self.w.buf[@intCast(segment.header_len -| self.at)..n]);
+        @memmove(self.w.buf[0..hold], self.w.buf[n..self.out]);
+        self.at += n;
+        self.out = hold;
     }
 };
 
@@ -238,6 +322,11 @@ const PositionIndex = struct {
         return null;
     }
 
+    /// Records indexed; one put twice counts twice.
+    fn count(self: *const PositionIndex) u32 {
+        return std.math.lossyCast(u32, self.offsets.items.len);
+    }
+
     fn mark(self: *const PositionIndex) Mark {
         return .{
             .runs = self.runs.items.len,
@@ -283,6 +372,8 @@ pub const Store = struct {
     seal_threshold: u64,
     lock_file: std.Io.File,
     journals: std.AutoHashMap([16]u8, *JournalDir),
+    /// Tests shrink this to put a window's edge inside every record.
+    window: u64 = segment_window,
 
     /// Opens the data directory and locks it to this process. Takes
     /// ownership of the already-open directory (the caller opens it, e.g.
@@ -400,11 +491,10 @@ pub const Store = struct {
     pub fn createJournal(self: *Store, journal_id: [16]u8, group_id: [32]u8) !void {
         const name = try journalDirName(self.allocator, journal_id);
         defer self.allocator.free(name);
-        const sub = self.data_dir.openDir(self.io, name, .{ .iterate = true }) catch |err| blk: {
-            if (err != error.FileNotFound) return err;
-            try self.data_dir.createDir(self.io, name, .default_dir);
-            break :blk try self.data_dir.openDir(self.io, name, .{ .iterate = true });
+        self.data_dir.createDir(self.io, name, .default_dir) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
         };
+        const sub = try self.data_dir.openDir(self.io, name, .{ .iterate = true });
         errdefer sub.close(self.io);
 
         var header_buf: [segment.header_len]u8 = undefined;
@@ -731,10 +821,12 @@ pub const Store = struct {
         const first_new = jd.next_ordinal;
         var removed_set = std.AutoHashMap(entry.Id, void).init(self.allocator);
         defer removed_set.deinit();
-        for (removed) |id| try removed_set.put(id, {});
+        try removed_set.ensureTotalCapacity(@intCast(removed.len));
+        for (removed) |id| removed_set.putAssumeCapacity(id, {});
 
         const header = try self.readSegmentHeader(&jd.segments.items[0]);
         var new_segments = std.ArrayListUnmanaged(Segment).empty;
+        var index = PositionIndex.init(self.allocator);
         // The files are owned by `new_segments` until the swap adopts them
         // into `jd.segments`; after that an error is this store's problem,
         // not the errdefer's — it must not close (or free the backing of)
@@ -744,13 +836,13 @@ pub const Store = struct {
             if (!adopted) {
                 for (new_segments.items) |seg| seg.file.close(self.io);
                 new_segments.deinit(self.allocator);
+                index.deinit();
             }
         }
+        var rw = Rewriter{ .w = self.newWindow() };
+        defer rw.w.deinit();
 
         for (jd.segments.items) |old| {
-            const records = try self.readRecordRegion(&old, 0, old.records_len);
-            defer self.allocator.free(records);
-
             const ordinal = first_new + new_segments.items.len;
             const name_buf = try std.fmt.allocPrint(self.allocator, "seg-{d:0>8}", .{ordinal});
             defer self.allocator.free(name_buf);
@@ -772,52 +864,35 @@ pub const Store = struct {
                 .records_len = 0,
                 .sealed = old.sealed,
             });
-            var header_buf: [segment.header_len]u8 = undefined;
-            segment.encodeHeader(header, &header_buf);
-            try file.writePositionalAll(self.io, &header_buf, 0);
-
-            var records_len: u64 = 0;
-            var off: usize = 0;
-            while (off < records.len) {
-                const rec = try segment.decodeRecord(records[off..]);
+            try rw.begin(file, header, old.sealed);
+            rw.source(&old);
+            while (try rw.next()) |rec| {
+                try index.put(rec.slot.position(), .{
+                    .segment = new_segments.items.len - 1,
+                    .offset = rw.offset(),
+                });
                 const keep_full = if (rec.entry) |en| !removed_set.contains(en.id()) else false;
                 if (keep_full) {
-                    const span = records[off .. off + rec.next_offset];
-                    try file.writePositionalAll(self.io, span, segment.header_len + records_len);
-                    records_len += rec.next_offset;
+                    rw.keep(&rec);
                 } else if (rec.entry != null and retain == .header) {
                     // Keep the slot and the entry header; drop the payload.
-                    const buf = try self.allocator.alloc(u8, segment.headerOnlyRecordSize());
-                    defer self.allocator.free(buf);
+                    const buf = rw.room(segment.headerOnlyRecordSize());
                     segment.encodeHeaderOnlyRecord(&rec.slot, &rec.entry.?, buf);
-                    try file.writePositionalAll(self.io, buf, segment.header_len + records_len);
-                    records_len += buf.len;
                 } else {
                     // retain = none, or a record that never had an entry.
-                    const buf = try self.allocator.alloc(u8, segment.slotOnlyRecordSize());
-                    defer self.allocator.free(buf);
-                    segment.encodeSlotOnlyRecord(&rec.slot, buf);
-                    try file.writePositionalAll(self.io, buf, segment.header_len + records_len);
-                    records_len += buf.len;
+                    segment.encodeSlotOnlyRecord(&rec.slot, rw.room(segment.slotOnlyRecordSize()));
                 }
-                off += rec.next_offset;
             }
-            if (old.sealed) {
+            try rw.flush(0);
+            if (rw.hash) |*hash| {
                 // The rewritten segment is sealed too, with a fresh hash.
-                const tmp_seg = Segment{
-                    .file = file,
-                    .records_len = records_len,
-                    .sealed = false,
-                };
-                const region = try self.readRecordRegion(&tmp_seg, 0, records_len);
-                defer self.allocator.free(region);
-                const hash = segment.recordsHash(region);
                 var seal_buf: [segment.seal_len]u8 = undefined;
-                segment.encodeSeal(hash, &seal_buf);
-                try file.writePositionalAll(self.io, &seal_buf, segment.header_len + records_len);
+                segment.encodeSeal(hash.finalResult(), &seal_buf);
+                try file.writePositionalAll(self.io, &seal_buf, rw.at);
             }
             if (self.fsync != .never) try file.sync(self.io);
-            new_segments.items[new_segments.items.len - 1].records_len = records_len;
+            new_segments.items[new_segments.items.len - 1].records_len =
+                rw.at - segment.header_len;
         }
 
         // Swap: adopt the new segments in memory first — the swap has no
@@ -835,6 +910,9 @@ pub const Store = struct {
         jd.segments = new_segments;
         jd.head_records_len = jd.segments.items[jd.segments.items.len - 1].records_len;
         jd.next_ordinal = first_new + old_count;
+        jd.index.deinit();
+        jd.index = index;
+        jd.first_kind = null;
         adopted = true;
         var it = jd.dir.iterate();
         while (try it.next(self.io)) |dirent| {
@@ -852,7 +930,6 @@ pub const Store = struct {
                 }
             }
         }
-        try self.rebuildIndex(jd);
     }
 
     /// The group id a journal's segments name (PRD 0006): the header of its
@@ -875,22 +952,6 @@ pub const Store = struct {
     /// a full rebuild is fine.
     pub fn truncate(self: *Store, journal_id: [16]u8, position: slot.Position) !void {
         const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
-        // Collect the kept raw records in chain order. Positions are dense
-        // and ordered, so the first record past the target ends the set.
-        var kept = std.ArrayListUnmanaged(u8).empty;
-        defer kept.deinit(self.allocator);
-        outer: for (jd.segments.items) |*seg| {
-            const records = try self.readRecordRegion(seg, 0, seg.records_len);
-            defer self.allocator.free(records);
-            var off: usize = 0;
-            while (off < records.len) {
-                const rec = try segment.decodeRecord(records[off..]);
-                if (slot.Position.order(rec.slot.position(), position) == .gt) break :outer;
-                try kept.appendSlice(self.allocator, records[off .. off + rec.next_offset]);
-                off += rec.next_offset;
-            }
-        }
-
         // Rebuild: write the fresh head segment before touching anything, so
         // an error or a crash leaves either the old state or the new one —
         // never a half-deleted directory (bug
@@ -904,33 +965,47 @@ pub const Store = struct {
             .read = true,
             .permissions = data_file_perm,
         });
+        var index = PositionIndex.init(self.allocator);
         // The fresh head file is adopted into jd.segments below; an errdefer
         // must not close it after adoption (Store.deinit closes it again —
         // bug 2026-08-28-sweep3-truncate-errdefer-double-close).
         var adopted = false;
-        errdefer if (!adopted) file.close(self.io);
-        var header_buf: [segment.header_len]u8 = undefined;
-        segment.encodeHeader(header, &header_buf);
-        try file.writePositionalAll(self.io, &header_buf, 0);
-        if (kept.items.len > 0) {
-            try file.writePositionalAll(self.io, kept.items, segment.header_len);
+        errdefer if (!adopted) {
+            index.deinit();
+            file.close(self.io);
+            jd.dir.deleteFile(self.io, fresh_name) catch {};
+        };
+        var rw = Rewriter{ .w = self.newWindow() };
+        defer rw.w.deinit();
+        try rw.begin(file, header, false);
+        // Copy the kept raw records in chain order. Positions are dense
+        // and ordered, so the first record past the target ends the set.
+        outer: for (jd.segments.items) |*seg| {
+            rw.source(seg);
+            while (try rw.next()) |rec| {
+                if (slot.Position.order(rec.slot.position(), position) == .gt) break :outer;
+                try index.put(rec.slot.position(), .{ .segment = 0, .offset = rw.offset() });
+                rw.keep(&rec);
+            }
         }
+        try rw.flush(0);
         if (self.fsync != .never) try file.sync(self.io);
 
         // The in-memory swap has no failure points (bug
-        // 2026-08-29-compact-not-crash-atomic).
+        // 2026-08-29-compact-not-crash-atomic): the list already has room.
         for (jd.segments.items) |old| old.file.close(self.io);
-        var segments = std.ArrayListUnmanaged(Segment).empty;
-        try segments.append(self.allocator, .{
+        jd.head_records_len = rw.at - segment.header_len;
+        jd.segments.clearRetainingCapacity();
+        jd.segments.appendAssumeCapacity(.{
             .file = file,
             .ordinal = fresh_ordinal,
-            .records_len = @intCast(kept.items.len),
+            .records_len = jd.head_records_len,
             .sealed = false,
         });
-        jd.segments.deinit(self.allocator);
-        jd.segments = segments;
-        jd.head_records_len = @intCast(kept.items.len);
         jd.next_ordinal = fresh_ordinal + 1;
+        jd.index.deinit();
+        jd.index = index;
+        jd.first_kind = null;
         adopted = true;
 
         // Delete the stale files — everything but the fresh one. A failure
@@ -945,49 +1020,20 @@ pub const Store = struct {
                 try jd.dir.deleteFile(self.io, dirent.name);
             }
         }
-        try self.rebuildIndex(jd);
     }
 
-    /// Rebuilds the position index from the (possibly rewritten) segments.
-    fn rebuildIndex(self: *Store, jd: *JournalDir) !void {
-        // A fresh map per rebuild: `clearRetainingCapacity` keeps the
-        // backing table across rebuilds, and OQ 62's captured spin showed a
-        // put probing at O(capacity) on a rebuilt index — consistent with
-        // the map's `available` accounting drifting across clear+refill
-        // cycles. A new map starts with correct accounting however the
-        // previous rebuild ended, at the cost of one map allocation per
-        // compaction (negligible next to the segment rewrites). Same
-        // contents, same lookups; the exact root cause of the observed spin
-        // is still open (OQ 62), so this is defensive hardening, not a
-        // claimed fix.
-        jd.index.deinit();
-        jd.index = .init(self.allocator);
-        for (jd.segments.items, 0..) |seg, seg_idx| {
-            const records = try self.readRecordRegion(&seg, 0, seg.records_len);
-            defer self.allocator.free(records);
-            var off: usize = 0;
-            while (off < records.len) {
-                const rec = try segment.decodeRecord(records[off..]);
-                try jd.index.put(rec.slot.position(), .{
-                    .segment = seg_idx,
-                    .offset = segment.header_len + off,
-                });
-                off += rec.next_offset;
-            }
-        }
+    fn newWindow(self: *const Store) Window {
+        return .{ .allocator = self.allocator, .io = self.io, .limit = self.window };
     }
 
     /// The seal hash of a segment, from the bytes in its file.
     fn hashRecords(self: *const Store, seg: *const Segment) ![32]u8 {
-        var w = Window{
-            .allocator = self.allocator,
-            .io = self.io,
-            .file = seg.file,
-            .pos = segment.header_len,
-            .end = segment.header_len + seg.records_len,
-            .hash = .init(.{}),
-        };
+        var w = self.newWindow();
         defer w.deinit();
+        w.file = seg.file;
+        w.pos = segment.header_len;
+        w.end = segment.header_len + seg.records_len;
+        w.hash = .init(.{});
         while (w.pos < w.end) {
             w.start = w.stop;
             try w.fill(0, 1);
@@ -1304,7 +1350,8 @@ pub const Store = struct {
                 const start = starts.items[w];
                 const end = if (w + 1 < starts.items.len) starts.items[w + 1] else names.items.len;
                 if (end - start != start - starts.items[w - 1]) continue; // partial
-                if (!try self.fileDecodesFully(sub, names.items[end - 1].name)) continue; // torn head
+                const head = names.items[end - 1].name;
+                if (!try self.fileDecodesFully(sub, head)) continue; // torn head
                 winner_start = start;
                 winner_end = end;
                 break;
@@ -1324,7 +1371,7 @@ pub const Store = struct {
 
         // Keep the original allocation intact for deferred cleanup.
         const winning_names = names.items[winner_start..winner_end];
-        var window = Window{ .allocator = self.allocator, .io = self.io };
+        var window = self.newWindow();
         defer window.deinit();
         for (winning_names, 0..) |listed, i| {
             // Read-write: the open scan may need to truncate a torn tail.
@@ -1332,9 +1379,8 @@ pub const Store = struct {
             // The errdefer owns the close: a refusal below must not close
             // the same descriptor again on the way out.
             errdefer file.close(self.io);
-            const loaded =
-                try self.loadSegment(jd, file, listed.len, journal_id, &window) orelse
-                try self.salvageSegment(jd, file, listed.len);
+            const whole = try self.loadSegment(jd, file, listed.len, journal_id, &window);
+            const loaded = whole orelse try self.salvageSegment(jd, file, listed.len);
             try jd.segments.append(self.allocator, .{
                 .file = file,
                 .ordinal = try std.fmt.parseUnsigned(u64, listed.name["seg-".len..], 10),
@@ -1368,7 +1414,12 @@ pub const Store = struct {
         journal_id: [16]u8,
         w: *Window,
     ) !?Loaded {
-        w.* = .{ .allocator = w.allocator, .io = w.io, .buf = w.buf, .file = file, .end = len };
+        w.file = file;
+        w.pos = 0;
+        w.end = len;
+        w.start = 0;
+        w.stop = 0;
+        w.hash = null;
         if (len < segment.header_len) return error.Truncated;
         try w.fill(0, segment.header_len);
         const header = try segment.decodeHeader(w.buf[0..segment.header_len]);
@@ -2606,4 +2657,267 @@ test "compact audit reads sealed payloads and stops at a head that has since rol
         archive.audit(test_alloc, tio, store.data_dir, id, parts[0], &counter),
     );
     try std.testing.expectEqual(0, counter.count);
+}
+
+test "the position index answers like a map, in and out of order" {
+    var prng = std.Random.DefaultPrng.init(0);
+    const rnd = prng.random();
+    for (0..200) |round| {
+        var index = PositionIndex.init(test_alloc);
+        defer index.deinit();
+        var model = std.AutoHashMap(slot.Position, IndexEntry).init(test_alloc);
+        defer model.deinit();
+        var at = IndexEntry{ .segment = 0, .offset = segment.header_len };
+        var position = slot.Position{ .epoch = 1, .seq = 1 };
+        var before = index.mark();
+        const steps = rnd.uintLessThan(usize, 60);
+        for (0..steps) |step| {
+            if (step == steps / 2) before = index.mark();
+            try index.put(position, at);
+            if (step < steps / 2) try model.put(position, at);
+            at.offset += 176 + rnd.uintLessThan(u64, 500);
+            switch (rnd.uintLessThan(u8, 12)) {
+                0 => at = .{ .segment = at.segment + 1, .offset = segment.header_len },
+                1 => position = .{ .epoch = position.epoch + 1, .seq = 0 },
+                2 => position.seq += rnd.uintLessThan(u64, 3),
+                // Too far from the run's start for its four bytes.
+                3 => at.offset += std.math.maxInt(u32),
+                // Backwards or again: only a damaged file holds these.
+                4 => if (round % 2 == 0) {
+                    position.epoch -|= rnd.uintLessThan(u64, 2);
+                    position.seq = rnd.uintLessThan(u64, position.seq + 1);
+                },
+                else => {},
+            }
+            position.seq +%= 1;
+        }
+        if (steps > 0) index.rewind(before);
+        for (0..14) |epoch| for (0..80) |seq| {
+            const p = slot.Position{ .epoch = epoch, .seq = seq };
+            try std.testing.expectEqual(model.get(p), index.get(p));
+        };
+    }
+}
+
+/// `n` records in one segment file, returned with the header.
+fn segmentBytes(env: *TestEnv, id: [16]u8, n: u64) ![]u8 {
+    const store = try env.openStore();
+    defer store.deinit();
+    try store.createJournal(id, @splat(0x77));
+    try appendN(store, id, n);
+    const dir = store.journals.get(id).?.dir;
+    return dir.readFileAlloc(tio, "seg-00000001", test_alloc, .unlimited);
+}
+
+test "one pass over a segment decides like the careful path, wherever it is damaged" {
+    const id = "0123456789abcdef".*;
+    var env = TestEnv.init();
+    defer env.deinit();
+    const plain = try segmentBytes(&env, id, 3);
+    defer test_alloc.free(plain);
+    var seal: [segment.seal_len]u8 = undefined;
+    segment.encodeSeal(segment.recordsHash(plain[segment.header_len..]), &seal);
+    const sealed = try std.mem.concat(test_alloc, u8, &.{ plain, &seal });
+    defer test_alloc.free(sealed);
+
+    const store = try env.openStore();
+    defer store.deinit();
+    const dir = store.journals.get(id).?.dir;
+    const bytes = try test_alloc.alloc(u8, sealed.len + 1);
+    defer test_alloc.free(bytes);
+    const Damage = enum { cut, flip, zero, extend };
+    var whole: usize = 0;
+    var judged: usize = 0;
+    for ([_][]const u8{ plain, sealed }) |good| for (0..good.len + 1) |at| {
+        for (std.enums.values(Damage)) |damage| {
+            @memcpy(bytes[0..good.len], good);
+            const len = switch (damage) {
+                .cut => at,
+                .flip => blk: {
+                    if (at == good.len) continue;
+                    bytes[at] ^= 0x40;
+                    break :blk good.len;
+                },
+                .zero => blk: {
+                    @memset(bytes[at..good.len], 0);
+                    break :blk good.len;
+                },
+                .extend => blk: {
+                    if (at != good.len) continue;
+                    bytes[at] = 1;
+                    break :blk at + 1;
+                },
+            };
+            const file = try dir.createFile(tio, "damaged", .{ .read = true });
+            defer file.close(tio);
+            try file.writePositionalAll(tio, bytes[0..len], 0);
+
+            var fast_jd = JournalDir{
+                .dir = dir,
+                .segments = .empty,
+                .index = .init(test_alloc),
+                .head_records_len = 0,
+                .next_ordinal = 0,
+            };
+            defer fast_jd.index.deinit();
+            var careful_jd = fast_jd;
+            defer careful_jd.index.deinit();
+            // A window's edge falls on every byte of some record.
+            store.window = 1 + at % 450;
+            var w = store.newWindow();
+            defer w.deinit();
+            const fast = store.loadSegment(&fast_jd, file, len, id, &w);
+            if (len < segment.header_len) {
+                try std.testing.expectError(error.Truncated, fast);
+                continue;
+            }
+            // The header is checked before anything else, on either path.
+            const header = segment.decodeHeader(bytes[0..segment.header_len]) catch |err| {
+                try std.testing.expectError(err, fast);
+                continue;
+            };
+            if (!std.mem.eql(u8, &header.journal_id, &id)) {
+                try std.testing.expectError(error.JournalIdMismatch, fast);
+                continue;
+            }
+            const careful = store.salvageSegment(&careful_jd, file, len);
+            if (try fast) |loaded| {
+                whole += 1;
+                try std.testing.expectEqual(try careful, loaded);
+                try std.testing.expectEqual(len, try file.length(tio));
+                try std.testing.expectEqualSlices(
+                    u32,
+                    careful_jd.index.offsets.items,
+                    fast_jd.index.offsets.items,
+                );
+            } else {
+                // Nothing is wrong by one path only.
+                judged += 1;
+                try std.testing.expectEqual(0, fast_jd.index.count());
+                if (careful) |loaded| {
+                    const kept = segment.header_len + loaded.records_len;
+                    try std.testing.expect(kept < len);
+                } else |err| try std.testing.expectEqual(error.Corrupt, err);
+            }
+        }
+    };
+    // Both outcomes were seen: clean cuts between records, and the rest.
+    try std.testing.expect(whole > 8 and judged > 4000);
+}
+
+/// The testing io until a set number of writes has gone through; then
+/// nothing reaches the disk any more, as after a kill.
+const DyingIo = struct {
+    var writes_left: usize = 0;
+    var vtable: std.Io.VTable = undefined;
+
+    fn init(writes: usize) std.Io {
+        writes_left = writes;
+        vtable = tio.vtable.*;
+        vtable.fileWritePositional = write;
+        vtable.fileSync = sync;
+        vtable.dirDeleteFile = deleteFile;
+        return .{ .userdata = tio.userdata, .vtable = &vtable };
+    }
+
+    fn write(
+        ctx: ?*anyopaque,
+        file: std.Io.File,
+        header: []const u8,
+        data: []const []const u8,
+        splat: usize,
+        offset: u64,
+    ) std.Io.File.WritePositionalError!usize {
+        if (writes_left == 0) return error.InputOutput;
+        writes_left -= 1;
+        return tio.vtable.fileWritePositional(ctx, file, header, data, splat, offset);
+    }
+
+    fn sync(ctx: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+        if (writes_left == 0) return error.InputOutput;
+        return tio.vtable.fileSync(ctx, file);
+    }
+
+    fn deleteFile(
+        ctx: ?*anyopaque,
+        dir: std.Io.Dir,
+        name: []const u8,
+    ) std.Io.Dir.DeleteFileError!void {
+        if (writes_left == 0) return error.FileSystem;
+        return tio.vtable.dirDeleteFile(ctx, dir, name);
+    }
+};
+
+test "a kill between any two writes of a rewrite loses no record" {
+    const id = "0123456789abcdef".*;
+    const Count = struct {
+        fn cb(c: *usize, _: *const slot.Slot, _: ?*const entry.Entry) anyerror!void {
+            c.* += 1;
+        }
+    };
+    // One segment, and several; small windows make every record its own write.
+    for ([_]u64{ seal_threshold_default, 900 }) |threshold| {
+        for ([_]enum { compact, truncate }{ .compact, .truncate }) |rewrite| {
+            var writes: usize = 0;
+            var died = true;
+            while (died) : (writes += 1) {
+                var env = TestEnv.init();
+                defer env.deinit();
+                {
+                    const store = try Store.open(test_alloc, tio, try env.dataDir(), .{
+                        .seal_threshold = threshold,
+                    });
+                    defer store.deinit();
+                    try store.createJournal(id, @splat(0));
+                    try appendN(store, id, 8);
+                }
+                {
+                    const store = try Store.open(test_alloc, tio, try env.dataDir(), .{});
+                    defer store.deinit();
+                    store.window = 400;
+                    store.io = DyingIo.init(writes);
+                    const result = switch (rewrite) {
+                        .compact => store.compact(id, &.{testEntry(2, "").id()}, .header),
+                        .truncate => store.truncate(id, .{ .epoch = 1, .seq = 6 }),
+                    };
+                    died = if (result) false else |_| true;
+                    store.io = tio;
+                }
+                const store = try env.openStore();
+                defer store.deinit();
+                var n: usize = 0;
+                try store.scan(id, &n, Count.cb);
+                if (n != 8) {
+                    // Only a truncation that got all its writes out may show.
+                    try std.testing.expectEqual(.truncate, rewrite);
+                    try std.testing.expectEqual(6, n);
+                }
+            }
+            try std.testing.expect(writes > 5);
+        }
+    }
+}
+
+test "sealing hashes in windows and still refuses a file shorter than its records" {
+    const id = "0123456789abcdef".*;
+    var env = TestEnv.init();
+    defer env.deinit();
+    const store = try env.openStore();
+    defer store.deinit();
+    try store.createJournal(id, @splat(0));
+    try appendN(store, id, 5);
+    const jd = store.journals.get(id).?;
+    const file = jd.segments.items[0].file;
+    const bytes = try jd.dir.readFileAlloc(tio, "seg-00000001", test_alloc, .unlimited);
+    defer test_alloc.free(bytes);
+    for ([_]u64{ 1, 7, 64, 1000, bytes.len, segment_window }) |window| {
+        store.window = window;
+        try std.testing.expectEqual(
+            segment.recordsHash(bytes[segment.header_len..]),
+            try store.hashRecords(&jd.segments.items[0]),
+        );
+    }
+    try file.setLength(tio, bytes.len - 1);
+    try std.testing.expectError(error.Truncated, store.sealHead(jd));
+    try std.testing.expectEqual(bytes.len - 1, try file.length(tio));
 }
