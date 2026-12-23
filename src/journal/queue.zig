@@ -425,6 +425,13 @@ pub const Queue = struct {
         };
     }
 
+    /// Takes back the last records, `bytes` of them, that a caller has just
+    /// added and nobody was told of.
+    pub fn cut(self: *Queue, bytes: u64) !void {
+        try self.file.setLength(self.io, header_len + self.queued_bytes - bytes);
+        self.queued_bytes -= bytes;
+    }
+
     /// Empties the queue (all queued entries have been slotted).
     pub fn clear(self: *Queue) !void {
         // No sync (RFC 0003, Option A): the entry is removed from the queue
