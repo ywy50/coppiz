@@ -185,9 +185,10 @@ pub const Queue = struct {
         return self.file.sync(self.io);
     }
 
-    /// Writes a group, encoding through the caller's buffer. The caller must `sync` before it slots any of them:
-    /// a crash until then leaves a prefix of the group and a torn tail,
-    /// however many writes the buffer made of it.
+    /// Writes a group, encoding through the caller's buffer. The caller
+    /// must `sync` before it slots any of them: a crash until then leaves a
+    /// prefix of the group and a torn tail, however many writes the buffer
+    /// made of it.
     pub fn stage(self: *Queue, entries: []const entry.Entry, buf: []u8) !void {
         if (self.queued_bytes != 0) return error.PendingEntries;
         var total: usize = 0;
