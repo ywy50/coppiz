@@ -18,6 +18,8 @@
 const std = @import("std");
 const entry = @import("entry.zig");
 const store = @import("store.zig");
+const crc32 = @import("../crypto/hash.zig").crc32;
+const crc32From = @import("../crypto/hash.zig").crc32From;
 
 pub const magic: [4]u8 = "CPPQ".*;
 pub const version: u16 = 1;
@@ -340,10 +342,8 @@ fn recordSize(en: *const entry.Entry) usize {
 fn encodeRecordHead(en: *const entry.Entry, head: *[record_head_len]u8) void {
     std.mem.writeInt(u32, head[0..4], @intCast(entry.header_len + en.payload.len), .little);
     entry.encodeHeader(en, head[record_prefix_len..]);
-    var crc = std.hash.Crc32.init();
-    crc.update(head[record_prefix_len..]);
-    crc.update(en.payload);
-    std.mem.writeInt(u32, head[4..8], crc.final(), .little);
+    const crc = crc32From(crc32(head[record_prefix_len..]), en.payload);
+    std.mem.writeInt(u32, head[4..8], crc, .little);
 }
 
 /// Whether any valid record begins at or after `from` — the test that tells
@@ -373,7 +373,7 @@ fn scanRecord(bytes: []const u8) error{ Truncated, BadCrc }!usize {
     if (total > bytes.len) return error.Truncated;
     const body = bytes[record_prefix_len..total];
     const want_crc = std.mem.readInt(u32, bytes[4..8], .little);
-    if (std.hash.Crc32.hash(body) != want_crc) return error.BadCrc;
+    if (crc32(body) != want_crc) return error.BadCrc;
     return total;
 }
 

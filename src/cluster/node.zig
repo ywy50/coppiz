@@ -2244,7 +2244,7 @@ pub const ClusterNode = struct {
             .signature = undefined,
             .payload = payload,
         };
-        en.signature = (try entry.sign(self.node.keypair, &en)).toBytes();
+        en.signature = (try entry.signWith(try self.node.key(), &en)).toBytes();
         return en;
     }
 
@@ -2342,7 +2342,7 @@ pub const ClusterNode = struct {
             .leader = self.node.member_id,
             .signature = undefined,
         };
-        sl.signature = (try slot.sign(self.node.keypair, &sl)).toBytes();
+        sl.signature = (try slot.signWith(try self.node.key(), &sl)).toBytes();
         const prev_head = self.node.control.head;
         // Encode once for the store write and the broadcast, as in
         // `slotAndBroadcast`.
@@ -3441,7 +3441,7 @@ pub const ClusterNode = struct {
             .leader = self.node.member_id,
             .signature = undefined,
         };
-        sl.signature = (try slot.sign(self.node.keypair, &sl)).toBytes();
+        sl.signature = (try slot.signWith(try self.node.key(), &sl)).toBytes();
         return sl;
     }
 

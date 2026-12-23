@@ -18,6 +18,7 @@
 const std = @import("std");
 const ed25519 = @import("../crypto/ed25519.zig");
 const crypto = std.crypto;
+const sha256Many = @import("../crypto/hash.zig").sha256Many;
 const entry = @import("entry.zig");
 const slot = @import("slot.zig");
 const segment = @import("segment.zig");
@@ -588,6 +589,26 @@ pub const FoldState = struct {
     /// both pass, checking the signatures in batches.
     fn verifyRange(cluster: *const FoldState, records: []const segment.Record, ok: []bool) void {
         const chunk = 128;
+        var payloads: [chunk][]const u8 = undefined;
+        var hashes: [chunk][32]u8 = undefined;
+        var at: usize = 0;
+        while (at < records.len) : (at += chunk) {
+            const n = @min(chunk, records.len - at);
+            for (records[at..][0..n], payloads[0..n]) |*rec, *payload|
+                payload.* = if (rec.entry) |*en| en.payload else "";
+            sha256Many(payloads[0..n], hashes[0..n]);
+            verifyHashed(cluster, records[at..][0..n], hashes[0..n], ok[at..][0..n]);
+        }
+    }
+
+    /// `verifyRange` given the SHA-256 of every payload.
+    fn verifyHashed(
+        cluster: *const FoldState,
+        records: []const segment.Record,
+        payload_hashes: []const [32]u8,
+        ok: []bool,
+    ) void {
+        const chunk = 128;
         var keys: [chunk][2][32]u8 = undefined;
         var slots: [chunk][slot.encoded_len]u8 = undefined;
         var headers: [chunk][entry.header_len]u8 = undefined;
@@ -605,7 +626,7 @@ pub const FoldState = struct {
                     _ = crypto.sign.Ed25519.PublicKey.fromBytes(key) catch break;
                 } else {
                     if (!en.payload_omitted and
-                        !std.mem.eql(u8, &en.payload_hash, &entry.payloadHash(en.payload)))
+                        !std.mem.eql(u8, &en.payload_hash, &payload_hashes[i]))
                         continue;
                     keys[n] = .{ leader.public_key, author.public_key };
                     slot.encode(&rec.slot, &slots[n]);
@@ -1643,16 +1664,33 @@ const Grain = struct {
         }
         self.count = records.len;
         if (records.len == 0) return;
+        const n = records.len;
+        // Every digest of the grain in one call, which hashes two at a time.
+        // A record without an entry hashes nothing in the entry's place.
+        var slots: [len][slot.encoded_len]u8 = undefined;
+        var headers: [len][entry.header_len]u8 = undefined;
+        var messages: [3 * len][]const u8 = undefined;
+        var digests: [3 * len][32]u8 = undefined;
+        for (records, 0..) |*rec, i| {
+            slot.encode(&rec.slot, &slots[i]);
+            messages[i] = &slots[i];
+            messages[n + i] = "";
+            messages[2 * n + i] = "";
+            const en = if (rec.entry) |*e| e else continue;
+            entry.encodeHeader(en, &headers[i]);
+            messages[n + i] = &headers[i];
+            messages[2 * n + i] = en.payload;
+        }
+        sha256Many(messages[0 .. 3 * n], digests[0 .. 3 * n]);
         var ok: [len]bool = @splat(false);
         // Without an epoch every record is skipped or refused unchecked.
-        if (cluster.epoch != null) FoldState.verifyRange(cluster, records, ok[0..records.len]);
-        for (records, self.facts[0..records.len], ok[0..records.len]) |*rec, *facts, valid| {
-            facts.* = .{
-                .verified = valid,
-                .entry_hash = if (rec.entry) |*en| entry.entryHash(en) else undefined,
-                .slot_hash = slot.slotHash(&rec.slot),
-            };
-        }
+        if (cluster.epoch != null)
+            FoldState.verifyHashed(cluster, records, digests[2 * n ..][0..n], ok[0..n]);
+        for (self.facts[0..n], ok[0..n], 0..) |*facts, valid, i| facts.* = .{
+            .verified = valid,
+            .entry_hash = digests[n + i],
+            .slot_hash = digests[i],
+        };
     }
 
     /// The record at the start of `bytes`, once `check` has decoded it. This

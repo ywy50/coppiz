@@ -21,6 +21,9 @@
 
 const std = @import("std");
 const crypto = std.crypto;
+const Sha256 = @import("../crypto/hash.zig").Sha256;
+const sha256Many = @import("../crypto/hash.zig").sha256Many;
+const signing = @import("../crypto/sign.zig");
 
 /// 4-byte format marker. Product-derived (ADR 0004); the entry format is
 /// versioned independently of the product name, so a future rename need not
@@ -150,7 +153,7 @@ pub const Entry = struct {
 /// SHA-256 of a payload; the field the signed header pins.
 pub fn payloadHash(payload: []const u8) [32]u8 {
     var out: [32]u8 = undefined;
-    crypto.hash.sha2.Sha256.hash(payload, &out, .{});
+    Sha256.hash(payload, &out, .{});
     return out;
 }
 
@@ -179,10 +182,47 @@ pub fn signedRegion(header: *const [header_len]u8) []const u8 {
 /// Signs the header fields with the author's key. The signature itself is
 /// not part of the signed region, so the caller fills `entry.signature` from
 /// the result before encoding.
-pub fn sign(kp: crypto.sign.Ed25519.KeyPair, entry: *const Entry) !crypto.sign.Ed25519.Signature {
+pub fn sign(
+    kp: crypto.sign.Ed25519.KeyPair,
+    entry: *const Entry,
+) signing.Error!crypto.sign.Ed25519.Signature {
+    return signWith(&try signing.Key.init(kp), entry);
+}
+
+/// `sign` for a key expanded once, for a caller that signs repeatedly.
+pub fn signWith(
+    key: *const signing.Key,
+    entry: *const Entry,
+) signing.Error!crypto.sign.Ed25519.Signature {
     var header: [header_len]u8 = undefined;
     encodeHeader(entry, &header);
-    return crypto.sign.Ed25519.KeyPair.sign(kp, signedRegion(&header), null);
+    return key.sign(signedRegion(&header));
+}
+
+/// Fills in the payload hash and the signature of every entry, sharing work
+/// between them.
+pub fn sealMany(key: *const signing.Key, entries: []Entry) signing.Error!void {
+    const batch = signing.Key.batch;
+    var payloads: [batch][]const u8 = undefined;
+    var hashes: [batch][32]u8 = undefined;
+    var headers: [batch][header_len]u8 = undefined;
+    var regions: [batch][]const u8 = undefined;
+    var signatures: [batch][64]u8 = undefined;
+    var rest = entries;
+    while (rest.len != 0) {
+        const n = @min(batch, rest.len);
+        for (rest[0..n], payloads[0..n]) |*entry, *payload| payload.* = entry.payload;
+        sha256Many(payloads[0..n], hashes[0..n]);
+        for (rest[0..n], headers[0..n], regions[0..n], 0..) |*entry, *header, *region, i| {
+            entry.payload_hash = hashes[i];
+            entry.signature = @splat(0);
+            encodeHeader(entry, header);
+            region.* = signedRegion(header);
+        }
+        try key.signMany(regions[0..n], signatures[0..n]);
+        for (rest[0..n], signatures[0..n]) |*entry, signature| entry.signature = signature;
+        rest = rest[n..];
+    }
 }
 
 /// Verifies `entry.signature` over the header fields against the author's
@@ -201,7 +241,7 @@ pub fn entryHash(entry: *const Entry) [32]u8 {
     var header: [header_len]u8 = undefined;
     encodeHeader(entry, &header);
     var out: [32]u8 = undefined;
-    crypto.hash.sha2.Sha256.hash(&header, &out, .{});
+    Sha256.hash(&header, &out, .{});
     return out;
 }
 
@@ -305,6 +345,29 @@ test "round trip: encode then decode returns every field" {
     try std.testing.expectEqualSlices(u8, &src.payload_hash, &got.payload_hash);
     try std.testing.expectEqualSlices(u8, &src.signature, &got.signature);
     try std.testing.expectEqualSlices(u8, payload, got.payload);
+}
+
+test "sealing many entries gives each the hash and signature it gets alone" {
+    const kp = crypto.sign.Ed25519.KeyPair.generate(std.testing.io);
+    const key = try signing.Key.init(kp);
+    var entries: [2 * signing.Key.batch + 3]Entry = undefined;
+    for ([_]usize{ 0, 1, 2, signing.Key.batch, entries.len }) |n| {
+        for (entries[0..n], 0..) |*entry, i| {
+            entry.* = testEntry(.data, "a payload of some length"[0 .. i % 25]);
+            entry.payload_hash = undefined;
+            entry.author_seq = i;
+        }
+        try sealMany(&key, entries[0..n]);
+        for (entries[0..n]) |*entry| {
+            try std.testing.expectEqual(payloadHash(entry.payload), entry.payload_hash);
+            const want = try crypto.sign.Ed25519.KeyPair.sign(kp, region: {
+                var header: [header_len]u8 = undefined;
+                encodeHeader(entry, &header);
+                break :region &header[0..signed_region_len].*;
+            }, null);
+            try std.testing.expectEqual(want.toBytes(), entry.signature);
+        }
+    }
 }
 
 test "encode is deterministic for identical entries" {

@@ -375,7 +375,7 @@ fn cmdServe(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void 
         break :blk false;
     };
     if (key_missing) {
-        const keypair = crypto.sign.Ed25519.KeyPair.generate(io);
+        const keypair = journal.signing.generatePair(io);
         try journal.writeMemberKey(gpa, io, data_dir, keypair);
     }
 
@@ -759,7 +759,7 @@ const Checkpoint = struct {
         var writer = std.Io.Writer.fixed(&message);
         try writer.print("CHECKPOINT {f} ", .{saved.through});
         try std.json.Stringify.value(saved, .{}, &writer);
-        const sig = try node.keypair.sign(writer.buffered(), null);
+        const sig = try (try node.key()).sign(writer.buffered());
         var buf: [4096]u8 = undefined;
         var out = std.Io.File.stdout().writerStreaming(node.io, &buf);
         try out.interface.print("{s} {x}\n", .{ writer.buffered(), sig.toBytes() });

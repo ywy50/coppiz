@@ -20,6 +20,9 @@
 const std = @import("std");
 const entry = @import("entry.zig");
 const slot = @import("slot.zig");
+const crc32 = @import("../crypto/hash.zig").crc32;
+const crc32From = @import("../crypto/hash.zig").crc32From;
+const Sha256 = @import("../crypto/hash.zig").Sha256;
 
 pub const header_magic: [4]u8 = "CPSG".*;
 pub const seal_magic: [4]u8 = "CPST".*;
@@ -76,13 +79,10 @@ pub fn headerOnlyRecordSize() usize {
 /// still verify after compaction (PRD 0002 *retain*).
 pub fn encodeHeaderOnlyRecord(sl: *const slot.Slot, en: *const entry.Entry, buf: []u8) void {
     std.mem.writeInt(u32, buf[0..4], @intCast(buf.len - record_prefix_len), .little);
-    var tmp_slot: [slot.encoded_len]u8 = undefined;
-    slot.encode(sl, &tmp_slot);
-    @memcpy(buf[8 .. 8 + slot.encoded_len], &tmp_slot);
-    var tmp_header: [entry.header_len]u8 = undefined;
-    entry.encodeHeader(en, &tmp_header);
-    @memcpy(buf[8 + slot.encoded_len ..], &tmp_header);
-    const crc = std.hash.Crc32.hash(buf[8..]);
+    std.debug.assert(buf.len == headerOnlyRecordSize());
+    slot.encode(sl, buf[8..][0..slot.encoded_len]);
+    entry.encodeHeader(en, buf[8 + slot.encoded_len ..][0..entry.header_len]);
+    const crc = crc32(buf[8..]);
     std.mem.writeInt(u32, buf[4..8], crc, .little);
 }
 
@@ -90,10 +90,9 @@ pub fn encodeHeaderOnlyRecord(sl: *const slot.Slot, en: *const entry.Entry, buf:
 /// hold `slotOnlyRecordSize`.
 pub fn encodeSlotOnlyRecord(sl: *const slot.Slot, buf: []u8) void {
     std.mem.writeInt(u32, buf[0..4], @intCast(buf.len - record_prefix_len), .little);
-    var tmp_slot: [slot.encoded_len]u8 = undefined;
-    slot.encode(sl, &tmp_slot);
-    @memcpy(buf[8..], &tmp_slot);
-    const crc = std.hash.Crc32.hash(buf[8..]);
+    std.debug.assert(buf.len == slotOnlyRecordSize());
+    slot.encode(sl, buf[8..][0..slot.encoded_len]);
+    const crc = crc32(buf[8..]);
     std.mem.writeInt(u32, buf[4..8], crc, .little);
 }
 
@@ -112,10 +111,8 @@ pub fn encodeRecordHead(
     std.mem.writeInt(u32, head[0..4], @intCast(body_len), .little);
     slot.encode(sl, head[record_prefix_len..][0..slot.encoded_len]);
     entry.encodeHeader(en, head[record_prefix_len + slot.encoded_len ..][0..entry.header_len]);
-    var crc = std.hash.Crc32.init();
-    crc.update(head[record_prefix_len..]);
-    crc.update(en.payload);
-    std.mem.writeInt(u32, head[4..8], crc.final(), .little);
+    const crc = crc32From(crc32(head[record_prefix_len..]), en.payload);
+    std.mem.writeInt(u32, head[4..8], crc, .little);
 }
 
 /// Encodes one record (len | crc | slot | entry) into `buf`, which must
@@ -161,7 +158,7 @@ pub fn decodeRecord(bytes: []const u8) RecordError!Record {
     if (total > bytes.len) return error.Truncated;
     const body = bytes[record_prefix_len..total];
     const want_crc = std.mem.readInt(u32, bytes[4..8], .little);
-    if (std.hash.Crc32.hash(body) != want_crc) return error.BadCrc;
+    if (crc32(body) != want_crc) return error.BadCrc;
     const sl = slot.decode(body[0..slot.encoded_len]);
     if (body_len == slot.encoded_len) {
         return .{ .slot = sl, .entry = null, .next_offset = total };
@@ -174,7 +171,7 @@ pub fn decodeRecord(bytes: []const u8) RecordError!Record {
 /// The hash a sealed segment records: SHA-256 over the whole record region.
 pub fn recordsHash(records: []const u8) [32]u8 {
     var out: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(records, &out, .{});
+    Sha256.hash(records, &out, .{});
     return out;
 }
 

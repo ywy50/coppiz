@@ -65,7 +65,7 @@ pub const OpenError = error{
     InputOutput,
 } || std.Io.Dir.OpenError || std.Io.File.OpenError || std.Io.File.LockError;
 
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha256 = @import("../crypto/hash.zig").Sha256;
 
 /// The most a group encodes before it writes. Measured per 4 MiB written:
 /// past this size, touching fresh pages costs more than the calls it saves.
