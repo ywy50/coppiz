@@ -550,8 +550,12 @@ fn setLane(
 ) void {
     w.row[0][lane] = @intFromPtr(&base_table[first]);
     w.row[1][lane] = @intFromPtr(&job.table[first]);
-    @memcpy(lanes[lane][0..rows], job.s[first..][0..rows]);
-    @memcpy(lanes[lane][32..][0..rows], job.k[first..][0..rows]);
+    if (rows == 32) {
+        lanes[lane] = job.s ++ job.k; // fixed size: no call
+    } else {
+        @memcpy(lanes[lane][0..rows], job.s[first..][0..rows]);
+        @memcpy(lanes[lane][32..][0..rows], job.k[first..][0..rows]);
+    }
 }
 
 /// sB - kA of wide jobs, eight per group.
