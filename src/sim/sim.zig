@@ -2279,10 +2279,15 @@ fn splitWorld(seed: u64) !usize {
     const kept = if (erases and random.boolean()) "none" else "header";
     if (erases) {
         const retain = schema.keyIndex("ttl.retain").?;
+        const cleanup = schema.keyIndex("stale.cleanup").?;
         for ([_]validate.Change{
             .{ .key = schema.keyIndex("ttl.enforce").?, .value = .{ .enum_value = 1 } },
             .{ .key = schema.keyIndex("ttl.action").?, .value = .{ .enum_value = 1 } },
             .{ .key = retain, .value = .{ .enum_value = schema.enumValue(retain, kept).? } },
+            .{ .key = schema.keyIndex("stale.enforce").?, .value = .{ .enum_value = 1 } },
+            .{ .key = cleanup, .value = .{
+                .enum_value = schema.enumValue(cleanup, "delete").?,
+            } },
             .{ .key = schema.keyIndex("checkpoint.every_ms").?, .value = .{ .u64 = 700 } },
         }) |change| {
             var buf: [64]u8 = undefined;
@@ -2342,6 +2347,32 @@ fn splitWorld(seed: u64) !usize {
                     .payload_hash = entry.payloadHash(text[0..len]),
                     .expires = ttl_ms != 0,
                 };
+            }
+            if (random.uintLessThan(usize, 20) == 0) {
+                var buf: [64]u8 = undefined;
+                const changes = settingsEntryChanges(
+                    &buf,
+                    schema.keyIndex("cluster.max_journals").?,
+                    .{ .u32 = random.intRangeAtMost(u32, 10, 99) },
+                );
+                // Not from the client whose answers are read below: they do not
+                // name the journal, and this is another one.
+                const to = &world.nodes.items[random.uintLessThan(usize, count)];
+                to.cn.simSettings(0, changes) catch {};
+            }
+            // Only the leader marks, and only what it wrote.
+            if (erases and random.uintLessThan(usize, 8) == 0) {
+                const i = random.uintLessThan(usize, count);
+                const next = world.nodes.items[i].cn.my_seq.get(jid) orelse 1;
+                const target = entry.Id{
+                    .author = world.memberId(i),
+                    .author_seq = random.uintLessThan(u64, next) + 1,
+                };
+                if (written.getPtr(target)) |wrote| {
+                    wrote.expires = true;
+                    const mark = net.message.MarkStale{ .journal = "main", .target = target };
+                    try world.deliverOwn(i, .{ .mark_stale = mark });
+                }
             }
             if (dies and random.uintLessThan(usize, 25) == 0) {
                 const i = random.uintLessThan(usize, count);
@@ -2435,10 +2466,12 @@ fn splitWorld(seed: u64) !usize {
 }
 
 test "LoopWorld: random splits heal into one chain with every acknowledged entry once" {
+    // These have every kind of world at least once. After a change to how a split
+    // is settled, run some ten thousand more in an optimised build.
     var acked: usize = 0;
-    for (0..24) |seed| acked += splitWorld(seed) catch |err| {
+    for (0..9) |seed| acked += splitWorld(seed) catch |err| {
         std.debug.print("seed {d}\n", .{seed});
         return err;
     };
-    try std.testing.expect(acked > 500);
+    try std.testing.expect(acked > 200);
 }

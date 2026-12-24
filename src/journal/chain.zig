@@ -796,9 +796,10 @@ pub const FoldState = struct {
         if (en.payload.len > max_bytes) return error.TooLarge;
         if (reslotted) {
             switch (en.kind) {
-                // Journal-scoped settings, checkpoints and stale marks from
-                // the losing branch re-slot as no-ops (OQ 33).
-                .data, .settings, .stale, .checkpoint => {},
+                // Journal-scoped settings and checkpoints from the losing
+                // branch re-slot as no-ops (OQ 33).
+                .data, .settings, .checkpoint => {},
+                .stale => try self.markStale(sl, en),
                 else => return error.WrongJournalType,
             }
         } else {
@@ -865,7 +866,12 @@ pub const FoldState = struct {
                         // the reslotted branch above.
                     }
                 },
-                .stale => try self.applyStale(sl, en, origin),
+                // A leader marks only what it wrote itself, so one by anybody
+                // else is a re-slot here too.
+                .stale => if (std.meta.eql(
+                    cluster.leaderOfEpoch(sl.epoch),
+                    @as(?[16]u8, en.author),
+                )) try self.applyStale(sl, en, origin) else try self.markStale(sl, en),
                 .genesis, .create_journal => return error.WrongJournalType,
                 .join, .leave, .epoch, .merge => return error.WrongJournalType,
             }
@@ -1199,27 +1205,42 @@ pub const FoldState = struct {
     ) ApplyError!void {
         const enforce = self.settings.getEnum(schema.keyIndex("stale.enforce").?);
         if (!std.mem.eql(u8, enforce, "author")) return error.StalenessDisabled;
-        var payload = decodeStalePayload(en.payload) catch return error.BadControlPayload;
+        const payload = decodeStalePayload(en.payload) catch return error.BadControlPayload;
         if (!std.mem.eql(u8, &payload.target.author, &en.author)) return error.NotAuthor;
-        const info = self.entries.getPtr(payload.target) orelse {
-            // `ttl.retain = none` erased the target, id and all. The mark did
-            // its work before that. Only the leader that takes a new mark
-            // says that nobody ever wrote the entry.
-            if (origin == .accepted and self.erased) return self.registerEntry(sl, en);
-            return error.UnknownTarget;
-        };
+        // `ttl.retain = none` erases a target, id and all. The mark did its work
+        // before that. Only the leader that takes a new mark says that nobody
+        // ever wrote the entry.
+        const lost = origin == .accepted and self.erased;
+        if (!lost and !self.entries.contains(payload.target)) return error.UnknownTarget;
+        try self.markStale(sl, en);
+        try self.registerEntry(sl, en);
+    }
+
+    /// Marks the target of a stale mark, as a merge re-slots it too: its author
+    /// was told that it is marked. It has no effect where marks are off, or
+    /// where the target is not there, because the branch had erased it. A merge
+    /// does not put that on disk, so a member that reads the record back has to
+    /// come to the same.
+    fn markStale(
+        self: *FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+    ) ApplyError!void {
+        const enforce = self.settings.getEnum(schema.keyIndex("stale.enforce").?);
+        if (!std.mem.eql(u8, enforce, "author")) return;
+        const payload = decodeStalePayload(en.payload) catch return;
+        if (!std.mem.eql(u8, &payload.target.author, &en.author)) return;
+        const info = self.entries.getPtr(payload.target) orelse return;
         // Idempotent: a mark for an already-stale or removed entry is a
         // no-op (a retried mark is harmless).
-        if (!info.removed and !info.stale_marked) {
-            info.stale_marked = true;
-            info.stale_position = sl.position();
-            self.may_remove_stale = true;
-            if (info.kind == .data) if (self.removable) |*removable| try removable.stale.push(
-                self.allocator,
-                .{ .at = 0, .id = payload.target },
-            );
-        }
-        try self.registerEntry(sl, en);
+        if (info.removed or info.stale_marked) return;
+        info.stale_marked = true;
+        info.stale_position = sl.position();
+        self.may_remove_stale = true;
+        if (info.kind == .data) if (self.removable) |*removable| try removable.stale.push(
+            self.allocator,
+            .{ .at = 0, .id = payload.target },
+        );
     }
 
     /// `term_leader` is the leader of the epoch this record's slot names -

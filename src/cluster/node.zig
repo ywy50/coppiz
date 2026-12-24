@@ -7556,6 +7556,28 @@ test "data of a term that the control chain lacks is queued again by the open" {
     );
 }
 
+test "a cut leaves no data that the control chain does not cover" {
+    // Both sides had the second record word for word, but not its term. It was
+    // kept, the refold refused it, and the cut was undone and tried for ever.
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    _ = try lone.write("one");
+    const control_id = lone.node.control.journal_id;
+    const keep = lone.node.store.recordCount(control_id);
+    try cn.appendEpoch(.leader_lost);
+    const later = try lone.write("two");
+    try lone.connect(7, 7);
+    cn.setSyncing(true);
+    try std.testing.expect(try cn.cutBack(&.{.{ .journal_id = control_id, .keep = keep }}));
+    try std.testing.expectEqual(1, lone.node.store.recordCount(lone.data_id));
+    try std.testing.expect(lone.node.foldsAll());
+    try cn.putBack();
+    try std.testing.expect(cn.entryKnown(lone.data_id, later.id()));
+    try std.testing.expectEqual(@as(u64, 2), cn.epochNumber());
+}
+
 test "offers end with the leadership" {
     // It fell in behind another leader, and still slotted a third one's branch.
     var lone: Lone = undefined;
