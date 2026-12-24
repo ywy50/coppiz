@@ -1681,6 +1681,11 @@ pub const LoopWorld = struct {
     /// `cut`, and what was on its way is gone with the connection.
     fn lose(self: *LoopWorld, i: usize, j: usize) void {
         self.cut(i, j);
+        self.hangUp(i, j);
+    }
+
+    /// The connection ends for both, with what was on its way.
+    fn hangUp(self: *LoopWorld, i: usize, j: usize) void {
         for ([_]usize{ self.wireIndex(i, j), self.wireIndex(j, i) }) |idx| {
             for (self.wires.items[idx].frames.items) |body| self.allocator.free(body);
             self.wires.items[idx].frames.clearRetainingCapacity();
@@ -1768,6 +1773,17 @@ pub const LoopWorld = struct {
         defer self.allocator.free(body);
         self.nodes.items[to].cn.simDeliver(conn_id, body);
         return true;
+    }
+
+    /// Hands over the oldest frame of a random link, `times` times.
+    fn deliverSome(self: *LoopWorld, random: std.Random, times: usize) !void {
+        for (0..times) |_| {
+            const from = random.uintLessThan(usize, self.size);
+            const to = random.uintLessThan(usize, self.size);
+            if (from == to) continue;
+            if (self.conn_ids.items[self.wireIndex(to, from)] == null) continue;
+            _ = try self.deliverNext(from, to);
+        }
     }
 
     /// A client of node `i` writes, now and then to a journal nobody has.
@@ -2381,13 +2397,7 @@ fn splitWorld(seed: u64) !usize {
                 }
             }
             // Only some of what is on its way arrives before the next step.
-            for (0..random.uintLessThan(usize, 60)) |_| {
-                const from = random.uintLessThan(usize, count);
-                const to = random.uintLessThan(usize, count);
-                if (from == to) continue;
-                if (world.conn_ids.items[world.wireIndex(to, from)] == null) continue;
-                _ = try world.deliverNext(from, to);
-            }
+            try world.deliverSome(random, random.uintLessThan(usize, 60));
             world.reapClosedConns();
         }
     }
@@ -2396,8 +2406,23 @@ fn splitWorld(seed: u64) !usize {
         try world.restore(i, j);
     };
     var quiet: usize = 0;
+    // Over a slow line, heartbeats come while a member still changes over.
+    const slow = random.uintLessThan(u8, 3) == 0;
     for (0..1500) |round| {
-        try world.tick();
+        if (slow) {
+            world.advance(world.tick_advance_ms);
+            for (world.nodes.items) |*n| {
+                n.cn.simClearRedials();
+                try n.cn.simTick();
+            }
+            try world.deliverSome(random, 20 * count);
+            world.reapClosedConns();
+            for (0..count) |i| for (0..i) |j| {
+                const here = world.conn_ids.items[world.wireIndex(i, j)] != null;
+                const there = world.conn_ids.items[world.wireIndex(j, i)] != null;
+                if (here != there) world.hangUp(i, j);
+            };
+        } else try world.tick();
         // The world owns the links, so it also dials what the nodes hung up.
         for (0..count) |i| for (0..i) |j| {
             const here = world.conn_ids.items[world.wireIndex(i, j)] != null;
@@ -2408,9 +2433,13 @@ fn splitWorld(seed: u64) !usize {
         const first = world.nodes.items[0].node;
         for (world.nodes.items) |*n| {
             same = same and n.node.queue.queued_bytes == 0;
-            const fold = &n.node.journals.get(jid).?.fold;
-            const leading = &first.journals.get(jid).?.fold;
-            same = same and std.mem.eql(u8, &fold.head_slot_hash, &leading.head_slot_hash);
+            // One that joins late may not have the journal yet.
+            const js = n.node.journals.get(jid) orelse {
+                same = false;
+                break;
+            };
+            const leading = (first.journals.get(jid) orelse break).fold.head_slot_hash;
+            same = same and std.mem.eql(u8, &js.fold.head_slot_hash, &leading);
         }
         quiet = if (same) quiet + 1 else 0;
         if (quiet == 30) break;

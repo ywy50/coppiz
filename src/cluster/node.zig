@@ -3665,6 +3665,17 @@ pub const ClusterNode = struct {
         );
     }
 
+    /// Whether I am changing over to the chain of another member than this one.
+    /// Then a third one that is ahead of me, as its heartbeats say, may still be
+    /// on a chain that gives way too. Its records do not fit what I follow, and
+    /// that would look as if the member I follow had changed chains.
+    fn followsAnother(self: *ClusterNode, conn_id: u64) bool {
+        if (!self.isSyncing()) return false;
+        const followed = self.follow orelse return false;
+        const cs = self.conns.getPtr(conn_id) orelse return false;
+        return !std.mem.eql(u8, &(cs.member_id orelse return false), &followed);
+    }
+
     fn requestSync(
         self: *ClusterNode,
         conn_id: u64,
@@ -3672,6 +3683,7 @@ pub const ClusterNode = struct {
         from: slot.Position,
     ) !bool {
         if (self.sync_in_flight or self.yielding != null) return false;
+        if (self.followsAnother(conn_id)) return false;
         if (self.talk) |*t| if (t.conn_id == conn_id) return false;
         self.asked_head = false;
         self.sync_in_flight = true;
@@ -3766,12 +3778,13 @@ pub const ClusterNode = struct {
     }
 
     fn onSyncPage(self: *ClusterNode, conn_id: u64, p: message.SyncPage) !void {
-        self.sync_in_flight = false;
         const due = if (self.conns.getPtr(conn_id)) |cs| due: {
             cs.pages_due -|= 1;
             cs.due_since_ms = self.elapsedMs();
             break :due cs.pages_due;
         } else 0;
+        if (self.followsAnother(conn_id)) return; // asked for before that
+        self.sync_in_flight = false;
         if (self.yielding) |*y| {
             if (y.asked_on == conn_id and due == 0) try self.alignPage(p);
             return;
@@ -4441,6 +4454,7 @@ pub const ClusterNode = struct {
         self.dropTalks();
         self.follow = member_id;
         self.setSyncing(true);
+        self.sync_in_flight = false;
         self.sync_cursors.clearRetainingCapacity();
         const control_id = self.node.control.journal_id;
         try self.sync_cursors.put(self.allocator, control_id, self.headFor(control_id));
@@ -7576,6 +7590,36 @@ test "a cut leaves no data that the control chain does not cover" {
     try cn.putBack();
     try std.testing.expect(cn.entryKnown(lone.data_id, later.id()));
     try std.testing.expectEqual(@as(u64, 2), cn.epochNumber());
+}
+
+test "a member that follows one asks and hears no other" {
+    // A third member on a chain that gives way too said by its heartbeat that it
+    // is ahead. Asked, it sent a record that did not fit, and the change of
+    // chains was undone and begun again with every heartbeat, for ever.
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    for ([_]u8{ 7, 8 }) |m| try lone.connect(m, m);
+    try cn.followFrom(@splat(7));
+    cn.sync_in_flight = false;
+    const asked = Lone.count(.sync_req);
+    const ahead = slot.Position{ .epoch = 9, .seq = 9 };
+    try cn.onHeartbeat(8, .{
+        .member_id = @splat(8),
+        .epoch = ahead.epoch,
+        .head = ahead,
+        .last_ack = ahead,
+    });
+    try std.testing.expectEqual(asked, Lone.count(.sync_req));
+    // An answer to a question from before that: a chain with nothing at my head.
+    try cn.onSyncPage(8, .{
+        .journal_id = cn.node.control.journal_id,
+        .next = first_position,
+        .records = &.{},
+    });
+    try std.testing.expect(cn.yielding == null and cn.isSyncing());
+    try std.testing.expectEqual(@as(?[16]u8, @splat(7)), cn.follow);
 }
 
 test "offers end with the leadership" {
