@@ -448,8 +448,9 @@ const JournalDir = struct {
     index: PositionIndex,
     head_records_len: u64,
     next_ordinal: u64,
-    /// See `Store.keepLastSeq`.
+    /// See `Store.keepLastSeq`; `kept_seq` is the one in the file.
     last_seq: u64 = 0,
+    kept_seq: u64 = 0,
 };
 
 pub const Store = struct {
@@ -1223,7 +1224,7 @@ pub const Store = struct {
     /// number.
     pub fn keepLastSeq(self: *Store, journal_id: [16]u8, seq: u64) !void {
         const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
-        if (seq <= jd.last_seq) return;
+        if (seq <= jd.kept_seq) return;
         const tmp_name = last_seq_name ++ ".tmp";
         {
             const file = try jd.dir.createFile(self.io, tmp_name, .{
@@ -1237,7 +1238,14 @@ pub const Store = struct {
         }
         try std.Io.Dir.rename(jd.dir, tmp_name, jd.dir, last_seq_name, self.io);
         if (self.fsync != .never) try syncDir(jd.dir, self.io);
-        jd.last_seq = seq;
+        jd.kept_seq = seq;
+        jd.last_seq = @max(jd.last_seq, seq);
+    }
+
+    /// The same for as long as the store is open: the queue has the entry.
+    pub fn noteLastSeq(self: *Store, journal_id: [16]u8, seq: u64) !void {
+        const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        jd.last_seq = @max(jd.last_seq, seq);
     }
 
     /// What a checkpoint compaction keeps for a removed entry (PRD 0002
@@ -2014,7 +2022,8 @@ pub const Store = struct {
                 if (!std.mem.eql(u8, f.name, last_seq_name)) continue;
                 var buf: [8]u8 = undefined;
                 const bytes = try sub.readFile(self.io, last_seq_name, &buf);
-                if (bytes.len == buf.len) jd.last_seq = std.mem.readInt(u64, &buf, .little);
+                if (bytes.len == buf.len) jd.kept_seq = std.mem.readInt(u64, &buf, .little);
+                jd.last_seq = jd.kept_seq;
                 continue;
             }
             if (lone) |file| {
