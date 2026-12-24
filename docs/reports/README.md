@@ -212,6 +212,7 @@ resolved, twenty were fixed
 - [2026-12-24 - after a restart a member gives the number of an erased entry to a new one](bugs/2026-12-24-erased-entrys-number-is-given-out-again.md) - fixed in v0.13.0
 - [2026-12-24 - the open writes a queued entry to the journal before it knows that the rules accept it](bugs/2026-12-24-open-stores-a-queued-entry-the-fold-refuses.md) - fixed in v0.13.0
 - [2026-12-24 - evicting a member that ever wrote an entry locks every directory of the cluster](bugs/2026-12-24-evicting-a-member-locks-every-directory.md) - fixed in v0.13.0
+- [2026-12-24 - a leader that was evicted while it was away does not get in again](bugs/2026-12-24-an-evicted-leader-does-not-get-in-again.md) - **open**
 - [2026-12-24 - entries that a merge brings into a frozen journal make the directory unopenable](bugs/2026-12-24-merge-stores-what-the-next-open-refuses.md) - fixed in v0.13.0
 - [2026-12-24 - a stale mark that a merge slotted again counts only after a restart](bugs/2026-12-24-merged-stale-mark-counts-only-after-a-restart.md) - fixed in v0.13.0
 
