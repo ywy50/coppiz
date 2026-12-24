@@ -814,7 +814,7 @@ pub const ClusterNode = struct {
 
     /// Delivers one frame, exactly as the loop does for a `.frame` event.
     pub fn simDeliver(self: *ClusterNode, conn_id: u64, body: []const u8) void {
-        self.onFrame(conn_id, body) catch self.closeConn(conn_id);
+        self.takeFrame(conn_id, body);
     }
 
     /// One periodic pass: heartbeats, failure detection, election, the
@@ -1267,13 +1267,7 @@ pub const ClusterNode = struct {
                     defer self.allocator.free(f.body);
                     self.slot_checked = self.checkedAhead(f);
                     defer self.slot_checked = false;
-                    // Operator refusals are acked inside the handler. Anything
-                    // that still errors here isolates the peer, not the loop.
-                    self.onFrame(f.conn_id, f.body) catch self.closeConn(f.conn_id);
-                    if (self.more_behind) |more| {
-                        self.more_behind = null;
-                        self.askForMore(more.conn_id, more.journal_id);
-                    }
+                    self.takeFrame(f.conn_id, f.body);
                 },
                 .peer_gone => |conn_id| self.onPeerGone(conn_id),
                 .dial_failed => |address| {
@@ -2534,6 +2528,9 @@ pub const ClusterNode = struct {
         if (self.leaderConnId() == null) return error.NoLeader;
         const en = try self.signedEntry(.join, self.node.control.journal_id, payload, 0);
         try self.noteBuilt(self.node.control.journal_id, en.author_seq);
+        // It is in no queue. Started again before it sees the slot, this member
+        // would give the same number to its next control entry.
+        try self.node.store.keepLastSeq(en.journal, en.author_seq);
         try self.sendForward(&en);
     }
 
@@ -3750,6 +3747,15 @@ pub const ClusterNode = struct {
         try self.sendPage(conn_id, &page);
     }
 
+    fn takeFrame(self: *ClusterNode, conn_id: u64, body: []const u8) void {
+        // Operator refusals are acked inside the handler. Anything that still
+        // errors here isolates the peer, not the loop.
+        self.onFrame(conn_id, body) catch self.closeConn(conn_id);
+        const more = self.more_behind orelse return;
+        self.more_behind = null;
+        self.askForMore(more.conn_id, more.journal_id);
+    }
+
     /// Fetches what lies behind a full page. A member that is not backfilling
     /// used to get one page per later broadcast, so one that had missed more
     /// than a page stayed behind until enough had been written after it.
@@ -4096,6 +4102,9 @@ pub const ClusterNode = struct {
     /// the answers go the way of every other page.
     fn compareHeads(self: *ClusterNode) void {
         if (self.isSyncing() or self.sync_in_flight) return;
+        // The rest of a full page comes first: with another question on its
+        // way it is not asked for, and nothing else would say it is missing.
+        if (self.more_behind != null) return;
         const head = self.node.control.head orelse return;
         const mine = self.node.control.epoch orelse return;
         _ = self.forwardConn(); // with a new leader, or on a new connection to it
@@ -4330,7 +4339,16 @@ pub const ClusterNode = struct {
     /// it stale, and the journal's settings let go of such entries.
     fn mayBeErased(self: *ClusterNode, slot_ts_ms: u64, en: *const entry.Entry) !bool {
         const fold = self.foldFor(en.journal) orelse return false;
-        if (en.kind != .data) return false;
+        if (en.kind != .data) {
+            // v0.12.0 members gave a number out twice when they started again
+            // after they had forwarded a `join`. What the later entry did to its
+            // branch is over, but for these it is nothing anyone would miss.
+            const last = if (fold.authors.get(en.author)) |a| a.last_seq else 0;
+            return switch (en.kind) {
+                .epoch, .merge, .join => last >= en.author_seq,
+                else => false,
+            };
+        }
         const cleanup = expiry.cleansStale(&fold.settings);
         if (expiry.expiresAt(slot_ts_ms, en.ttl_ms, &fold.settings)) |at| {
             const goes = cleanup or expiry.action(&fold.settings) == .delete;
@@ -4461,6 +4479,7 @@ pub const ClusterNode = struct {
         self.sync_cursors.clearRetainingCapacity();
         self.follow = null;
         self.yielding = .{ .to = leader };
+        self.settled = null; // what is broadcast meanwhile is dropped
         self.setSyncing(true);
         self.stirred = true;
         try self.driveYield();
@@ -4592,8 +4611,31 @@ pub const ClusterNode = struct {
         return true;
     }
 
-    fn changeStore(self: *ClusterNode, cuts: []const store.Store.Cut) !void {
-        try self.node.store.setAside(cuts);
+    fn changeStore(self: *ClusterNode, shared: []const store.Store.Cut) !void {
+        var cuts: std.ArrayListUnmanaged(store.Store.Cut) = .empty;
+        defer cuts.deinit(self.allocator);
+        try cuts.appendSlice(self.allocator, shared);
+        const control_id = self.node.control.journal_id;
+        for (shared) |cut| if (std.mem.eql(u8, &cut.journal_id, &control_id)) {
+            // The other side may have data records of a term that it does not
+            // have, word for word. They can not stay without that term.
+            const last = self.node.store.nthPosition(control_id, cut.keep).?;
+            var control = try self.node.controlUntil(last);
+            defer control.deinit();
+            var it = self.node.journals.keyIterator();
+            while (it.next()) |jid| {
+                const fits = try self.node.fitting(jid.*, &control);
+                const known = for (cuts.items) |*c| {
+                    if (std.mem.eql(u8, &c.journal_id, jid)) break c;
+                } else null;
+                if (known) |c| {
+                    c.keep = @min(c.keep, fits);
+                } else if (fits != self.node.store.recordCount(jid.*)) {
+                    try cuts.append(self.allocator, .{ .journal_id = jid.*, .keep = fits });
+                }
+            }
+        };
+        try self.node.store.setAside(cuts.items);
         try self.node.refold();
         if (!self.node.foldsAll()) return error.BadPosition;
     }

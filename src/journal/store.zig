@@ -1211,11 +1211,11 @@ pub const Store = struct {
         return if (self.journals.get(journal_id)) |jd| jd.last_seq else 0;
     }
 
-    /// Remembers the number of this member's newest entry, which a compaction
-    /// is about to erase together with its header. Nothing else says that it
-    /// was given out, and the members that know the entry would never slot
-    /// another one with that number. The compaction makes the name durable
-    /// when it syncs the directory, before it deletes anything.
+    /// Remembers the number of an entry of this member that nothing here will
+    /// show after a restart: one that a compaction is about to erase together
+    /// with its header, or one that is only on its way to the leader. The
+    /// members that know the entry would never slot another one with that
+    /// number.
     pub fn keepLastSeq(self: *Store, journal_id: [16]u8, seq: u64) !void {
         const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
         if (seq <= jd.last_seq) return;
@@ -1231,6 +1231,7 @@ pub const Store = struct {
             if (self.fsync != .never) try file.sync(self.io);
         }
         try std.Io.Dir.rename(jd.dir, tmp_name, jd.dir, last_seq_name, self.io);
+        if (self.fsync != .never) try syncDir(jd.dir, self.io);
         jd.last_seq = seq;
     }
 

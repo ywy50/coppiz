@@ -1036,7 +1036,7 @@ pub const Node = struct {
         };
         self.control.journal_id = cid;
 
-        try self.foldControl();
+        try self.foldControl(&self.control, null);
         // One set of threads serves all data journals if there are several,
         // and is gone before the node is handed to anyone.
         var workers: chain.Workers = .{ .allocator = self.allocator };
@@ -1069,18 +1069,46 @@ pub const Node = struct {
     /// Replays the control chain into its fold, one record after the other:
     /// each can change the members and the epoch that the next is checked
     /// against. Data journals fold against the result, in `replayData`.
-    fn foldControl(self: *Node) anyerror!void {
-        try self.store.scan(self.control.journal_id, &self.control, struct {
-            fn cb(fold: *chain.FoldState, sl: *const slot.Slot, en: ?*const entry.Entry) !void {
+    fn foldControl(self: *Node, into: *chain.FoldState, until: ?slot.Position) anyerror!void {
+        const Ctx = struct { fold: *chain.FoldState, until: ?slot.Position };
+        try self.store.scan(into.journal_id, Ctx{ .fold = into, .until = until }, struct {
+            fn cb(c: Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) !void {
+                if (c.until) |end| if (slot.Position.order(sl.position(), end) == .gt) return;
                 // A retain=none removed record: the entry is gone, but
                 // the slot is still part of the chain. Advance the fold
                 // over it, or the next full record's prev_slot_hash
                 // fails against the stale head and the node cannot open
                 // (bug 2026-08-28-retain-none-reopen-badprevhash).
-                const e = en orelse return fold.advanceHead(sl);
-                try fold.applyControl(sl, e);
+                const e = en orelse return c.fold.advanceHead(sl);
+                try c.fold.applyControl(sl, e);
             }
         }.cb);
+    }
+
+    /// The fold of the control chain up to a record of it; the caller's.
+    pub fn controlUntil(self: *Node, until: slot.Position) !chain.FoldState {
+        var fold = try chain.FoldState.init(self.allocator, true, self.control.journal_id);
+        errdefer fold.deinit();
+        try self.foldControl(&fold, until);
+        return fold;
+    }
+
+    /// How many records of a data journal, from its first on, a control chain
+    /// covers: it has the term of each, led by who slotted it, and its author.
+    pub fn fitting(self: *Node, journal_id: [16]u8, control: *const chain.FoldState) !usize {
+        if (!control.journals.contains(journal_id)) return 0;
+        const Ctx = struct { control: *const chain.FoldState, fit: usize = 0, over: bool = false };
+        var ctx = Ctx{ .control = control };
+        try self.store.streamFrom(journal_id, .{ .epoch = 1, .seq = 1 }, &ctx, struct {
+            fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                if (c.over) return;
+                const led = c.control.leaderOfEpoch(sl.epoch);
+                c.over = !std.meta.eql(led, @as(?[16]u8, sl.leader)) or
+                    (en != null and c.control.memberById(en.?.author) == null);
+                if (!c.over) c.fit += 1;
+            }
+        }.cb);
+        return ctx.fit;
     }
 
     fn replayQueue(self: *Node) !void {
