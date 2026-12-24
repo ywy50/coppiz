@@ -54,6 +54,11 @@ entry in it is in the journals again, and is put back in any other case. An open
 that finds the file does the same. While it changes over, the member asks only the one it
 follows. A third member may be further ahead on a chain that gives way too.
 
+Storing one page can take longer than `cluster.suspect_after_ms`, because each record
+has its own sync. Meanwhile the member goes on sending heartbeats, and it takes nobody
+for silent whose messages it has not looked at yet. Without that, a member on a slow
+disk put everything back after each page and started over.
+
 ## Alternatives considered
 
 - **Keep both chains and pick one when reading.** Every reader and every format

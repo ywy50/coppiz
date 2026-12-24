@@ -837,8 +837,11 @@ pub const FoldState = struct {
         if (!facts.verified) try checkEntrySignature(cluster, en);
         if (!std.mem.eql(u8, &sl.entry_hash, &facts.entry_hash)) return error.BadSignature;
         try self.checkAuthorSeq(en);
+        // These two limits are for the leader that takes a new entry. Its slot
+        // says that it did, and in a merge the entry may come from a side where
+        // the settings were others: they do not take back what is slotted.
         const max_bytes = self.settings.getU64(k_max_entry_bytes);
-        if (en.payload.len > max_bytes) return error.TooLarge;
+        if (origin == .live and en.payload.len > max_bytes) return error.TooLarge;
         if (reslotted) {
             switch (en.kind) {
                 // Journal-scoped settings and checkpoints from the losing
@@ -853,11 +856,8 @@ pub const FoldState = struct {
                 // Only `data` is refused: the freeze has to be reversible,
                 // so a `settings` entry must still fold, and the entries
                 // already in the journal still have to expire away, which
-                // is `stale` and `checkpoint`. The rule lives in the fold,
-                // so every member refuses the same entry - a follower with
-                // a stale local view cannot accept what the leader
-                // refused.
-                .data => if (!self.settings.getBool(
+                // is `stale` and `checkpoint`.
+                .data => if (origin == .live and !self.settings.getBool(
                     k_allow_append,
                 )) return error.JournalFrozen,
                 // A journal-scoped `settings` or `checkpoint` is

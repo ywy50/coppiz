@@ -23,6 +23,8 @@ Losing or locking a journal:
   it went on to acknowledge those writes. The member now keeps nothing of a refused
   write. If it cannot, because the record changes the cluster or a journal's settings,
   it stops before it stores another one.
+- After a compaction was killed, the next open deleted the old files without making sure
+  that the new ones were on the disk. A power loss soon after could lose the journal.
 - A compaction or truncation killed at the wrong moment could be taken for
   complete, and every record after the last one written was lost.
 - Files left behind by a failed compaction, for example on a full disk, could
@@ -36,7 +38,8 @@ Losing or locking a journal:
   versions, a v0.12.0 member still removes such an entry.
 - A power loss during `append-batch --group` could leave a hole in the segment that
   the next open refused as `Corrupt`. The open now fills it from the queue, if no
-  other member ever joined.
+  other member ever joined. The same goes for a hole in the queue: the group ends there,
+  and nothing of it was acknowledged.
 - Taking an entry out of the middle of the unslotted queue replaced the file
   before the new one was on the disk. A power loss could empty the queue.
 
@@ -63,6 +66,10 @@ left, a split can still lose or double entries:
   later or to share its number with the next entry. It is now gone from the queue.
 - A stale mark from the other side of a split counts on every member, not only on those
   that restarted.
+- If one side of a split had frozen a journal, what the other side had written to it made
+  the directory unopenable (`JournalFrozen`) after the merge. With a lower
+  `journal.max_entry_bytes` the split never ended. Both limits now apply to new entries
+  only.
 
 Checking:
 

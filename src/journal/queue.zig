@@ -25,7 +25,7 @@ pub const magic: [4]u8 = "CPPQ".*;
 pub const version: u16 = 1;
 pub const header_len = 4 + 2;
 pub const record_prefix_len = 8; // len u32 | crc u32
-const record_head_len = record_prefix_len + entry.header_len;
+pub const record_head_len = record_prefix_len + entry.header_len;
 
 pub const QueueError = error{
     QueueFull,
@@ -445,6 +445,19 @@ pub const Queue = struct {
         self.queued_bytes = 0;
     }
 };
+
+/// Drops the first record that is not whole, and all behind it.
+pub fn cutAtGap(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+    const file = try dir.openFile(io, "unslotted.queue", .{ .mode = .read_write });
+    defer file.close(io);
+    const bytes = try allocator.alloc(u8, @intCast(try file.length(io)));
+    defer allocator.free(bytes);
+    if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.Truncated;
+    var good: usize = header_len;
+    while (good < bytes.len) good += scanRecord(bytes[good..]) catch break;
+    try file.setLength(io, good);
+    try file.sync(io);
+}
 
 /// The entries in the bytes of a queue file, which they borrow.
 pub const Records = struct {

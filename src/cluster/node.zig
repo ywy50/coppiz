@@ -236,6 +236,16 @@ const Mailbox = struct {
         return self.taken.items[self.next];
     }
 
+    /// Whether something that came in on a connection is still to be handled.
+    fn holdsFrameOf(self: *Mailbox, io: std.Io, conn_id: u64) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for ([_][]const Event{ self.taken.items[self.next..], self.events.items }) |waiting| {
+            for (waiting) |ev| if (ev == .frame and ev.frame.conn_id == conn_id) return true;
+        }
+        return false;
+    }
+
     /// Moves everything posted into `taken`; false when nothing was.
     fn take(self: *Mailbox, io: std.Io) bool {
         std.debug.assert(self.next == self.taken.items.len);
@@ -632,8 +642,15 @@ pub const ClusterNode = struct {
     backlog: bool = true,
     /// Where everything in the queue has been forwarded to.
     forwarded_on: ?u64 = null,
-    /// The page on its way was asked for from my own head on.
+    /// When heartbeats were last looked after.
+    beaten_at_ms: u64 = 0,
+    /// The page on its way was asked for from my own head on, to compare them.
     asked_head: bool = false,
+    /// Where that page was asked to start.
+    asked_from: slot.Position = .{ .epoch = 0, .seq = 0 },
+    /// The journal of which whoever I backfill from has just shown the record
+    /// at my head, so that the next page can start behind it.
+    behind_head: ?[16]u8 = null,
     /// Control `leave` entries deferred by `slotBranch`: a re-slotted
     /// leave removes its target from the member table, and a data branch
     /// whose author it removes would then fail applyData's author lookup —
@@ -1246,6 +1263,10 @@ pub const ClusterNode = struct {
         // no host thread is still waiting on it.
         defer self.noteExited();
         defer self.releaseLocalWaiters();
+        // The others will be told that this member holds what it has.
+        self.node.store.syncHeads() catch {
+            self.node.store.broken = true;
+        };
         self.mailbox.setTick(self.io, monotonicMs(self.io) + self.tick_ms.load(.acquire));
         self.bootstrapDial();
         self.grouping = true;
@@ -1720,9 +1741,28 @@ pub const ClusterNode = struct {
         return false;
     }
 
+    /// The heartbeats that are due while an event is still being handled: one
+    /// page of records or one group of writes, each synced on its own, can take
+    /// longer than the others wait. Called after each of them.
+    fn beatMeanwhile(self: *ClusterNode) void {
+        const now = self.elapsedMs();
+        const heartbeat_ms = self.settingU64("cluster.heartbeat_ms", 1000);
+        if (now -| self.beaten_at_ms < heartbeat_ms) return;
+        self.beaten_at_ms = now;
+        const beat = self.heartbeatFrame();
+        var it = self.members.valueIterator();
+        while (it.next()) |ms| {
+            const cs = self.conns.getPtr(ms.conn_id orelse continue) orelse continue;
+            if (now < ms.next_heartbeat_ms) continue;
+            cs.conn.send(self.io, &beat) catch {};
+            ms.next_heartbeat_ms = now + heartbeat_ms;
+        }
+    }
+
     fn onTick(self: *ClusterNode) !void {
         self.stirred = false;
         const now = self.elapsedMs();
+        self.beaten_at_ms = now;
         self.updateTick();
         const heartbeat_ms = self.settingU64("cluster.heartbeat_ms", 1000);
         const suspect_after = self.settingU64("cluster.suspect_after_ms", 5000);
@@ -1765,9 +1805,14 @@ pub const ClusterNode = struct {
             // `suspect_after` was never redialed, and the two halves of a
             // split cluster elected their own leaders with no way back (bug
             // 2026-08-30-lost-member-never-redialed).
+            //
+            // It is not silent either while something from it waits to be
+            // handled. Storing one page can take this member longer than
+            // `suspect_after`, and it would drop whoever it fetches from.
             if (ms.state != .lost and
                 ms.last_heard_ms != 0 and
-                now -| ms.last_heard_ms >= suspect_after)
+                now -| ms.last_heard_ms >= suspect_after and
+                (ms.conn_id == null or !self.mailbox.holdsFrameOf(self.io, ms.conn_id.?)))
             {
                 if (ms.conn_id) |cid| self.closeConn(cid);
                 ms.conn_id = null;
@@ -1896,7 +1941,12 @@ pub const ClusterNode = struct {
     fn askBackfill(self: *ClusterNode, journal_id: [16]u8) !void {
         const conn_id = self.syncPeerConn() orelse return;
         const head = self.headFor(journal_id);
-        const from = if (head.epoch == 0) first_position else head;
+        const from = if (head.epoch == 0)
+            first_position
+        else if (std.meta.eql(self.behind_head, @as(?[16]u8, journal_id)))
+            head.next()
+        else
+            head;
         _ = try self.requestSync(conn_id, journal_id, from);
     }
 
@@ -3000,6 +3050,7 @@ pub const ClusterNode = struct {
         if (later) self.trims.appendAssumeCapacity(en.scopedId());
         self.broadcast(&.{body});
         self.answer(origin, en.scopedId());
+        self.beatMeanwhile();
     }
 
     /// Tells whoever wrote an entry why it was not slotted.
@@ -3301,6 +3352,7 @@ pub const ClusterNode = struct {
         try self.node.applyReplicated(en.journal, &sl, en, reslotted, body[slot_record_at..]);
         self.stirred = true;
         self.broadcast(&.{body});
+        self.beatMeanwhile();
         return sl;
     }
 
@@ -3724,6 +3776,8 @@ pub const ClusterNode = struct {
         if (self.followsAnother(conn_id)) return false;
         if (self.talk) |*t| if (t.conn_id == conn_id) return false;
         self.asked_head = false;
+        self.asked_from = from;
+        self.behind_head = null;
         self.sync_in_flight = true;
         self.sync_started_at_ms = self.elapsedMs();
         self.askPage(conn_id, journal_id, from, provisional_page_bytes) catch {
@@ -3806,9 +3860,9 @@ pub const ClusterNode = struct {
         self.askForMore(more.conn_id, more.journal_id);
     }
 
-    /// Fetches what lies behind a full page. A member that is not backfilling
-    /// used to get one page per later broadcast, so one that had missed more
-    /// than a page stayed behind until enough had been written after it.
+    /// Fetches what lies behind a page. A member that is not backfilling used to
+    /// get one page per later broadcast, so one that had missed more than a page
+    /// stayed behind until enough had been written after it.
     fn askForMore(self: *ClusterNode, conn_id: u64, journal_id: [16]u8) void {
         if (self.isSyncing()) return self.driveBackfill() catch self.fatal();
         const from = self.headFor(journal_id).next();
@@ -3823,6 +3877,7 @@ pub const ClusterNode = struct {
         } else 0;
         if (self.followsAnother(conn_id)) return; // asked for before that
         self.sync_in_flight = false;
+        const asked_head = self.asked_head;
         if (self.yielding) |*y| {
             if (y.asked_on == conn_id and due == 0) try self.alignPage(p);
             return;
@@ -3832,7 +3887,7 @@ pub const ClusterNode = struct {
             return self.nextTalk();
         };
         defer self.compareHeads();
-        if (self.asked_head and p.records.len == 0 and !self.isSyncing()) {
+        if (asked_head and p.records.len == 0 and !self.isSyncing()) {
             // My leader has nothing where my head is.
             const peer = if (self.conns.get(conn_id)) |cs| cs.member_id orelse return else return;
             const mine = self.node.control.epoch orelse return;
@@ -3937,11 +3992,22 @@ pub const ClusterNode = struct {
             // 2026-08-28-localappend-completion-lost).
             self.completePendingFor(&e);
             off += rec.next_offset;
+            self.beatMeanwhile();
         }
-        const full = p.records.len >= provisional_page_bytes / 2;
+        const after = self.headFor(p.journal_id);
+        const grew = slot.Position.order(after, before) == .gt;
+        // Whoever sent that has it. Its next heartbeat may be a while away, and
+        // until then nothing would be compared, nor forwarded.
+        if (grew and !is_data) if (self.conns.get(conn_id)) |cs| if (cs.member_id) |id| {
+            if (self.members.getPtr(id)) |ms| {
+                if (slot.Position.order(after, ms.head) == .gt) ms.head = after;
+            }
+        };
+        // A page ends in front of a record that does not fit, however little is
+        // on it, and one that starts at my head may hold nothing but that. Only
+        // an empty page from behind my head says that this was all.
         if (!self.isSyncing()) {
-            const after = self.headFor(p.journal_id);
-            if (full and slot.Position.order(after, before) == .gt) self.more_behind = .{
+            if (grew or (p.records.len != 0 and asked_head)) self.more_behind = .{
                 .conn_id = conn_id,
                 .journal_id = p.journal_id,
             };
@@ -3949,17 +4015,18 @@ pub const ClusterNode = struct {
             // It was asked from my head on, so what it sent ends behind that.
             if (p.records.len != 0 and slot.Position.order(p.next, before) != .gt)
                 return self.closeConn(conn_id);
-            const after = self.headFor(p.journal_id);
-            if (slot.Position.order(after, before) == .gt) {
+            const asked_behind = slot.Position.order(self.asked_from, before) == .gt;
+            if (grew or (p.records.len != 0 and !asked_behind)) {
                 // My own head says how far I am, not the peer's cursor, so a
                 // page that brings nothing cannot be asked for for ever (bug
                 // 2026-08-31-sync-page-cursor-unvalidated).
                 try self.sync_cursors.put(self.allocator, p.journal_id, after);
-                if (full) self.more_behind = .{
+                self.behind_head = p.journal_id;
+                self.more_behind = .{
                     .conn_id = conn_id,
                     .journal_id = p.journal_id,
                 };
-            } else if (p.records.len == 0 and before.epoch != 0) {
+            } else if (p.records.len == 0 and before.epoch != 0 and !asked_behind) {
                 // It does not have the record at my head.
                 const cs = self.conns.get(conn_id) orelse return;
                 if (cs.member_id) |peer| return self.yieldTo(peer);
@@ -7987,8 +8054,8 @@ test "a sync page whose cursor does not advance is refused, not looped on" {
     try std.testing.expectEqual(cursor, cn.sync_cursors.get(control_id).?);
     try std.testing.expect(cn.conns.getPtr(9).?.closing);
 
-    // Not a blanket refusal: one that does advance is taken, and as the page
-    // brought nothing new, this journal is not asked for again.
+    // Not a blanket refusal: one that does advance is taken. The page brought
+    // nothing new, but what follows may only not have fitted on it.
     cn.conns.getPtr(9).?.closing = false;
     const ahead = slot.Position{ .epoch = 1, .seq = 5 };
     try cn.onSyncPage(9, .{
@@ -7996,6 +8063,11 @@ test "a sync page whose cursor does not advance is refused, not looped on" {
         .next = ahead,
         .records = records.items,
     });
+    try std.testing.expectEqual(cursor, cn.sync_cursors.get(control_id).?);
+    try std.testing.expect(!cn.conns.getPtr(9).?.closing);
+    // Nothing behind it either: this journal is not asked for again.
+    cn.asked_from = cursor.next();
+    try cn.onSyncPage(9, .{ .journal_id = control_id, .next = cursor.next(), .records = &.{} });
     try std.testing.expectEqual(null, cn.sync_cursors.get(control_id));
     try std.testing.expect(!cn.conns.getPtr(9).?.closing);
 }
@@ -9594,8 +9666,9 @@ test "records checked in a batch fold like records checked alone, and a forged o
             defer test_alloc.free(got);
             try std.testing.expect(std.mem.startsWith(u8, want, got));
             if (forged == null) try std.testing.expectEqual(want.len, got.len);
-            // Nothing but this member's own queue could fill a hole.
-            try std.testing.expectEqual(kept, SyncIo.syncs);
+            // Nothing but this member's own queue could fill a hole. The loop
+            // starts with a sync of each journal.
+            try std.testing.expectEqual(kept + if (live) @as(usize, 2) else 0, SyncIo.syncs);
             try std.testing.expect(!SyncIo.early and !SyncIo.stacked);
         }
     }
@@ -10174,6 +10247,128 @@ test "a member that missed more than a page asks on until it has caught up" {
     // is asked for, and brings nothing.
     try std.testing.expectEqual(a.node.head(a.jid), b.node.head(b.jid));
     try std.testing.expect(rounds == 2 or rounds == 3);
+}
+
+/// A clock that moves on by 400 ms each time it is read.
+const SlowClock = struct {
+    var ms: u64 = 0;
+
+    fn read(_: *anyopaque, _: std.Io) u64 {
+        ms += 400;
+        return ms;
+    }
+};
+
+test "a member that stores for long neither falls silent nor takes others for silent" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var n: Leader = undefined;
+    try n.init(template.dir, tio);
+    defer n.deinit();
+    const peer: [16]u8 = @splat(7);
+    try n.cn.members.put(test_alloc, peer, .{
+        .address = try test_alloc.dupe(u8, "peer"),
+        .public_key = @splat(0),
+        .conn_id = Leader.member,
+        .state = .member,
+    });
+    var nothing: u8 = 0;
+    n.cn.options.elapsed_clock = .{ .ctx = &nothing, .read_fn = SlowClock.read };
+    n.cn.grouping = true;
+    for (0..20) |_| try n.append("x");
+    n.cn.commit();
+    var beats: usize = 0;
+    for (n.wires[Leader.member].frames.items) |frame|
+        beats += @intFromBool(frame[1] == @backingInt(message.Kind.heartbeat));
+    // Twenty writes took eight seconds, at one heartbeat a second.
+    try std.testing.expect(beats >= 5 and beats <= 9);
+
+    // Its own heartbeats have come in meanwhile, but not been looked at.
+    const ms = n.cn.members.getPtr(peer).?;
+    ms.last_heard_ms = SlowClock.ms;
+    SlowClock.ms += 60_000;
+    const beat = n.cn.heartbeatFrame();
+    const waiting = Frame{
+        .conn_id = Leader.member,
+        .body = try test_alloc.dupe(u8, &beat),
+    };
+    try std.testing.expect(n.cn.mailbox.post(tio, .{ .frame = waiting }));
+    try n.cn.onTick();
+    try std.testing.expect(ms.state == .member and ms.conn_id != null);
+    try std.testing.expect(n.cn.mailbox.take(tio));
+    try n.cn.onTick();
+    try std.testing.expect(ms.state == .member and ms.conn_id != null);
+    const handled = n.cn.mailbox.pop().?;
+    test_alloc.free(handled.frame.body);
+    // Now there is really nothing from it.
+    try n.cn.onTick();
+    try std.testing.expect(ms.state == .lost and ms.conn_id == null);
+}
+
+test "a member catches up past records that do not fit on a page together" {
+    // Asked for from the head on, a page held that record and nothing else if
+    // the next one was too large to join it, and was taken for the end.
+    var template = try Leader.template();
+    defer template.cleanup();
+    var a: Leader = undefined;
+    try a.init(template.dir, tio);
+    defer a.deinit();
+    const payload: [200_000]u8 = @splat('p');
+    const sizes = [_]usize{ 10, 70_000, 40_000, 40_000, 10, 20_000, 60_000, 200_000, 10 };
+    for (sizes) |size| try a.append(payload[0..size]);
+    const peer: [16]u8 = @splat(7);
+    for ([_]enum { gap, compared, backfilled }{ .gap, .compared, .backfilled }) |how| {
+        // From an empty journal, from a small record, and from a large one.
+        for ([_]usize{ 0, 1, 2 }) |has| {
+            var b: Leader = undefined;
+            try b.init(template.dir, tio);
+            defer b.deinit();
+            const first = slot.Position{ .epoch = 1, .seq = 1 };
+            var records: std.ArrayListUnmanaged(u8) = .empty;
+            defer records.deinit(test_alloc);
+            for (0..has) |i| {
+                const position = slot.Position{ .epoch = 1, .seq = 1 + i };
+                const buf = try test_alloc.alloc(u8, 210_000);
+                defer test_alloc.free(buf);
+                const rec = (try a.node.store.read(a.jid, position, buf)).?;
+                const raw = buf[0..rec.next_offset];
+                try b.node.applyReplicated(b.jid, &rec.slot, &rec.entry.?, false, raw);
+            }
+            const head = b.cn.headFor(b.jid);
+            switch (how) {
+                .gap, .compared => {
+                    const from = if (has == 0) first else if (how == .gap) head.next() else head;
+                    try std.testing.expect(try b.cn.requestSync(Leader.member, b.jid, from));
+                    b.cn.asked_head = how == .compared and has != 0;
+                },
+                .backfilled => {
+                    try b.cn.members.put(test_alloc, peer, .{
+                        .address = try test_alloc.dupe(u8, "peer"),
+                        .public_key = @splat(0),
+                        .conn_id = Leader.member,
+                    });
+                    b.cn.follow = peer;
+                    b.cn.setSyncing(true);
+                    try b.cn.sync_cursors.put(test_alloc, b.jid, head);
+                    try b.cn.askBackfill(b.jid);
+                },
+            }
+            const asked = &b.wires[Leader.member].frames;
+            const answered = &a.wires[1].frames;
+            var rounds: usize = 0;
+            while (rounds < asked.items.len) : (rounds += 1) {
+                try std.testing.expect(rounds < 40);
+                var req = try message.decode(test_alloc, asked.items[rounds]);
+                defer req.deinit(test_alloc);
+                if (req != .sync_req) continue; // a heartbeat
+                const n = answered.items.len;
+                try a.cn.onSyncReq(1, req.sync_req);
+                b.cn.takeFrame(Leader.member, answered.items[n]);
+                if (how == .backfilled and !b.cn.sync_cursors.contains(b.jid)) break;
+            }
+            try std.testing.expectEqual(a.node.head(a.jid), b.node.head(b.jid));
+        }
+    }
 }
 
 /// What a member's directory holds when the power fails, for every sync it

@@ -2318,7 +2318,7 @@ fn splitWorld(seed: u64) !usize {
     var written = std.AutoHashMap(entry.Id, Written).init(test_alloc);
     defer written.deinit();
 
-    var text: [600]u8 = undefined;
+    var text: [90_000]u8 = undefined;
     @memset(&text, 's');
     var group: [5]u8 = @splat(0);
     for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
@@ -2342,7 +2342,9 @@ fn splitWorld(seed: u64) !usize {
                 else
                     0;
                 // No two writes are the same.
-                const len = @max(8, random.uintLessThan(usize, text.len));
+                // One in twenty fits on a page with few others, or with none.
+                const large = random.uintLessThan(u8, 20) == 0;
+                const len = random.intRangeAtMost(usize, 8, if (large) text.len else 600);
                 std.mem.writeInt(u64, text[0..8], written.count(), .little);
                 const seqs = &world.nodes.items[i].cn.my_seq;
                 const before = seqs.get(jid);

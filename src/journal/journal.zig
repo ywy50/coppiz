@@ -134,13 +134,16 @@ pub const Node = struct {
             .queue_replays = !options.replay_forward,
         });
         errdefer st.deinit();
-        const q_value = try queue.Queue.open(
-            allocator,
-            io,
-            data_dir,
-            options.unslotted_max_bytes,
-            options.fsync,
-        );
+        const bound = options.unslotted_max_bytes;
+        const fsync = options.fsync;
+        const q_value = queue.Queue.open(allocator, io, data_dir, bound, fsync) catch |err| blk: {
+            // A power loss before the sync that a group shares can leave a gap
+            // in it. A member that was always alone tells nobody of an entry
+            // before its slot is stored, so it owes none that is only here.
+            if (err != error.Corrupt or !try st.aloneEver(@splat(0))) return err;
+            try queue.cutAtGap(allocator, io, data_dir);
+            break :blk try queue.Queue.open(allocator, io, data_dir, bound, fsync);
+        };
         const q = try allocator.create(queue.Queue);
         q.* = q_value;
         errdefer {
@@ -2601,6 +2604,61 @@ test "a hole that a power loss left in an unsynced group is filled from the queu
     }
 }
 
+test "a gap that a power loss left in the queue ends a group there" {
+    var outage = try Outage.init(6, 700);
+    defer outage.deinit();
+    const record = 700 + queue.record_head_len;
+    for ([_]bool{ false, true }) |joined| for ([_]usize{ 0, 1, 4 }) |whole| {
+        try outage.put(&.{});
+        const dir = try outage.env.dataDir();
+        defer dir.close(tio);
+        // The group is synced in the queue before the segment sees any of it.
+        const seg = try dir.openFile(tio, outage.path["data/".len..outage.path_len], .{
+            .mode = .read_write,
+        });
+        defer seg.close(tio);
+        try seg.setLength(tio, outage.start);
+        const file = try dir.openFile(tio, "unslotted.queue", .{ .mode = .read_write });
+        defer file.close(tio);
+        const kept = try test_alloc.alloc(u8, @intCast(try file.length(tio)));
+        defer test_alloc.free(kept);
+        _ = try file.readPositionalAll(tio, kept, 0);
+        if (joined) {
+            try file.setLength(tio, queue.header_len);
+            const node = try openNode(&outage.env);
+            defer node.deinit();
+            try joinSomebody(node);
+        }
+        try file.writePositionalAll(tio, kept, 0);
+        const gap: [512]u8 = @splat(0);
+        try file.writePositionalAll(tio, &gap, queue.header_len + whole * record + 100);
+        if (joined) {
+            // Here the queue may be all that is left of an acknowledged entry.
+            try std.testing.expectError(error.Corrupt, openNode(&outage.env));
+            try std.testing.expectEqual(kept.len, try file.length(tio));
+            break;
+        }
+        const node = try openNode(&outage.env);
+        defer node.deinit();
+        const j = node.journalIdByName("main").?;
+        try std.testing.expectEqual(2 + whole, node.head(j).?.seq);
+        try std.testing.expectEqual(0, node.queue.queued_bytes);
+    };
+}
+
+fn joinSomebody(node: *Node) !void {
+    const pair = try crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
+    const payload = membership.JoinPayload{
+        .member_id = chain.deriveMemberId(pair.public_key.toBytes()),
+        .public_key = pair.public_key.toBytes(),
+        .address = "127.0.0.1:1",
+    };
+    var buf: [128]u8 = undefined;
+    const bytes = buf[0..membership.joinPayloadLen(payload)];
+    membership.encodeJoinPayload(payload, bytes);
+    try node.appendControl(.join, bytes, &node.control);
+}
+
 test "repairing a hole does not make the open miss the other journals" {
     var outage = try Outage.init(4, 700);
     defer outage.deinit();
@@ -2629,16 +2687,7 @@ test "a hole is not repaired in a journal that another member may hold" {
     {
         const node = try openNode(&outage.env);
         defer node.deinit();
-        const pair = try crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
-        const payload = membership.JoinPayload{
-            .member_id = chain.deriveMemberId(pair.public_key.toBytes()),
-            .public_key = pair.public_key.toBytes(),
-            .address = "127.0.0.1:1",
-        };
-        var buf: [128]u8 = undefined;
-        const bytes = buf[0..membership.joinPayloadLen(payload)];
-        membership.encodeJoinPayload(payload, bytes);
-        try node.appendControl(.join, bytes, &node.control);
+        try joinSomebody(node);
     }
     try outage.put(&holes);
     try std.testing.expectError(error.Corrupt, openNode(&outage.env));
@@ -3138,6 +3187,38 @@ test "slotFor restarts seq at 1 when the cluster epoch advances" {
     const sl = try node.slotFor(&js.fold, &dummy);
     try std.testing.expectEqual(@as(u64, 2), sl.epoch);
     try std.testing.expectEqual(@as(u64, 1), sl.seq);
+}
+
+test "a limit a journal got later takes back nothing that is slotted" {
+    // In a merge the leader slots what the other side took under its own
+    // settings. Followers and every later open have to take it as well.
+    for ([_]validate.Change{
+        .{ .key = schema.keyIndex("journal.allow_append").?, .value = .{ .boolean = false } },
+        .{ .key = schema.keyIndex("journal.max_entry_bytes").?, .value = .{ .u64 = 8 } },
+    }) |change| {
+        var env = TestEnv.init();
+        defer env.deinit();
+        try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+        var head: slot.Position = undefined;
+        {
+            const node = try openNode(&env);
+            defer node.deinit();
+            const jid = node.journalIdByName("main").?;
+            try node.changeSettings(jid, &.{change});
+            const fold = &node.journals.get(jid).?.fold;
+            const en = try node.signData(jid, "from the other side", 0, node.nextAuthorSeq(fold));
+            const sl = try node.slotFor(fold, &en);
+            // Anew, it is refused.
+            try std.testing.expect(chain.refusalName(
+                if (node.applyReplicated(jid, &sl, &en, false, null)) error.Taken else |err| err,
+            ) != null);
+            try node.applyReplicated(jid, &sl, &en, true, null);
+            head = sl.position();
+        }
+        const again = try openNode(&env);
+        defer again.deinit();
+        try std.testing.expectEqual(head, again.head(again.journalIdByName("main").?).?);
+    }
 }
 
 test "applyReplicated replays another member's whole store onto a fresh member" {

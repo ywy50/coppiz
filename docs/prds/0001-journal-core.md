@@ -489,7 +489,7 @@ creates them is the source of truth):
 | Crash while a member changes over to another chain | the next open finds `aside` and puts everything back, unless it has all come back already |
 | Data records of a term the control chain does not have | refused when they arrive. An open that finds some puts their entries into the queue and slots them again |
 | Hole in a segment with valid records behind it | refused as damage (`Corrupt`), unless every record from the hole on waits in the queue and no other member ever joined. Then it is what a power loss left of a group, and the queue fills it |
-| Payload larger than `journal.max_entry_bytes` | refused at `append` with `too_large` before anything is written |
+| Payload larger than `journal.max_entry_bytes` | refused at `append` with `too_large` before anything is written. A lower limit takes back nothing that is slotted, also not in a merge |
 | Unknown entry or segment `version` | refused with `UnsupportedVersion`; a directory that holds one does not open |
 | Author's `author_seq` has a gap | accepted (OQ 11, resolved); a number that was used before for another entry is refused `duplicate_conflict` |
 | The disk refuses a write or a sync, for example because it is full | `append` fails with the OS error, or `failed` over the wire, and nothing of the entry stays in the queue or the segment. A leader goes on. Entries that wait in the queue keep their order: none is slotted before the one the disk refused. A cluster member that cannot store a replicated slot stops |

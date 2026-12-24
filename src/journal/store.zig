@@ -895,6 +895,14 @@ pub const Store = struct {
         try jd.segments.items[jd.segments.items.len - 1].file.sync(self.io);
     }
 
+    /// Makes sure of what an earlier process wrote. If it was killed before its
+    /// last sync, the records are there, but a power loss could still take them.
+    pub fn syncHeads(self: *Store) !void {
+        if (self.fsync == .never) return;
+        var it = self.journals.keyIterator();
+        while (it.next()) |id| try self.syncHead(id.*);
+    }
+
     /// Hash the initial file bytes once. Later appends extend the hash from
     /// the bytes written, so capturing a prefix never rescans old records.
     pub fn trackPrefix(self: *Store, id: [16]u8) !void {
@@ -1733,7 +1741,7 @@ pub const Store = struct {
                     missing.clearRetainingCapacity();
                 }
             }
-            if (self.fsync == .batched) try self.syncHead(part.journal_id);
+            if (self.fsync != .never) try self.syncHead(part.journal_id);
         }
         try aside.drop(self);
         return true;
@@ -2144,6 +2152,11 @@ pub const Store = struct {
         // refused open leaves every copy on the disk. A file that cannot be
         // deleted refuses the open too: the next segment could reuse its name.
         if (winner_start > 0 or winner_end < names.items.len) {
+            // A killed process may have written them and not synced them yet.
+            if (self.fsync != .never) {
+                for (jd.segments.items) |seg| try seg.file.sync(self.io);
+                try syncDir(sub, self.io);
+            }
             var i = names.items.len;
             while (i > 0) {
                 i -= 1;
@@ -2244,13 +2257,16 @@ pub const Store = struct {
 
     /// The last record of a generation that all before it lead up to.
     fn reach(spans: []const Span) slot.Position {
-        var last = spans[0].last;
-        for (spans[1..], spans[0 .. spans.len - 1]) |*span, *before| {
+        var before = &spans[0];
+        for (spans[1..]) |*span| {
+            // v0.12.0 could leave a file without records between two others.
+            if (span.after == null and span.whole) continue;
             const after = span.after orelse break;
-            if (!before.whole or !std.mem.eql(u8, &after, &before.last_hash)) break;
-            last = span.last;
+            if (before.after == null or !before.whole) break;
+            if (!std.mem.eql(u8, &after, &before.last_hash)) break;
+            before = span;
         }
-        return last;
+        return before.last;
     }
 
     fn deleteIfThere(dir: std.Io.Dir, io: std.Io, name: []const u8) !void {
@@ -2473,7 +2489,7 @@ pub const Store = struct {
     /// Whether no other member ever joined, as far as the files say. False if
     /// one of them cannot be read to its end. `mending` has the hole; members
     /// are never recorded there, for only data waits in the queue.
-    fn aloneEver(self: *Store, mending: [16]u8) !bool {
+    pub fn aloneEver(self: *Store, mending: [16]u8) !bool {
         // A handle of its own: the open is still walking the store's.
         const data = try self.data_dir.openDir(self.io, ".", .{ .iterate = true });
         defer data.close(self.io);
@@ -3829,7 +3845,12 @@ test "open recovers a crashed compaction: the newer generation wins, stale files
         try file.writePositionalAll(tio, bytes, 0);
     }
 
-    const store = try env.openStore();
+    // Whoever wrote the newer files was killed, maybe before it synced them.
+    const store = try Store.open(test_alloc, TestIo.init(1 << 20), try env.dataDir(), .{});
+    var syncs: usize = 0;
+    for (TestIo.take()) |op| syncs += @intFromBool(op.kind == .sync);
+    // Each file, and their names.
+    try std.testing.expectEqual(store.journals.get(journal_id).?.segments.items.len + 1, syncs);
     defer store.deinit();
     var seen = std.ArrayListUnmanaged(u64).empty;
     defer seen.deinit(test_alloc);
@@ -3947,6 +3968,25 @@ test "a segment header naming another journal refuses the open once" {
     }
 
     try std.testing.expectError(error.JournalIdMismatch, env.openStore());
+}
+
+test "a segment without records between two others does not end a generation" {
+    const span = struct {
+        fn of(from: u8, to: u8, whole: bool) Store.Span {
+            return .{
+                .after = if (from == 0) slot.genesis_prev else @splat(from),
+                .last = .{ .epoch = 1, .seq = to },
+                .last_hash = @splat(to),
+                .whole = whole,
+            };
+        }
+    }.of;
+    const empty = Store.Span{ .whole = true };
+    const older = [_]Store.Span{ span(0, 4, true), empty, span(4, 9, true) };
+    // A rewrite that was cut off at record 6 is not the one to keep.
+    try std.testing.expect(!Store.supersedes(&.{span(0, 6, true)}, &older));
+    try std.testing.expect(Store.supersedes(&.{span(0, 9, true)}, &older));
+    try std.testing.expect(!Store.supersedes(&.{ empty, span(4, 9, true) }, &older));
 }
 
 test "open keeps the older generation when the newer one is still being written" {

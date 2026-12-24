@@ -211,6 +211,7 @@ resolved, twenty were fixed
 - [2026-12-24 - a data record of a term the control chain does not have breaks the journal for good](bugs/2026-12-24-data-of-an-unknown-term-breaks-the-journal.md) - fixed in v0.13.0
 - [2026-12-24 - after a restart a member gives the number of an erased entry to a new one](bugs/2026-12-24-erased-entrys-number-is-given-out-again.md) - fixed in v0.13.0
 - [2026-12-24 - the open writes a queued entry to the journal before it knows that the rules accept it](bugs/2026-12-24-open-stores-a-queued-entry-the-fold-refuses.md) - fixed in v0.13.0
+- [2026-12-24 - entries that a merge brings into a frozen journal make the directory unopenable](bugs/2026-12-24-merge-stores-what-the-next-open-refuses.md) - fixed in v0.13.0
 - [2026-12-24 - a stale mark that a merge slotted again counts only after a restart](bugs/2026-12-24-merged-stale-mark-counts-only-after-a-restart.md) - fixed in v0.13.0
 
 ### Investigations
