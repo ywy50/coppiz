@@ -3223,6 +3223,9 @@ pub const ClusterNode = struct {
             // forwarded the same newcomer. Nothing to slot, and slotting it
             // would refuse `AlreadyMember` and drop this member's connection.
             if (self.node.control.memberById(payload.member_id) != null) return;
+            // The fold knows the keys of members that have left, for what they
+            // wrote before. Admitting somebody is for the present ones.
+            if (self.node.control.memberById(en.author) == null) return error.UnknownAuthor;
             // Dropped, not closed: a refused admission is a policy verdict
             // about a third party, and tearing down a legitimate member's
             // replication connection over it would be the larger fault. The
@@ -4094,7 +4097,7 @@ pub const ClusterNode = struct {
         // The leader's signature over the slot is the only thing that pins a
         // slot-only record; the membership lives in the control fold even
         // when the record is a data journal's (chain.applyDataChecked).
-        const slot_leader = self.node.control.memberById(sl.leader) orelse
+        const slot_leader = self.node.control.memberEver(sl.leader) orelse
             return error.NotLeader;
         try chain.FoldState.verifySlotSignature(slot_leader, sl);
         try fold.checkChainContinuity(sl);
@@ -10311,6 +10314,49 @@ test "a member that stores for long neither falls silent nor takes others for si
     // Now there is really nothing from it.
     try n.cn.onTick();
     try std.testing.expect(ms.state == .lost and ms.conn_id == null);
+}
+
+test "a member that has left admits nobody" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    for ([_]bool{ false, true }) |left| {
+        var n: Leader = undefined;
+        try n.init(template.dir, tio);
+        defer n.deinit();
+        const Pair = crypto.sign.Ed25519.KeyPair;
+        const admitter = try Pair.generateDeterministic(@splat(8));
+        const newcomer = try Pair.generateDeterministic(@splat(9));
+        var bufs: [2][80]u8 = undefined;
+        var joins: [2][]const u8 = undefined;
+        for ([_]Pair{ admitter, newcomer }, &bufs, &joins) |pair, *buf, *join| {
+            const payload = membership.JoinPayload{
+                .member_id = chain.deriveMemberId(pair.public_key.toBytes()),
+                .public_key = pair.public_key.toBytes(),
+                .address = "",
+            };
+            membership.encodeJoinPayload(payload, buf[0..membership.joinPayloadLen(payload)]);
+            join.* = buf[0..membership.joinPayloadLen(payload)];
+        }
+        const control = &n.node.control;
+        try n.node.appendControl(.join, joins[0], control);
+        const id = chain.deriveMemberId(admitter.public_key.toBytes());
+        if (left) {
+            var leave: [16]u8 = undefined;
+            membership.encodeLeavePayload(.{ .member_id = id }, &leave);
+            try n.node.appendControl(.leave, &leave, control);
+        }
+        n.cn.options.allowlist = &.{newcomer.public_key.toBytes()};
+        var en = try n.cn.signedEntry(.join, control.journal_id, joins[1], 0);
+        en.author = id;
+        en.author_seq = 1;
+        en.signature = (try entry.sign(admitter, &en)).toBytes();
+        const frame = try ClusterNode.forwardFrame(test_alloc, &en);
+        defer test_alloc.free(frame);
+        n.cn.takeFrame(Leader.member, frame);
+        const there = control.memberById(chain.deriveMemberId(newcomer.public_key.toBytes()));
+        try std.testing.expectEqual(!left, there != null);
+        try std.testing.expectEqual(left, n.cn.simConnClosing(Leader.member));
+    }
 }
 
 test "whoever sent all I have is not behind me, whatever its last heartbeat said" {

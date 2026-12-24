@@ -240,6 +240,14 @@ fn applyLeaveChecked(
         defer fold.allocator.free(views);
         validate.validateState(&fold.settings, count, views) catch return error.InvalidSettings;
     }
+    // Its key is still needed: see `FoldState.former`. An id has only one.
+    for (fold.former.items) |gone| {
+        if (std.mem.eql(u8, &gone.id, &payload.member_id)) break;
+    } else {
+        var gone = fold.memberById(payload.member_id).?;
+        gone.address = "";
+        try fold.former.append(fold.allocator, gone);
+    }
     removeMember(fold, payload.member_id);
 }
 

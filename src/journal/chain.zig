@@ -254,6 +254,10 @@ pub const FoldState = struct {
     // cluster scope (control journal only):
     members: std.ArrayListUnmanaged(Member),
     epoch: ?EpochState,
+    /// Members that have left, without their addresses. What they wrote or
+    /// slotted before is still checked with their keys. Not part of `hash`: it
+    /// follows from the chain.
+    former: std.ArrayListUnmanaged(Member) = .empty,
     /// Every term this control chain has opened, in chain order. Derived
     /// from the chain (so every member that folded it agrees) and therefore
     /// not part of `hash`, exactly as `may_expire_delete` is not.
@@ -330,6 +334,7 @@ pub const FoldState = struct {
         self.entries.deinit();
         for (self.members.items) |member| self.allocator.free(member.address);
         self.members.deinit(self.allocator);
+        self.former.deinit(self.allocator);
         self.epoch_leaders.deinit(self.allocator);
         var journal_it = self.journals.valueIterator();
         while (journal_it.next()) |meta| self.allocator.free(meta.name);
@@ -365,6 +370,15 @@ pub const FoldState = struct {
 
     pub fn memberById(self: *const FoldState, id: [16]u8) ?Member {
         for (self.members.items) |member| {
+            if (std.mem.eql(u8, &member.id, &id)) return member;
+        }
+        return null;
+    }
+
+    /// A member, or one that has left.
+    pub fn memberEver(self: *const FoldState, id: [16]u8) ?Member {
+        if (self.memberById(id)) |member| return member;
+        for (self.former.items) |member| {
             if (std.mem.eql(u8, &member.id, &id)) return member;
         }
         return null;
@@ -677,8 +691,8 @@ pub const FoldState = struct {
             var n: usize = 0;
             for (records[at..@min(at + chunk, records.len)], at..) |*rec, i| {
                 const en = if (rec.entry) |*e| e else continue;
-                const leader = cluster.memberById(rec.slot.leader) orelse continue;
-                const author = cluster.memberById(en.author) orelse continue;
+                const leader = cluster.memberEver(rec.slot.leader) orelse continue;
+                const author = cluster.memberEver(en.author) orelse continue;
                 for ([_][32]u8{ leader.public_key, author.public_key }) |key| {
                     _ = crypto.sign.Ed25519.PublicKey.fromBytes(key) catch break;
                 } else {
@@ -831,9 +845,12 @@ pub const FoldState = struct {
         // re-slots it into the new term). The entry's author is still
         // checked against the member table, so nothing a non-member could
         // sign gets in.
-        const slot_leader = cluster.memberById(sl.leader) orelse return error.NotLeader;
+        const slot_leader = cluster.memberEver(sl.leader) orelse return error.NotLeader;
         if (!facts.verified) try verifySlotSignature(slot_leader, sl);
         if (!std.mem.eql(u8, &en.journal, &self.journal_id)) return error.WrongJournal;
+        // Only a member writes anything new. What was slotted while its author
+        // was one stays: this fold sees the members of today.
+        if (origin == .live and cluster.memberById(en.author) == null) return error.UnknownAuthor;
         if (!facts.verified) try checkEntrySignature(cluster, en);
         if (!std.mem.eql(u8, &sl.entry_hash, &facts.entry_hash)) return error.BadSignature;
         try self.checkAuthorSeq(en);
@@ -983,7 +1000,7 @@ pub const FoldState = struct {
     /// author lookup is against the cluster's member table even when `self`
     /// is a data journal (PRD 0003 *Identity*).
     pub fn checkEntrySignature(cluster: *const FoldState, en: *const entry.Entry) Refusal!void {
-        const member = cluster.memberById(en.author) orelse return error.UnknownAuthor;
+        const member = cluster.memberEver(en.author) orelse return error.UnknownAuthor;
         const pk = crypto.sign.Ed25519.PublicKey.fromBytes(member.public_key) catch
             return error.BadSignature;
         verifyEntry(pk, en) catch return error.BadSignature;

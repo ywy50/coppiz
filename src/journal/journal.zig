@@ -1173,7 +1173,7 @@ pub const Node = struct {
                 if (c.over) return;
                 const led = c.control.leaderOfEpoch(sl.epoch);
                 c.over = !std.meta.eql(led, @as(?[16]u8, sl.leader)) or
-                    (en != null and c.control.memberById(en.?.author) == null);
+                    (en != null and c.control.memberEver(en.?.author) == null);
                 if (!c.over) c.fit += 1;
             }
         }.cb);
@@ -3187,6 +3187,42 @@ test "slotFor restarts seq at 1 when the cluster epoch advances" {
     const sl = try node.slotFor(&js.fold, &dummy);
     try std.testing.expectEqual(@as(u64, 2), sl.epoch);
     try std.testing.expectEqual(@as(u64, 1), sl.seq);
+}
+
+test "what a member wrote and slotted is still there after it has left" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    const pair = try crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
+    const gone = chain.deriveMemberId(pair.public_key.toBytes());
+    var left: entry.Entry = undefined;
+    {
+        const node = try openNode(&env);
+        defer node.deinit();
+        try joinSomebody(node);
+        const jid = node.journalIdByName("main").?;
+        const fold = &node.journals.get(jid).?.fold;
+        for ([_]u64{ 1, 2 }) |seq| {
+            left = node.unsealedData(jid, "theirs", 0, seq);
+            left.author = gone;
+            left.payload_hash = entry.payloadHash(left.payload);
+            left.signature = (try entry.sign(pair, &left)).toBytes();
+            if (seq == 2) break;
+            const sl = try node.slotFor(fold, &left);
+            try node.applyReplicated(jid, &sl, &left, false, null);
+        }
+        var buf: [16]u8 = undefined;
+        membership.encodeLeavePayload(.{ .member_id = gone }, &buf);
+        try node.appendControl(.leave, &buf, &node.control);
+        // Nothing new from it.
+        const sl = try node.slotFor(fold, &left);
+        const taken = node.applyReplicated(jid, &sl, &left, false, null);
+        try std.testing.expectError(error.UnknownAuthor, taken);
+    }
+    const again = try openNode(&env);
+    defer again.deinit();
+    try std.testing.expectEqual(null, again.control.memberById(gone));
+    try std.testing.expectEqual(1, again.head(again.journalIdByName("main").?).?.seq);
 }
 
 test "a limit a journal got later takes back nothing that is slotted" {

@@ -66,6 +66,8 @@ left, a split can still lose or double entries:
   later or to share its number with the next entry. It is now gone from the queue.
 - A stale mark from the other side of a split counts on every member, not only on those
   that restarted.
+- After a member that had ever written an entry was evicted (`membership.evict_after_ms`),
+  no directory of the cluster opened again (`UnknownAuthor`). Locked directories open now.
 - If one side of a split had frozen a journal, what the other side had written to it made
   the directory unopenable (`JournalFrozen`) after the merge. With a lower
   `journal.max_entry_bytes` the split never ended. Both limits now apply to new entries
