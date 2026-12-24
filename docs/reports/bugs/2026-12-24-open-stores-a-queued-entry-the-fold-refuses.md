@@ -8,11 +8,11 @@
 - **Impact:** that open failed, and so did every later one. It takes a queued entry
   whose number is behind the author's newest one in the journal, or one that waited
   while the journal was frozen or `journal.max_entry_bytes` was lowered.
-- **Resolution:** fixed, unreleased (`dc73a1d`, `5590dd9`). Present in v0.12.0.
+- **Resolution:** fixed in v0.13.0 (`dc73a1d`, `5590dd9`). Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Found in a review of the change to how a split is
+Fixed in v0.13.0 - 2026-12-24. Found in a review of the change to how a split is
 settled, and confirmed by reading v0.12.0.
 
 ## Symptom and impact

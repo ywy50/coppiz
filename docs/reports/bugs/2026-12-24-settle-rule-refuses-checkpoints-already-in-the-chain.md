@@ -8,11 +8,11 @@
 - **Impact:** a member could not open its directory any more, or could not catch up:
   `MergeSettling`. It takes a merge, a journal with checkpoints, and clocks that
   differ between members.
-- **Resolution:** fixed, unreleased (`277f93c`). Present in v0.12.0.
+- **Resolution:** fixed in v0.13.0 (`277f93c`). Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Found by the simulator, and confirmed by reading
+Fixed in v0.13.0 - 2026-12-24. Found by the simulator, and confirmed by reading
 v0.12.0. Not reproduced with real processes.
 
 ## Symptom and impact

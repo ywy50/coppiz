@@ -73,7 +73,7 @@ follows. A third member may be further ahead on a chain that gives way too.
     entries, clocks up to 8 seconds apart, members that join during the split, and slow
     lines;
   - 1,000 real clusters of three on a busy machine.
-- **Every member has to run this version.** A v0.12.0 member still drops first. In a
+- **Every member has to run v0.13.0 or newer.** A v0.12.0 member still drops first. In a
   split of a mixed cluster entries can be lost or doubled: 4 of 30 mixed clusters
   came out right.
 - **The data directory has a new file that must never be deleted by hand.** A
@@ -86,7 +86,7 @@ follows. A third member may be further ahead on a chain that gives way too.
 - A merge costs disk space for the part that was cut, twice for a moment.
 - An entry's position can change at every merge. Its id never does.
 - Settings and checkpoints of the chain that gives way still have no effect after a
-  merge. Stale marks do since this version, on every member: their author was told
+  merge. Stale marks do since v0.13.0, on every member: their author was told
   that the entry is marked.
 - Clusters of more than five members were not tested.
 

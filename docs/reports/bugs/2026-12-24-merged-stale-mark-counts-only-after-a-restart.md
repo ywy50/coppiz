@@ -8,12 +8,12 @@
 - **Impact:** different reads, and with `stale.cleanup = delete` a checkpoint removed
   different entries on different members. Where the target had been erased, a member
   refused its own journal.
-- **Resolution:** fixed, unreleased (`cba6246`): the mark counts on every member.
+- **Resolution:** fixed in v0.13.0 (`cba6246`): the mark counts on every member.
   Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Found by the simulator, and confirmed by reading
+Fixed in v0.13.0 - 2026-12-24. Found by the simulator, and confirmed by reading
 v0.12.0. Not reproduced with real processes.
 
 ## Symptom and impact

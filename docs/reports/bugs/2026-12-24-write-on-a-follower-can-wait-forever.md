@@ -7,11 +7,11 @@
   is answered, but not when the leader dials it.
 - **Impact:** the caller gets no answer, not even an error. The entry is safe in
   the queue and is sent at the next occasion, for example a restart.
-- **Resolution:** fixed, unreleased (`27756f0`). Present in v0.12.0.
+- **Resolution:** fixed in v0.13.0 (`27756f0`). Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Found by reading. Not reproduced on its own.
+Fixed in v0.13.0 - 2026-12-24. Found by reading. Not reproduced on its own.
 
 ## Symptom and impact
 

@@ -39,7 +39,7 @@ Both halves have a test. No test joins a new member to a compacted journal from
 end to end. A merge of two branches that both hold checkpoints (OQ 44) has no
 scenario in the simulator yet either.
 
-Two defects of v0.12.0 are fixed and unreleased:
+Two defects of v0.12.0 are fixed in v0.13.0:
 [a mark whose target was erased](../reports/bugs/2026-12-24-erased-stale-target-blocks-every-open.md)
 and
 [a mark on a control entry](../reports/bugs/2026-12-24-marking-a-control-entry-stale-bricks-the-journal.md)

@@ -8,12 +8,12 @@
 - **Impact:** a record that pairs a signed slot with another entry signed by
   the same author opens and reads as if it were the original. The chain then
   does not prove the content, only the order.
-- **Resolution:** fixed, unreleased (`a21be99`): such a record is refused with
+- **Resolution:** fixed in v0.13.0 (`a21be99`): such a record is refused with
   `BadSignature`. Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Confirmed on the published v0.12.0 executable.
+Fixed in v0.13.0 - 2026-12-24. Confirmed on the published v0.12.0 executable.
 
 ## Symptom and impact
 

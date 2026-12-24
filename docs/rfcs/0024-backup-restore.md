@@ -50,7 +50,7 @@ from the disk ([README](../../README.md#checking-a-live-writers-history)). That 
 a single member the consistency point option A lacks. How a restore is checked
 and put in place is still open.
 
-A copy has to be the whole directory. Since the next version it can hold `aside`, the
+A copy has to be the whole directory. Since v0.13.0 it can hold `aside`, the
 part of a chain that a member is about to replace, and that file can be the only copy of
 acknowledged entries on this member. A copy of a running directory can catch the journals
 before and `aside` after such a change, so in a cluster the member has to be stopped first.

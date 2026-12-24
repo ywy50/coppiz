@@ -5,6 +5,8 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
 Journals, wire format, commands, flags and output are compatible with v0.12.0 in
 both directions. An open now refuses in two cases that v0.12.0 let pass: an entry
 its slot does not name, and leftover segment files it cannot delete.
@@ -42,7 +44,7 @@ left, a split can still lose or double entries:
   it has come back.
 - A write to a follower that had no connection to the leader could wait for ever.
 - A forwarded write that was dropped during a change of leadership could never be slotted
-  once a later one had been.
+  once a later one had been. The same could happen to the first write of a new member.
 - A member whose clock was behind stopped instead of taking over as leader.
 - After a merge, a member could refuse checkpoints in its own journal with
   `MergeSettling`.

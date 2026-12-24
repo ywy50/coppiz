@@ -7,11 +7,11 @@
   open took it for complete and deleted the old files, which held the rest.
 - **Impact:** permanent loss of every record after the cut, without an error:
   the journal opened and was simply shorter.
-- **Resolution:** fixed, unreleased (`915d40d`). Present in v0.12.0.
+- **Resolution:** fixed in v0.13.0 (`915d40d`). Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Confirmed on the published v0.12.0 executable
+Fixed in v0.13.0 - 2026-12-24. Confirmed on the published v0.12.0 executable
 with a file cut by hand.
 
 ## Symptom and impact

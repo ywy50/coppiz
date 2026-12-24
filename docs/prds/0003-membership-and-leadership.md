@@ -58,7 +58,7 @@ it (`cluster.ClusterNode.localAppend`, PRD 0005 step 1). The simulator driving t
 connectivity, liveness and elapsed time so a scenario is deterministic. Remaining: the
 open questions the matrix names.
 
-**Splits are settled in a new way** since 2026-12-24 (unreleased,
+**Splits are settled in a new way** since v0.13.0 (2026-12-24,
 [ADR 0018](../adrs/0018-settle-a-split-without-dropping-anything-first.md)). v0.12.0
 [lost acknowledged writes](../reports/bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md)
 when a killed leader came back, and
@@ -67,7 +67,7 @@ Both are fixed. The rules are in *Partition and merge* below. A cluster with a v
 member can still lose or double entries in a split, so every member has to be upgraded
 while the cluster is whole.
 
-How the loop handles load, since 2026-12-24 (unreleased):
+How the loop handles load, since v0.13.0 (2026-12-24):
 
 - **Waiting writes form a group.** Up to 64 writes to one journal that already wait
   are signed together, enter the queue with one replaced file, and have their

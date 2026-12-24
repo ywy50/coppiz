@@ -64,7 +64,7 @@ cache](../reports/bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md), so a
 power loss there may lose acknowledged entries. This was found by reading and not
 tested.
 
-Fixed and unreleased since v0.12.0: three ways to lose or lock a journal through
+Fixed in v0.13.0: three ways to lose or lock a journal through
 [an interrupted](../reports/bugs/2026-12-24-crash-during-compaction-deletes-the-complete-journal.md),
 [cut](../reports/bugs/2026-12-24-rewrite-cut-behind-a-record-taken-for-complete.md) or
 [failed](../reports/bugs/2026-12-24-leftovers-of-a-failed-rewrite-read-as-records.md)

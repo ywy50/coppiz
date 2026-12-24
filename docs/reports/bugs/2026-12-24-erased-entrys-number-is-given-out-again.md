@@ -8,11 +8,11 @@
   out twice. The same happened with a `join` it had forwarded and not seen slotted yet.
 - **Impact:** the new entry is never slotted, or other members take it for the old one.
   It takes a follower whose newest entry was erased, and a restart.
-- **Resolution:** fixed, unreleased (`dc73a1d`, `492c2fc`, `8af024a`). Present in v0.12.0.
+- **Resolution:** fixed in v0.13.0 (`dc73a1d`, `492c2fc`, `8af024a`). Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Found by the simulator, and confirmed by reading
+Fixed in v0.13.0 - 2026-12-24. Found by the simulator, and confirmed by reading
 v0.12.0. Not reproduced with real processes.
 
 ## Symptom and impact

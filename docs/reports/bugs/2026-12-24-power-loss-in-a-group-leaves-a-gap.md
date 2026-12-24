@@ -8,13 +8,13 @@
   open refuses that as damage (`Corrupt`).
 - **Impact:** the journal does not open, although nothing is lost: the synced
   queue still holds every entry of the group.
-- **Resolution:** fixed, unreleased (`b2a0adf`, `7dd655c`), for a directory no
+- **Resolution:** fixed in v0.13.0 (`b2a0adf`, `7dd655c`), for a directory no
   other member ever joined: the open cuts at the hole and takes the rest from the
   queue. Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. The refusal is confirmed on the published v0.12.0
+Fixed in v0.13.0 - 2026-12-24. The refusal is confirmed on the published v0.12.0
 executable with a hole made by hand. That a real power loss leaves such a hole
 is inferred from how file systems order writes; none was observed.
 

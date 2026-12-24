@@ -177,7 +177,7 @@ resolved, twenty were fixed
 - [2026-08-31 - a journal's fold leaks when the open is refused while building it](bugs/2026-08-31-journal-state-fold-leaks-before-the-put.md)
 - [2026-08-31 - a segment name leaks when the name list's growth fails](bugs/2026-08-31-segment-name-dupe-leaks-on-append.md)
 - [2026-08-31 - the generation recovery re-slices its name list, so `deinit` frees an interior pointer](bugs/2026-08-31-generation-recovery-frees-an-interior-pointer.md)
-- [2026-08-31 - the queue's `remove` renames the temp file before its bytes are durable, and leaks its handle](bugs/2026-08-31-queue-remove-publishes-before-durability.md) - **sync fixed, unreleased; handle leak open**
+- [2026-08-31 - the queue's `remove` renames the temp file before its bytes are durable, and leaks its handle](bugs/2026-08-31-queue-remove-publishes-before-durability.md) - **sync fixed in v0.13.0; handle leak open**
 - [2026-08-31 - a `join` entry's address length is added in its own u16, so a large value panics every member](bugs/2026-08-31-join-payload-len-overflow.md)
 - [2026-08-31 - a joiner heartbeats at the schema default, so a cluster with a short suspect window disconnects every member it admits](bugs/2026-08-31-heartbeat-schedule-stale-interval.md)
 - [2026-08-31 - a re-slotted `join` for a member the survivor already holds refuses `AlreadyMember`, and the heal can never complete](bugs/2026-08-31-reslotted-join-already-member.md)
@@ -193,25 +193,25 @@ resolved, twenty were fixed
 - [2026-08-31 - a `Hub` listener is destroyed under an in-flight accept: `zig build test` segfaults in `acceptFn` about 1% of runs](bugs/2026-08-31-hub-listener-freed-under-accept.md)
 - [2026-12-16 - blocking cluster tasks can run on the event loop](bugs/2026-12-16-blocking-cluster-tasks-can-run-on-the-event-loop.md) - resolved
 - [2026-12-16 - redirected CLI output overwrites earlier writes](bugs/2026-12-16-redirected-cli-output-overwrites-earlier-writes.md) - resolved
-- [2026-12-24 - a crash while a compaction deletes the old files makes the next open delete the complete journal](bugs/2026-12-24-crash-during-compaction-deletes-the-complete-journal.md) - fixed, unreleased
-- [2026-12-24 - a rewrite cut off exactly behind a record is taken for complete, and the end of the journal is deleted](bugs/2026-12-24-rewrite-cut-behind-a-record-taken-for-complete.md) - fixed, unreleased
-- [2026-12-24 - files left by a failed rewrite are read as a second copy of their records](bugs/2026-12-24-leftovers-of-a-failed-rewrite-read-as-records.md) - fixed, unreleased
-- [2026-12-24 - with `ttl.retain = none`, removing a stale entry makes every later command fail with `UnknownTarget`](bugs/2026-12-24-erased-stale-target-blocks-every-open.md) - fixed, unreleased
-- [2026-12-24 - marking a settings entry, a mark or a checkpoint stale makes the journal unopenable after the next checkpoint](bugs/2026-12-24-marking-a-control-entry-stale-bricks-the-journal.md) - fixed, unreleased
+- [2026-12-24 - a crash while a compaction deletes the old files makes the next open delete the complete journal](bugs/2026-12-24-crash-during-compaction-deletes-the-complete-journal.md) - fixed in v0.13.0
+- [2026-12-24 - a rewrite cut off exactly behind a record is taken for complete, and the end of the journal is deleted](bugs/2026-12-24-rewrite-cut-behind-a-record-taken-for-complete.md) - fixed in v0.13.0
+- [2026-12-24 - files left by a failed rewrite are read as a second copy of their records](bugs/2026-12-24-leftovers-of-a-failed-rewrite-read-as-records.md) - fixed in v0.13.0
+- [2026-12-24 - with `ttl.retain = none`, removing a stale entry makes every later command fail with `UnknownTarget`](bugs/2026-12-24-erased-stale-target-blocks-every-open.md) - fixed in v0.13.0
+- [2026-12-24 - marking a settings entry, a mark or a checkpoint stale makes the journal unopenable after the next checkpoint](bugs/2026-12-24-marking-a-control-entry-stale-bricks-the-journal.md) - fixed in v0.13.0
 - [2026-12-24 - started without standard descriptors, `read` prints the journal into its own lock file](bugs/2026-12-24-closed-descriptors-print-into-the-cli-lock.md) - **open**
 - [2026-12-24 - `checkpoint.pending_bytes` counts entries that earlier checkpoints already removed](bugs/2026-12-24-pending-bytes-counts-removed-entries.md) - **open**
-- [2026-12-24 - a power loss while a group is written can leave a gap that refuses the open](bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md) - fixed, unreleased
-- [2026-12-24 - an ordinary open accepts an entry that is not the one its slot was signed for](bugs/2026-12-24-open-accepts-an-entry-its-slot-does-not-name.md) - fixed, unreleased
+- [2026-12-24 - a power loss while a group is written can leave a gap that refuses the open](bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md) - fixed in v0.13.0
+- [2026-12-24 - an ordinary open accepts an entry that is not the one its slot was signed for](bugs/2026-12-24-open-accepts-an-entry-its-slot-does-not-name.md) - fixed in v0.13.0
 - [2026-12-24 - on macOS a sync does not reach past the drive's cache](bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md) - **open**
-- [2026-12-24 - when a killed leader returns, members lose writes they had acknowledged and stay behind](bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md) - fixed, unreleased
-- [2026-12-24 - a write sent to a follower without a connection to the leader can wait for ever](bugs/2026-12-24-write-on-a-follower-can-wait-forever.md) - fixed, unreleased
-- [2026-12-24 - a member whose clock is behind stops instead of taking over as leader](bugs/2026-12-24-slow-clock-stops-the-member-that-takes-over.md) - fixed, unreleased
-- [2026-12-24 - `merge.settle_ms` refuses checkpoints that are already in the chain](bugs/2026-12-24-settle-rule-refuses-checkpoints-already-in-the-chain.md) - fixed, unreleased
-- [2026-12-24 - a forwarded write that is dropped can never be slotted once a later one got through](bugs/2026-12-24-dropped-forward-strands-the-write-before-it.md) - fixed, unreleased
-- [2026-12-24 - a data record of a term the control chain does not have breaks the journal for good](bugs/2026-12-24-data-of-an-unknown-term-breaks-the-journal.md) - fixed, unreleased
-- [2026-12-24 - after a restart a member gives the number of an erased entry to a new one](bugs/2026-12-24-erased-entrys-number-is-given-out-again.md) - fixed, unreleased
-- [2026-12-24 - the open writes a queued entry to the journal before it knows that the rules accept it](bugs/2026-12-24-open-stores-a-queued-entry-the-fold-refuses.md) - fixed, unreleased
-- [2026-12-24 - a stale mark that a merge slotted again counts only after a restart](bugs/2026-12-24-merged-stale-mark-counts-only-after-a-restart.md) - fixed, unreleased
+- [2026-12-24 - when a killed leader returns, members lose writes they had acknowledged and stay behind](bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md) - fixed in v0.13.0
+- [2026-12-24 - a write sent to a follower without a connection to the leader can wait for ever](bugs/2026-12-24-write-on-a-follower-can-wait-forever.md) - fixed in v0.13.0
+- [2026-12-24 - a member whose clock is behind stops instead of taking over as leader](bugs/2026-12-24-slow-clock-stops-the-member-that-takes-over.md) - fixed in v0.13.0
+- [2026-12-24 - `merge.settle_ms` refuses checkpoints that are already in the chain](bugs/2026-12-24-settle-rule-refuses-checkpoints-already-in-the-chain.md) - fixed in v0.13.0
+- [2026-12-24 - a forwarded write that is dropped can never be slotted once a later one got through](bugs/2026-12-24-dropped-forward-strands-the-write-before-it.md) - fixed in v0.13.0
+- [2026-12-24 - a data record of a term the control chain does not have breaks the journal for good](bugs/2026-12-24-data-of-an-unknown-term-breaks-the-journal.md) - fixed in v0.13.0
+- [2026-12-24 - after a restart a member gives the number of an erased entry to a new one](bugs/2026-12-24-erased-entrys-number-is-given-out-again.md) - fixed in v0.13.0
+- [2026-12-24 - the open writes a queued entry to the journal before it knows that the rules accept it](bugs/2026-12-24-open-stores-a-queued-entry-the-fold-refuses.md) - fixed in v0.13.0
+- [2026-12-24 - a stale mark that a merge slotted again counts only after a restart](bugs/2026-12-24-merged-stale-mark-counts-only-after-a-restart.md) - fixed in v0.13.0
 
 ### Investigations
 

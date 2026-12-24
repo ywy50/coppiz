@@ -10,11 +10,11 @@
   the same entry at its head, in another slot.
 - **Impact:** a write that its author holds in its queue is never slotted, and the
   caller waits. It takes a change of leadership while a member sends several writes.
-- **Resolution:** fixed, unreleased (`277f93c`, `f953cef`, `8af024a`). Present in v0.12.0.
+- **Resolution:** fixed in v0.13.0 (`277f93c`, `f953cef`, `8af024a`). Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Found by the simulator, and confirmed by reading
+Fixed in v0.13.0 - 2026-12-24. Found by the simulator, and confirmed by reading
 v0.12.0. Not reproduced with real processes.
 
 ## Symptom and impact

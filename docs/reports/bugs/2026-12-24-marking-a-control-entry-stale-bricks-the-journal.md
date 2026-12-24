@@ -9,12 +9,12 @@
 - **Impact:** every command failed, with the default `ttl.retain = header` too:
   `BadControlPayload` for a mark, `InvalidSettings` for a setting, and
   `UnknownTarget` for both under `ttl.retain = none`.
-- **Resolution:** fixed, unreleased (`ab943e3`): a checkpoint removes data
+- **Resolution:** fixed in v0.13.0 (`ab943e3`): a checkpoint removes data
   entries only. A journal that is already damaged this way is not repaired.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Confirmed on v0.12.0.
+Fixed in v0.13.0 - 2026-12-24. Confirmed on v0.12.0.
 
 ## Symptom and impact
 

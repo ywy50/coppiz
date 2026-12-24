@@ -7,12 +7,12 @@
   the file, and the next append was written behind it with the wrong predecessor.
 - **Impact:** the journal does not open any more: `BadPrevHash`. It takes a crash or a
   damaged control chain at the wrong moment, then one write.
-- **Resolution:** fixed, unreleased (`dc73a1d`, `492c2fc`). Present in v0.12.0. The
+- **Resolution:** fixed in v0.13.0 (`dc73a1d`, `492c2fc`). Present in v0.12.0. The
   open also repairs a directory with such records if nothing was written behind them.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Found by the simulator, and confirmed by reading
+Fixed in v0.13.0 - 2026-12-24. Found by the simulator, and confirmed by reading
 v0.12.0.
 
 ## Symptom and impact
@@ -24,12 +24,12 @@ are on the disk. Then, after the next append, every command ends in `BadPrevHash
 
 Damage or cut the last record of the control chain of a member whose last control
 record is an `epoch` entry, on a journal with entries of that term. The comparison of
-v0.12.0 with this version does that at 15 places in one file:
+v0.12.0 with v0.13.0 does that at 15 places in one file:
 
 | | Entries `read` shows |
 |---|---|
 | v0.12.0 | the 4 of the first term |
-| this version | all 8, the last 4 under new positions |
+| v0.13.0 | all 8, the last 4 under new positions |
 
 ## Root cause
 

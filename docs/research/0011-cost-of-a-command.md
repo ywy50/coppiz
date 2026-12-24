@@ -1,4 +1,4 @@
-# Research - What a command costs: v0.12.0 against the next version
+# Research - What a command costs: v0.12.0 against v0.13.0
 
 ## Status
 
@@ -113,7 +113,7 @@ million of those are the first verification. This was counted by hand with
 Both executables were built for this processor and took turns, seven runs each. The best
 run is the one that was disturbed least. The medians give the same picture.
 
-| Command | v0.12.0 | Now | Faster |
+| Command | v0.12.0 | v0.13.0 | Faster |
 |---|---:|---:|---:|
 | `read`, 50,000 entries of 256 B | 1,231.9 ms | 31.5 ms | 39x |
 | `head`, 10,000 entries | 229.8 ms | 6.5 ms | 35x |

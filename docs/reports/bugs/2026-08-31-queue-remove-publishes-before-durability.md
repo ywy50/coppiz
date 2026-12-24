@@ -16,12 +16,12 @@
   defect leaks one descriptor per failed `remove`, and `applyReplicated`
   calls `remove` as `catch {}` on the replicated hot path, so the leak is
   silent.
-- **Resolution:** the missing sync is fixed and unreleased (`92b88e7`). The
+- **Resolution:** the missing sync is fixed in v0.13.0 (`92b88e7`). The
   leaked handle on an error path is still open.
 
 ## Status
 
-Partly fixed, unreleased, 2026-12-24: the rewritten file is synced before it
+Partly fixed in v0.13.0, 2026-12-24: the rewritten file is synced before it
 takes the queue's name (`92b88e7`,
 [ADR 0015](../../adrs/0015-sync-the-rewritten-queue-before-it-takes-the-name.md)).
 The handle leak is open. Found 2026-08-31 by reading, while working on the

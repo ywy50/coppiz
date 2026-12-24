@@ -10,11 +10,11 @@
   usually refused to open afterwards (`BadPrevHash`). Only journals that
   compact are affected: a TTL with `ttl.action = delete`, or
   `stale.cleanup = delete`.
-- **Resolution:** fixed, unreleased (`915d40d`). Present in v0.12.0.
+- **Resolution:** fixed in v0.13.0 (`915d40d`). Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Confirmed on the published v0.12.0 executable.
+Fixed in v0.13.0 - 2026-12-24. Confirmed on the published v0.12.0 executable.
 
 ## Symptom and impact
 

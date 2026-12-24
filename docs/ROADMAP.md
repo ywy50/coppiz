@@ -86,7 +86,7 @@ to land. Update it when a PRD changes status.
   - G5 (a thread-count test) and G6 (the clanker branch's gated single-call
     proof) are follow-up.
 
-- **Faster checks and safer recovery** (2026-12-24, unreleased) - the design is
+- **Faster checks and safer recovery** (v0.13.0, 2026-12-24) - the design is
   in ADRs [0011](adrs/0011-check-and-sign-ed25519-with-our-own-code-judged-by-std.md) to
   [0018](adrs/0018-settle-a-split-without-dropping-anything-first.md), the counts in
   [research 0011](research/0011-cost-of-a-command.md):

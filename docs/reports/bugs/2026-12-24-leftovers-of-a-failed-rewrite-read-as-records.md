@@ -7,11 +7,11 @@
   new ones in the directory. A later open read them as part of the journal.
 - **Impact:** the journal refused every command with `BadPrevHash`, also for
   records acknowledged after the failure. The records were still on the disk.
-- **Resolution:** fixed, unreleased (`915d40d`). Present in v0.12.0.
+- **Resolution:** fixed in v0.13.0 (`915d40d`). Present in v0.12.0.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Confirmed with the v0.12.0 library.
+Fixed in v0.13.0 - 2026-12-24. Confirmed with the v0.12.0 library.
 
 ## Symptom and impact
 

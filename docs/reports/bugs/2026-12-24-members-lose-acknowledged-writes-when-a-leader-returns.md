@@ -9,12 +9,12 @@
 - **Impact:** wrong reads on those members that stay wrong. In about a third of
   the runs only the returned leader still held the writes, so there was one copy
   left. In one of 14 runs on v0.12.0 an acknowledged write was on no member at all.
-- **Resolution:** fixed, unreleased (`27756f0`, `277f93c`, `dc73a1d`, `492c2fc`).
+- **Resolution:** fixed in v0.13.0 (`27756f0`, `277f93c`, `dc73a1d`, `492c2fc`).
   Present in v0.12.0. All members have to run the new version.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Reproduced on the published v0.12.0 executable in
+Fixed in v0.13.0 - 2026-12-24. Reproduced on the published v0.12.0 executable in
 most runs, and on a development build from before the fix.
 
 ## Symptom and impact

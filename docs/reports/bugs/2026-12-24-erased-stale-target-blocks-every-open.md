@@ -8,12 +8,12 @@
   refused the mark.
 - **Impact:** `read`, `head`, `append`, `status`, `doctor` and `serve` all ended
   in `UnknownTarget`. The data was intact but out of reach.
-- **Resolution:** fixed, unreleased (`ab943e3`). A directory that v0.12.0 left
+- **Resolution:** fixed in v0.13.0 (`ab943e3`). A directory that v0.12.0 left
   in this state opens again with the fix.
 
 ## Status
 
-Fixed, unreleased - 2026-12-24. Confirmed on v0.12.0.
+Fixed in v0.13.0 - 2026-12-24. Confirmed on v0.12.0.
 
 ## Symptom and impact
 

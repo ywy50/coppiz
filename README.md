@@ -341,7 +341,7 @@ at the captured end.
 **What a command costs.** Counted against the v0.12.0 download on a processor
 with AVX-512 IFMA, and with all special instructions switched off:
 
-| Command | v0.12.0 | Now | Without special instructions |
+| Command | v0.12.0 | v0.13.0 | Without special instructions |
 |---|---|---|---|
 | `head`, journal of 10,000 x 256 B | 28,023 M instructions | 242 M | 3,061 M |
 | `read`, 50,000 x 256 B | 140,395 M, 43 MiB | 1,251 M, 7 MiB | 15,268 M, 7 MiB |
@@ -349,7 +349,7 @@ with AVX-512 IFMA, and with all special instructions switched off:
 
 In time, best of seven runs, both versions built for this processor:
 
-| Command | v0.12.0 | Now |
+| Command | v0.12.0 | v0.13.0 |
 |---|---|---|
 | `head`, journal of 10,000 x 256 B | 230 ms | 6.5 ms |
 | `read`, 50,000 x 256 B | 1,232 ms | 32 ms |
@@ -441,7 +441,7 @@ you rely on it:
 - **v0.12.0 and earlier can lose or double acknowledged writes in a cluster** that was
   split or had a failover
   ([report](docs/reports/bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md)).
-  This version fixes it, and only if every member runs it.
+  v0.13.0 fixes it, and only if every member runs it.
   [Upgrade while the cluster is whole](docs/runbooks/members-disagree-after-a-split.md#upgrading-a-cluster-that-runs-v0120).
 - On macOS a sync may stop at the drive's cache, so a power loss there may lose
   acknowledged entries
