@@ -1106,6 +1106,7 @@ pub const ClusterNode = struct {
                 erased.get(entry.entryHash(&en)) == true or
                 try self.passedOver(&en))
             {
+                try self.keepErasedSeq(en.journal);
                 // The slot landed while this member was backfilling or
                 // merging, so `onSlot` never ran for it: whoever is waiting
                 // on this entry is resolved here, before the queue drops it
@@ -1153,6 +1154,15 @@ pub const ClusterNode = struct {
             try slotted.append(self.allocator, en.scopedId());
         }
         self.node.queue.exchange(slotted.items, &.{}) catch {};
+    }
+
+    /// Before the last trace of an entry of mine goes: its number stays taken if
+    /// my chain does not show it, because the entry was erased elsewhere.
+    fn keepErasedSeq(self: *ClusterNode, journal_id: [16]u8) !void {
+        const fold = self.foldFor(journal_id) orelse return;
+        const last = self.nextAuthorSeq(journal_id) - 1;
+        const shown = if (fold.authors.get(self.node.member_id)) |a| a.last_seq else 0;
+        if (last > shown) try self.node.store.keepLastSeq(journal_id, last);
     }
 
     /// Whether a queued entry is one that was slotted on another branch, and
@@ -1901,6 +1911,8 @@ pub const ClusterNode = struct {
             cs.compare = 0;
         };
         if (self.aside) {
+            var ids = self.node.journals.keyIterator();
+            while (ids.next()) |jid| try self.keepErasedSeq(jid.*);
             // It said it holds all of mine, but may have changed chains since.
             if (!try self.node.store.dropAside(self, struct {
                 fn cb(s: *ClusterNode, sl: *const slot.Slot, en: *const entry.Entry) !bool {
@@ -2524,8 +2536,9 @@ pub const ClusterNode = struct {
             return;
         }
         // No leader reachable: refuse the admission rather than acking a join
-        // nobody will slot. The joiner's seed retry brings it back.
-        if (self.leaderConnId() == null) return error.NoLeader;
+        // nobody will slot. The joiner's seed retry brings it back. Nor before the
+        // leader has all I wrote earlier: it takes my entries in their order only.
+        if (self.forwardConn() == null) return error.NoLeader;
         const en = try self.signedEntry(.join, self.node.control.journal_id, payload, 0);
         try self.noteBuilt(self.node.control.journal_id, en.author_seq);
         // It is in no queue. Started again before it sees the slot, this member
@@ -3849,7 +3862,7 @@ pub const ClusterNode = struct {
             // redelivery.
             const my_head = self.headFor(p.journal_id);
             if (slot.Position.order(rec.slot.position(), my_head) != .gt) {
-                if (!self.entryKnown(p.journal_id, e.id())) {
+                if (!try self.slotKnown(p.journal_id, &rec.slot)) {
                     try self.onDivergence(conn_id, rec.slot.leader, false);
                     return;
                 }
@@ -3976,7 +3989,8 @@ pub const ClusterNode = struct {
     ) !bool {
         self.commit();
         const fold = self.foldFor(journal_id) orelse return error.UnknownJournal;
-        if (slot.Position.order(sl.position(), self.headFor(journal_id)) != .gt) return true;
+        if (slot.Position.order(sl.position(), self.headFor(journal_id)) != .gt)
+            return self.slotKnown(journal_id, sl);
         if (!std.mem.eql(u8, &sl.prev_slot_hash, &self.headHashFor(journal_id))) return false;
         // The leader's signature over the slot is the only thing that pins a
         // slot-only record; the membership lives in the control fold even
@@ -3994,6 +4008,16 @@ pub const ClusterNode = struct {
     fn entryKnown(self: *ClusterNode, journal_id: [16]u8, id: entry.Id) bool {
         const fold = self.foldFor(journal_id) orelse return false;
         return fold.entries.contains(id);
+    }
+
+    /// Whether my chain has this very slot. That it has the entry is not enough:
+    /// after a merge, two chains can have the same entry in different places.
+    fn slotKnown(self: *ClusterNode, journal_id: [16]u8, sl: *const slot.Slot) !bool {
+        const hash = slot.slotHash(sl);
+        if (std.meta.eql(sl.position(), self.headFor(journal_id)))
+            return std.mem.eql(u8, &hash, &self.headHashFor(journal_id));
+        const mine = try self.node.store.slotAt(journal_id, sl.position()) orelse return false;
+        return std.mem.eql(u8, &hash, &slot.slotHash(&mine));
     }
 
     /// The current head of a journal's fold.
@@ -4354,13 +4378,13 @@ pub const ClusterNode = struct {
     fn mayBeErased(self: *ClusterNode, slot_ts_ms: u64, en: *const entry.Entry) !bool {
         const fold = self.foldFor(en.journal) orelse return false;
         if (en.kind != .data) {
-            // v0.12.0 members gave a number out twice when they started again
-            // after they had forwarded a `join`. What the later entry did to its
-            // branch is over, but for these it is nothing anyone would miss.
+            // v0.12.0 members gave numbers out twice when they started again. What
+            // the later entry did to its branch is over, and for these kinds that
+            // is nothing the merged chain would miss.
             const last = if (fold.authors.get(en.author)) |a| a.last_seq else 0;
             return switch (en.kind) {
-                .epoch, .merge, .join => last >= en.author_seq,
-                else => false,
+                .epoch, .merge, .join, .settings, .checkpoint, .stale => last >= en.author_seq,
+                .data, .genesis, .create_journal, .leave => false,
             };
         }
         const cleanup = expiry.cleansStale(&fold.settings);
@@ -7660,6 +7684,25 @@ test "a member that follows one asks and hears no other" {
     });
     try std.testing.expect(cn.yielding == null and cn.isSyncing());
     try std.testing.expectEqual(@as(?[16]u8, @splat(7)), cn.follow);
+}
+
+test "the same entry in another slot is not the same record" {
+    // Two merged chains passed for one, because each knew the entry that the
+    // other had at its head. So a member wrote on before the leader had what it
+    // had written earlier.
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    for ([_][]const u8{ "one", "two" }) |payload| _ = try lone.write(payload);
+    for ([_]u64{ 1, 2 }) |seq| {
+        var sl = (try lone.node.store.slotAt(lone.data_id, .{ .epoch = 1, .seq = seq })).?;
+        try std.testing.expect(try cn.slotKnown(lone.data_id, &sl));
+        sl.prev_slot_hash = @splat(7);
+        try std.testing.expect(!try cn.slotKnown(lone.data_id, &sl));
+        sl.seq = 9;
+        try std.testing.expect(!try cn.slotKnown(lone.data_id, &sl));
+    }
 }
 
 test "offers end with the leadership" {
