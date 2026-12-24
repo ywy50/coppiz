@@ -2,8 +2,7 @@
 
 ## Status
 
-Counts measured 2026-12-24. Wall-clock times are pending, see
-[Wall-clock results](#wall-clock-results).
+Counts and [wall-clock times](#wall-clock-results) measured 2026-12-24.
 
 Research is evidence, not a decision: it records what exists, how good it is,
 and how confident the finding is. The decisions that rest on it are
@@ -111,12 +110,28 @@ million of those are the first verification. This was counted by hand with
 
 ## Wall-clock results
 
-Not measured yet. The machine was too busy for times to mean anything. They
-belong here, taken on a quiet machine, together with these open points:
+Both executables were built for this processor and took turns, seven runs each. The best
+run is the one that was disturbed least. The medians give the same picture.
 
-- times for every workload above, old and new;
-- whether signing a group's slots during the queue sync shortens a group;
-- the same on a processor without AVX-512 IFMA, on Arm64 and on macOS.
+| Command | v0.12.0 | Now | Faster |
+|---|---:|---:|---:|
+| `read`, 50,000 entries of 256 B | 1,231.9 ms | 31.5 ms | 39x |
+| `head`, 10,000 entries | 229.8 ms | 6.5 ms | 35x |
+| `read`, 10,000 entries of 256 B | 251.4 ms | 8.0 ms | 31x |
+| `read`, 4,000 entries of 8 KB | 262.8 ms | 16.3 ms | 16x |
+| `append` to a journal of 10,000 entries | 246.1 ms | 16.6 ms | 15x |
+| `append-batch --group`, 10,000 entries of 256 B | 1,629.8 ms | 271.4 ms | 6x |
+| `append-batch --group`, 2,000 entries of 8 KB | 437.6 ms | 84.6 ms | 5x |
+| `append` to an empty journal | 11.3 ms | 10.8 ms | 1.1x |
+
+Times shrink less than instructions, because the disk's syncs and the start of a process
+stay. An append to an empty journal is almost only those.
+
+Signing a group's slots during the queue sync pays off. Without it, the best of 15 runs
+took 314.0 ms instead of 272.1 ms for 10,000 entries of 256 B, and 91.7 ms instead of
+86.3 ms for 2,000 of 8 KB.
+
+Not measured: a processor without AVX-512 IFMA, Arm64 and macOS.
 
 ## Analysis
 

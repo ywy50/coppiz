@@ -43,8 +43,10 @@ The leader takes one offer after the other:
 
 The member that gives way offers its chain and freezes. It slots nothing and keeps
 its chains. If nobody answers three offers, it goes on with its own chain. After the
-ack it looks up the last shared record of every journal, cuts back to it, data first
-and the control chain last, and then follows like any member that is behind.
+ack it looks up the last shared record of every journal, sets aside what lies behind
+it, cuts that off, and then follows like any member that is behind. The other side can
+hold data word for word without the term it was written in. So a data journal is cut
+further back if the shorter control chain does not cover its last records.
 
 What it cuts goes into one file, `aside`, in the data directory. The member it
 follows may be gone before everything has come back. So the file stays until every
@@ -67,7 +69,8 @@ that finds the file does the same.
 
 - **No acknowledged write is lost or doubled in a split** as far as it was tested:
   - 33,829 simulated clusters with lost frames, crashes, restarts, expiring and stale
-    entries, clocks up to 8 seconds apart, and members that join during the split;
+    entries, clocks up to 8 seconds apart, and members that join during the split,
+    and 13,796 more with the final build;
   - 100 real clusters of three with the final build.
 - **Every member has to run this version.** A v0.12.0 member still drops first. In a
   split of a mixed cluster entries can be lost or doubled: 4 of 30 mixed clusters
@@ -77,6 +80,8 @@ that finds the file does the same.
   entries in it. A copy of the directory needs it too.
 - A member that gives way takes no part until it has followed. Writes sent to it
   wait in its queue.
+- Without a split nothing costs more: instructions, system calls and syncs per entry are
+  what they were before.
 - A merge costs disk space for the part that was cut, twice for a moment.
 - An entry's position can change at every merge. Its id never does.
 - Settings and checkpoints of the chain that gives way still have no effect after a

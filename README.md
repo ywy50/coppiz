@@ -347,10 +347,19 @@ with AVX-512 IFMA, and with all special instructions switched off:
 | `read`, 50,000 x 256 B | 140,395 M, 43 MiB | 1,251 M, 7 MiB | 15,268 M, 7 MiB |
 | 10,000 x 256 B in groups | 51,677 M, 23,900 system calls | 794 M, 583 calls | 6,232 M, 585 calls |
 
-These are counts, not times, and they do not include the wait for the disk: a
-single append still waits for two syncs, a group for two in all. A short command
-peaks at 1.6 MiB of memory where it used to need 0.8. All workloads,
-the commands to repeat them, and the place for wall-clock times are in
+In time, best of seven runs, both versions built for this processor:
+
+| Command | v0.12.0 | Now |
+|---|---|---|
+| `head`, journal of 10,000 x 256 B | 230 ms | 6.5 ms |
+| `read`, 50,000 x 256 B | 1,232 ms | 32 ms |
+| `append` to a journal of 10,000 x 256 B | 246 ms | 17 ms |
+| 10,000 x 256 B in groups | 1,630 ms | 271 ms |
+| `append` to an empty journal | 11.3 ms | 10.8 ms |
+
+Appends gain less, because they wait for the disk: a single append for two syncs, a
+group for two in all. A short command peaks at 1.6 MiB of memory where it used to need
+0.8. All workloads and the commands to repeat them are in
 [research 0011](docs/research/0011-cost-of-a-command.md).
 
 ### Retention
