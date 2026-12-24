@@ -3829,16 +3829,19 @@ pub const ClusterNode = struct {
         defer page.body.deinit(self.allocator);
         const Ctx = struct { page: *Page, from: slot.Position };
         var ctx = Ctx{ .page = &page, .from = r.from };
-        self.node.store.scanFrom(journal_id, r.from, &ctx, struct {
-            fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
-                if (slot.Position.order(sl.position(), c.from) == .lt) return;
-                try c.page.add(sl, en);
-            }
-        }.cb) catch |err| switch (err) {
-            // A journal this member has yet to hear of holds nothing here.
-            error.StopServing, error.UnknownJournal => {},
-            else => return err,
-        };
+        // A member that has everything asks for what lies behind the end, and one
+        // whose chain differs for records that are not there.
+        if (self.node.store.firstFrom(journal_id, r.from)) |first|
+            self.node.store.scanFrom(journal_id, first, &ctx, struct {
+                fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                    if (slot.Position.order(sl.position(), c.from) == .lt) return;
+                    try c.page.add(sl, en);
+                }
+            }.cb) catch |err| switch (err) {
+                // A journal this member has yet to hear of holds nothing here.
+                error.StopServing, error.UnknownJournal => {},
+                else => return err,
+            };
         const body = page.body.items;
         message.encode(.{
             .sync_page = .{

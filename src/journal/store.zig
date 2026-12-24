@@ -202,6 +202,24 @@ const PositionIndex = struct {
         return null;
     }
 
+    /// The first position that is not before `position`, null if all are.
+    fn firstFrom(self: *const PositionIndex, position: slot.Position) ?slot.Position {
+        if (!self.ordered) return position;
+        const runs = self.runs.items;
+        const i = std.sort.upperBound(Run, runs, position, struct {
+            fn order(target: slot.Position, run: Run) std.math.Order {
+                return target.order(run.first);
+            }
+        }.order);
+        if (i != 0) {
+            const run = runs[i - 1];
+            const end = if (i < runs.len) runs[i].start else self.offsets.items.len;
+            if (position.epoch == run.first.epoch and
+                position.seq - run.first.seq < end - run.start) return position;
+        }
+        return if (i < runs.len) runs[i].first else null;
+    }
+
     /// Whether `position` is past the one put last.
     fn follows(self: *const PositionIndex, position: slot.Position) bool {
         const run = self.runs.getLastOrNull() orelse return true;
@@ -611,6 +629,17 @@ pub const Store = struct {
     /// How many records a journal's index knows; 0 for an unknown journal.
     pub fn nthPosition(self: *const Store, journal_id: [16]u8, n: usize) ?slot.Position {
         return if (self.journals.get(journal_id)) |jd| jd.index.nth(n) else null;
+    }
+
+    /// Where a walk of all records from `position` on starts, null if there are
+    /// none. `scanFrom` does not know a position that is not in the journal, and
+    /// then reads all of it.
+    pub fn firstFrom(
+        self: *const Store,
+        journal_id: [16]u8,
+        position: slot.Position,
+    ) ?slot.Position {
+        return if (self.journals.get(journal_id)) |jd| jd.index.firstFrom(position) else null;
     }
 
     /// The slot of the record at a position, without its entry.
@@ -3097,6 +3126,23 @@ fn appendN(store: *Store, journal_id: [16]u8, n: u64) !void {
         const en = testEntry(seq, "payload");
         try store.append(journal_id, &sl, &en);
     }
+}
+
+test "firstFrom finds what a walk of everything would find" {
+    var index = PositionIndex.init(test_alloc);
+    defer index.deinit();
+    const at = IndexEntry{ .segment = 0, .offset = 0 };
+    try std.testing.expectEqual(null, index.firstFrom(.{ .epoch = 1, .seq = 1 }));
+    const there = [_][2]u64{ .{ 1, 1 }, .{ 1, 2 }, .{ 1, 3 }, .{ 2, 1 }, .{ 4, 1 }, .{ 4, 2 } };
+    for (there) |p| try index.put(.{ .epoch = p[0], .seq = p[1] }, at);
+    for (0..6) |epoch| for (0..6) |seq| {
+        const from = slot.Position{ .epoch = epoch, .seq = seq };
+        const want: ?slot.Position = for (there) |p| {
+            const position = slot.Position{ .epoch = p[0], .seq = p[1] };
+            if (position.order(from) != .lt) break position;
+        } else null;
+        try std.testing.expectEqual(want, index.firstFrom(from));
+    };
 }
 
 test "appends survive reopen, in order, and read by position" {
