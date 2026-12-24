@@ -208,7 +208,10 @@ pub const Node = struct {
             js.fold = try chain.FoldState.init(allocator, false, jid);
             errdefer js.fold.deinit();
             try node.journals.put(jid, js);
-        } else if (!options.replay_forward) try node.replayQueue();
+        } else {
+            try node.requeueSkipped();
+            if (!options.replay_forward) try node.replayQueue();
+        }
         return node;
     }
 
@@ -358,8 +361,8 @@ pub const Node = struct {
     /// (author, journal) and covers control entries too). The cluster node
     /// layers its queued-but-unslotted count on top of this.
     pub fn nextAuthorSeq(self: *const Node, fold: *const chain.FoldState) u64 {
-        const author = fold.authors.get(self.member_id) orelse return 1;
-        return author.last_seq + 1;
+        const last = if (fold.authors.get(self.member_id)) |author| author.last_seq else 0;
+        return @max(last, self.store.lastSeq(fold.journal_id)) + 1;
     }
 
     // -- write path ---------------------------------------------------------
@@ -681,6 +684,11 @@ pub const Node = struct {
             fold.settings.getEnum(schema.keyIndex("ttl.retain").?),
             "none",
         )) .none else .header;
+        if (retain == .none) if (fold.authors.get(self.member_id)) |mine| {
+            const newest = entry.Id{ .author = self.member_id, .author_seq = mine.last_seq };
+            for (removed) |gone| if (std.meta.eql(gone, newest))
+                try self.store.keepLastSeq(fold.journal_id, mine.last_seq);
+        };
         try self.store.compact(fold.journal_id, removed, retain);
     }
 
@@ -957,6 +965,53 @@ pub const Node = struct {
         try self.foldAll();
     }
 
+    /// Whether every record in the store is folded. A refold skips data records
+    /// of a term that the control chain does not have, and an append behind
+    /// those would not chain to them.
+    pub fn foldsAll(self: *const Node) bool {
+        var it = self.journals.iterator();
+        while (it.next()) |kv| if (self.skips(kv.key_ptr.*, kv.value_ptr.*)) return false;
+        return true;
+    }
+
+    fn skips(self: *const Node, journal_id: [16]u8, js: *const JournalState) bool {
+        const last = self.store.nthPosition(journal_id, self.store.recordCount(journal_id));
+        return !std.meta.eql(last, js.fold.head);
+    }
+
+    /// Moves the entries of skipped records into the queue, from where they are
+    /// slotted again, and cuts the records off. v0.12.0 left some behind when
+    /// it stopped during a merge, or between a new term's first write and the
+    /// term itself, and then wrote on behind them.
+    fn requeueSkipped(self: *Node) !void {
+        if (self.foldsAll()) return;
+        if (self.lean) {
+            // What is queued is looked up in the table.
+            self.lean = false;
+            try self.refold();
+        }
+        const bound = self.queue.max_bytes;
+        self.queue.max_bytes = std.math.maxInt(u64);
+        defer self.queue.max_bytes = bound;
+        var it = self.journals.iterator();
+        while (it.next()) |kv| {
+            if (!self.skips(kv.key_ptr.*, kv.value_ptr.*)) continue;
+            const Ctx = struct { node: *Node, folded: slot.Position };
+            const folded = kv.value_ptr.*.fold.head orelse slot.Position{ .epoch = 0, .seq = 0 };
+            var ctx = Ctx{ .node = self, .folded = folded };
+            try self.store.streamFrom(kv.key_ptr.*, folded, &ctx, struct {
+                fn cb(c: *Ctx, sl: *const slot.Slot, found: ?*const entry.Entry) anyerror!void {
+                    const en = found orelse return;
+                    if (slot.Position.order(sl.position(), c.folded) != .gt) return;
+                    if (en.kind != .data or en.payload_omitted) return;
+                    try c.node.queue.remove(en.journal, en.id());
+                    try c.node.queue.append(en);
+                }
+            }.cb);
+            try self.store.truncate(kv.key_ptr.*, folded);
+        }
+    }
+
     fn foldAll(self: *Node) anyerror!void {
         const ids = try self.store.journalIds(self.allocator);
         defer self.allocator.free(ids);
@@ -982,7 +1037,7 @@ pub const Node = struct {
         };
         self.control.journal_id = cid;
 
-        try self.foldControl();
+        try self.foldControl(&self.control, null);
         // One set of threads serves all data journals if there are several,
         // and is gone before the node is handed to anyone.
         var workers: chain.Workers = .{ .allocator = self.allocator };
@@ -1015,18 +1070,46 @@ pub const Node = struct {
     /// Replays the control chain into its fold, one record after the other:
     /// each can change the members and the epoch that the next is checked
     /// against. Data journals fold against the result, in `replayData`.
-    fn foldControl(self: *Node) anyerror!void {
-        try self.store.scan(self.control.journal_id, &self.control, struct {
-            fn cb(fold: *chain.FoldState, sl: *const slot.Slot, en: ?*const entry.Entry) !void {
+    fn foldControl(self: *Node, into: *chain.FoldState, until: ?slot.Position) anyerror!void {
+        const Ctx = struct { fold: *chain.FoldState, until: ?slot.Position };
+        try self.store.scan(into.journal_id, Ctx{ .fold = into, .until = until }, struct {
+            fn cb(c: Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) !void {
+                if (c.until) |end| if (slot.Position.order(sl.position(), end) == .gt) return;
                 // A retain=none removed record: the entry is gone, but
                 // the slot is still part of the chain. Advance the fold
                 // over it, or the next full record's prev_slot_hash
                 // fails against the stale head and the node cannot open
                 // (bug 2026-08-28-retain-none-reopen-badprevhash).
-                const e = en orelse return fold.advanceHead(sl);
-                try fold.applyControl(sl, e);
+                const e = en orelse return c.fold.advanceHead(sl);
+                try c.fold.applyControl(sl, e);
             }
         }.cb);
+    }
+
+    /// The fold of the control chain up to a record of it; the caller's.
+    pub fn controlUntil(self: *Node, until: slot.Position) !chain.FoldState {
+        var fold = try chain.FoldState.init(self.allocator, true, self.control.journal_id);
+        errdefer fold.deinit();
+        try self.foldControl(&fold, until);
+        return fold;
+    }
+
+    /// How many records of a data journal, from its first on, a control chain
+    /// covers: it has the term of each, led by who slotted it, and its author.
+    pub fn fitting(self: *Node, journal_id: [16]u8, control: *const chain.FoldState) !usize {
+        if (!control.journals.contains(journal_id)) return 0;
+        const Ctx = struct { control: *const chain.FoldState, fit: usize = 0, over: bool = false };
+        var ctx = Ctx{ .control = control };
+        try self.store.streamFrom(journal_id, .{ .epoch = 1, .seq = 1 }, &ctx, struct {
+            fn cb(c: *Ctx, sl: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                if (c.over) return;
+                const led = c.control.leaderOfEpoch(sl.epoch);
+                c.over = !std.meta.eql(led, @as(?[16]u8, sl.leader)) or
+                    (en != null and c.control.memberById(en.?.author) == null);
+                if (!c.over) c.fit += 1;
+            }
+        }.cb);
+        return ctx.fit;
     }
 
     fn replayQueue(self: *Node) !void {
@@ -1064,8 +1147,16 @@ pub const Node = struct {
         const shared = self.store.fsync != policy;
         defer self.store.fsync = policy;
         var unsynced: ?[16]u8 = null;
+        queue.sortBySeq(pending.items); // see `requeueSkipped`
+        var done = std.ArrayListUnmanaged(entry.ScopedId).empty;
+        defer done.deinit(self.allocator);
+        try done.ensureTotalCapacity(self.allocator, pending.items.len);
         for (pending.items) |en| {
+            // One that can not be slotted, or not yet, stays: in the store it
+            // would be a record that the next open refuses.
             const js = self.journals.get(en.journal) orelse continue;
+            js.fold.checkAuthorSeq(&en) catch continue;
+            done.appendAssumeCapacity(en.scopedId());
             if (js.fold.entries.contains(en.id())) continue;
             const sl = try self.slotFor(&js.fold, &en);
             if (unsynced) |jid| {
@@ -1076,7 +1167,8 @@ pub const Node = struct {
             try js.fold.applyData(&self.control, &sl, &en);
         }
         if (unsynced) |jid| try self.store.syncHead(jid);
-        try self.queue.clear();
+        if (done.items.len == pending.items.len) return self.queue.clear();
+        try self.queue.exchange(done.items, &.{});
     }
 
     // -- reads ----------------------------------------------------------------
@@ -2573,6 +2665,45 @@ test "retain = none compaction leaves a journal that folds on reopen" {
         }.cb,
     );
     try std.testing.expectEqual(@as(usize, 1), seen);
+}
+
+test "a queued entry that can not be slotted does not break the journal" {
+    // The open wrote it to the store first, and then the fold refused it: that
+    // open failed, and so did every later one.
+    var env = TestEnv.init();
+    defer env.deinit();
+    test_now = 1_700_000_000_000;
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    {
+        const node = try openNode(&env);
+        defer node.deinit();
+        const jid = node.journalIdByName("main").?;
+        _ = try node.append(jid, "one", 0);
+        var late = entry.Entry{
+            .kind = .data,
+            .journal = jid,
+            .author = node.member_id,
+            .author_seq = 2,
+            .author_ts_ms = 0,
+            .ttl_ms = 0,
+            .payload_hash = entry.payloadHash("two"),
+            .payload_len = 3,
+            .payload_omitted = false,
+            .signature = undefined,
+            .payload = "two",
+        };
+        late.signature = (try entry.sign(node.keypair, &late)).toBytes();
+        try node.store.keepLastSeq(jid, 2);
+        try std.testing.expectEqual(3, (try node.append(jid, "three", 0)).author_seq);
+        try node.queue.append(&late);
+    }
+    for (0..2) |_| {
+        const node = try openNode(&env);
+        defer node.deinit();
+        const jid = node.journalIdByName("main").?;
+        try std.testing.expectEqual(2, node.store.recordCount(jid));
+        try std.testing.expect(node.queue.queued_bytes != 0);
+    }
 }
 
 test "a backwards clock is clamped to the previous slot (failure mode)" {

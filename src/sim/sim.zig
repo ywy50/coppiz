@@ -1345,6 +1345,34 @@ pub const LoopWorld = struct {
     /// `tick`, which is what reads them.
     pub fn advance(self: *LoopWorld, ms: u64) void {
         self.elapsed_ms += ms;
+        if (wall_ms) |*now| now.* += @intCast(ms);
+    }
+
+    /// What the nodes take for the time of day once a scenario sets it. It
+    /// moves with the world's clock then.
+    threadlocal var wall_ms: ?i64 = null;
+
+    fn wallClock(io: std.Io) i64 {
+        return wall_ms orelse journal.wallClock(io);
+    }
+
+    /// How far each node's time of day is off.
+    threadlocal var skew_ms: [5]i64 = @splat(0);
+
+    fn clockOf(i: usize) *const fn (std.Io) i64 {
+        const Skewed = struct {
+            fn clock(comptime n: usize) *const fn (std.Io) i64 {
+                return &struct {
+                    fn now(io: std.Io) i64 {
+                        return wallClock(io) + skew_ms[n];
+                    }
+                }.now;
+            }
+        };
+        return switch (i) {
+            inline 0...4 => |n| Skewed.clock(n),
+            else => &wallClock,
+        };
     }
 
     const Wire = struct {
@@ -1438,7 +1466,7 @@ pub const LoopWorld = struct {
                         dd,
                         genesis_changes,
                         "main",
-                        &journal.wallClock,
+                        &wallClock,
                     );
                 } else {
                     defer dd.close(io);
@@ -1449,18 +1477,13 @@ pub const LoopWorld = struct {
                 }
             }
             const dd = try tmp.dir.openDir(io, "data", .{ .iterate = true });
-            const node = try journal.Node.open(allocator, io, dd, .{ .fsync = .never });
+            const node = try journal.Node.open(allocator, io, dd, .{
+                .fsync = .never,
+                .now = clockOf(i),
+            });
             // `ClusterNode` borrows the address; it has to outlive the node.
             const address = try std.fmt.allocPrint(allocator, "sim-{d}", .{i});
-            const cn = try cluster.ClusterNode.init(allocator, io, node, .{
-                .transport = .{
-                    .ctx = self,
-                    .connect_fn = nullConnect,
-                    .deinit_fn = nopTransport,
-                },
-                .address = address,
-                .elapsed_clock = .{ .ctx = self, .read_fn = readElapsed },
-            });
+            const cn = try self.startLoop(node, address);
             const ctxs = try allocator.alloc(LinkCtx, size);
             for (ctxs, 0..) |*c, j| c.* = .{ .world = self, .from = i, .to = j };
             try self.nodes.append(allocator, .{
@@ -1481,6 +1504,48 @@ pub const LoopWorld = struct {
             self.conn_ids.items[self.wireIndex(i, i)] = id;
         }
         return self;
+    }
+
+    fn startLoop(self: *LoopWorld, node: *journal.Node, address: []u8) !*cluster.ClusterNode {
+        return cluster.ClusterNode.init(self.allocator, self.io, node, .{
+            .transport = .{
+                .ctx = self,
+                .connect_fn = nullConnect,
+                .deinit_fn = nopTransport,
+            },
+            .address = address,
+            .elapsed_clock = .{ .ctx = self, .read_fn = readElapsed },
+        });
+    }
+
+    /// Node `i` dies, and starts again with what is in its data directory. It
+    /// is connected to nobody then.
+    fn restart(self: *LoopWorld, i: usize) !void {
+        for (0..self.size) |j| if (j != i) self.lose(i, j);
+        const n = &self.nodes.items[i];
+        n.cn.deinit();
+        n.node.deinit();
+        const dd = try n.tmp.dir.openDir(self.io, "data", .{ .iterate = true });
+        n.node = journal.Node.open(self.allocator, self.io, dd, .{
+            .fsync = .never,
+            .replay_forward = true,
+            .now = clockOf(i),
+        }) catch |err| std.debug.panic("node {d} does not open: {s}", .{ i, @errorName(err) });
+        n.cn = try self.startLoop(n.node, n.address);
+        const id = try n.cn.simRegisterConn(self.connFor(i, i), false);
+        self.conn_ids.items[self.wireIndex(i, i)] = id;
+        try self.sayHello(i);
+    }
+
+    /// Node `i`'s client says who it is, or it gets no answers.
+    fn sayHello(self: *LoopWorld, i: usize) !void {
+        const n = &self.nodes.items[i];
+        try self.deliverOwn(i, .{ .hello = .{
+            .member_id = n.node.member_id,
+            .public_key = n.node.keypair.public_key.toBytes(),
+            .genesis_hash = @splat(0),
+            .address = "",
+        } });
     }
 
     fn deterministicSeed(i: usize) [32]u8 {
@@ -1538,7 +1603,7 @@ pub const LoopWorld = struct {
     /// empty. A frame that a partition has cut was never queued.
     pub fn pump(self: *LoopWorld) !void {
         var rounds: usize = 0;
-        while (rounds < 64) : (rounds += 1) {
+        while (rounds < 4096) : (rounds += 1) {
             var moved = false;
             for (0..self.size) |from| {
                 for (0..self.size) |to| {
@@ -1611,6 +1676,21 @@ pub const LoopWorld = struct {
         self.sever(i, j);
         self.nodes.items[i].cn.simExpireHeartbeat(self.nodes.items[j].node.member_id);
         self.nodes.items[j].cn.simExpireHeartbeat(self.nodes.items[i].node.member_id);
+    }
+
+    /// `cut`, and what was on its way is gone with the connection.
+    fn lose(self: *LoopWorld, i: usize, j: usize) void {
+        self.cut(i, j);
+        for ([_]usize{ self.wireIndex(i, j), self.wireIndex(j, i) }) |idx| {
+            for (self.wires.items[idx].frames.items) |body| self.allocator.free(body);
+            self.wires.items[idx].frames.clearRetainingCapacity();
+        }
+        for ([_][2]usize{ .{ i, j }, .{ j, i } }) |pair| {
+            const idx = self.wireIndex(pair[0], pair[1]);
+            const conn_id = self.conn_ids.items[idx] orelse continue;
+            self.nodes.items[pair[0]].cn.simPeerGone(conn_id);
+            self.conn_ids.items[idx] = null;
+        }
     }
 
     /// Severs both directions and nothing else: no heartbeat is backdated,
@@ -2147,4 +2227,250 @@ test "LoopWorld: bursts handled in groups replicate and ack as single writes do"
         try std.testing.expect(a.items.len > 50);
         try std.testing.expectEqualDeep(a.items, b.items);
     }
+}
+
+/// Random splits over the real loop: groups form and dissolve, everybody is
+/// written to, frames are lost with the links that carry them, and a merge is
+/// cut off wherever it happens to be. Then all links come back.
+fn splitWorld(seed: u64) !usize {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    var owned = std.Io.Threaded.init(test_alloc, .{ .async_limit = .limited(8) });
+    defer owned.deinit();
+    const admission = schema.keyIndex("cluster.admission").?;
+    const genesis = [_]validate.Change{
+        .{
+            .key = admission,
+            .value = .{ .enum_value = schema.enumValue(admission, "open").? },
+        },
+        .{ .key = schema.keyIndex("cluster.heartbeat_ms").?, .value = .{ .u64 = 100 } },
+        .{ .key = schema.keyIndex("cluster.suspect_after_ms").?, .value = .{ .u64 = 1000 } },
+        .{ .key = schema.keyIndex("merge.settle_ms").?, .value = .{ .u64 = 500 } },
+    };
+    const count: usize = if (seed % 4 == 3) 5 else 3;
+    // In some worlds members die and start again, and in some entries expire
+    // and checkpoints erase them.
+    const dies = seed % 2 == 1;
+    const erases = seed % 3 == 2;
+    LoopWorld.wall_ms = 1_700_000_000_000;
+    defer LoopWorld.wall_ms = null;
+    // In some the clocks do not agree, and in some the last member joins late.
+    if (seed % 5 == 4) for (&LoopWorld.skew_ms) |*ms| {
+        ms.* = random.intRangeAtMost(i64, -8000, 8000);
+    };
+    defer LoopWorld.skew_ms = @splat(0);
+    const early = if (seed % 7 == 6) count - 1 else count;
+    var world = try LoopWorld.init(test_alloc, owned.io(), count, &genesis);
+    defer world.deinit();
+    world.tick_advance_ms = 100;
+    // What the nodes answer their clients stays on that wire, to be read.
+    for (0..count) |i| world.links.items[world.wireIndex(i, i)] = true;
+    for (early..count) |i| for (0..early) |j| world.sever(i, j);
+    for (1..early) |i| {
+        try world.connect(i, 0);
+        for (0..12) |_| try world.tick();
+        for (1..i) |j| try world.connect(i, j);
+        for (0..4) |_| try world.tick();
+    }
+    try world.assertConvergedAmong(([_]usize{ 0, 1, 2, 3, 4 })[0..early]);
+    for (0..count) |i| try world.sayHello(i);
+    const jid = world.nodes.items[0].node.journalIdByName("main").?;
+    const kept = if (erases and random.boolean()) "none" else "header";
+    if (erases) {
+        const retain = schema.keyIndex("ttl.retain").?;
+        const cleanup = schema.keyIndex("stale.cleanup").?;
+        for ([_]validate.Change{
+            .{ .key = schema.keyIndex("ttl.enforce").?, .value = .{ .enum_value = 1 } },
+            .{ .key = schema.keyIndex("ttl.action").?, .value = .{ .enum_value = 1 } },
+            .{ .key = retain, .value = .{ .enum_value = schema.enumValue(retain, kept).? } },
+            .{ .key = schema.keyIndex("stale.enforce").?, .value = .{ .enum_value = 1 } },
+            .{ .key = cleanup, .value = .{
+                .enum_value = schema.enumValue(cleanup, "delete").?,
+            } },
+            .{ .key = schema.keyIndex("checkpoint.every_ms").?, .value = .{ .u64 = 700 } },
+        }) |change| {
+            var buf: [64]u8 = undefined;
+            const changes = settingsEntryChanges(&buf, change.key, change.value);
+            try world.deliverOwn(0, .{ .settings = .{ .journal = "main", .changes = changes } });
+            try world.tick();
+        }
+        const settings = &world.nodes.items[early - 1].node.journals.get(jid).?.fold.settings;
+        const every = settings.getU64(schema.keyIndex("checkpoint.every_ms").?);
+        try std.testing.expectEqual(700, every);
+    }
+    const Written = struct { payload_hash: [32]u8, expires: bool };
+    var written = std.AutoHashMap(entry.Id, Written).init(test_alloc);
+    defer written.deinit();
+
+    var text: [600]u8 = undefined;
+    @memset(&text, 's');
+    var group: [5]u8 = @splat(0);
+    for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+        for (group[0..count]) |*g| g.* = random.uintLessThan(u8, 3);
+        for (0..count) |i| for (0..i) |j| {
+            const linked = world.links.items[world.wireIndex(i, j)];
+            const together = group[i] == group[j];
+            if (linked and !together) world.lose(i, j);
+            if (!linked and together) try world.restore(i, j);
+        };
+        for (0..random.intRangeAtMost(usize, 5, 60)) |_| {
+            world.advance(world.tick_advance_ms);
+            for (world.nodes.items) |*n| {
+                n.cn.simClearRedials();
+                try n.cn.simTick();
+            }
+            for (0..random.uintLessThan(usize, 4)) |_| {
+                const i = random.uintLessThan(usize, count);
+                const ttl_ms: u64 = if (erases and random.boolean())
+                    random.intRangeAtMost(u64, 100, 5000)
+                else
+                    0;
+                // No two writes are the same.
+                const len = @max(8, random.uintLessThan(usize, text.len));
+                std.mem.writeInt(u64, text[0..8], written.count(), .little);
+                const seqs = &world.nodes.items[i].cn.my_seq;
+                const before = seqs.get(jid);
+                try world.deliverOwn(i, .{ .append = .{
+                    .journal = "main",
+                    .payload = text[0..len],
+                    .ttl_ms = ttl_ms,
+                } });
+                const next = seqs.get(jid) orelse continue;
+                if (next == before) continue; // refused
+                const known = try written.getOrPut(.{
+                    .author = world.memberId(i),
+                    .author_seq = next - 1,
+                });
+                if (known.found_existing) return error.NumberGivenOutTwice;
+                known.value_ptr.* = .{
+                    .payload_hash = entry.payloadHash(text[0..len]),
+                    .expires = ttl_ms != 0,
+                };
+            }
+            if (random.uintLessThan(usize, 20) == 0) {
+                var buf: [64]u8 = undefined;
+                const changes = settingsEntryChanges(
+                    &buf,
+                    schema.keyIndex("cluster.max_journals").?,
+                    .{ .u32 = random.intRangeAtMost(u32, 10, 99) },
+                );
+                // Not from the client whose answers are read below: they do not
+                // name the journal, and this is another one.
+                const to = &world.nodes.items[random.uintLessThan(usize, count)];
+                to.cn.simSettings(0, changes) catch {};
+            }
+            // Only the leader marks, and only what it wrote.
+            if (erases and random.uintLessThan(usize, 8) == 0) {
+                const i = random.uintLessThan(usize, count);
+                const next = world.nodes.items[i].cn.my_seq.get(jid) orelse 1;
+                const target = entry.Id{
+                    .author = world.memberId(i),
+                    .author_seq = random.uintLessThan(u64, next) + 1,
+                };
+                if (written.getPtr(target)) |wrote| {
+                    wrote.expires = true;
+                    const mark = net.message.MarkStale{ .journal = "main", .target = target };
+                    try world.deliverOwn(i, .{ .mark_stale = mark });
+                }
+            }
+            if (dies and random.uintLessThan(usize, 25) == 0) {
+                const i = random.uintLessThan(usize, count);
+                try world.restart(i);
+                for (0..count) |j| {
+                    if (j != i and group[i] == group[j]) try world.restore(i, j);
+                }
+            }
+            // Only some of what is on its way arrives before the next step.
+            for (0..random.uintLessThan(usize, 60)) |_| {
+                const from = random.uintLessThan(usize, count);
+                const to = random.uintLessThan(usize, count);
+                if (from == to) continue;
+                if (world.conn_ids.items[world.wireIndex(to, from)] == null) continue;
+                _ = try world.deliverNext(from, to);
+            }
+            world.reapClosedConns();
+        }
+    }
+    for (0..count) |i| for (0..i) |j| {
+        world.lose(i, j);
+        try world.restore(i, j);
+    };
+    var quiet: usize = 0;
+    for (0..1500) |round| {
+        try world.tick();
+        // The world owns the links, so it also dials what the nodes hung up.
+        for (0..count) |i| for (0..i) |j| {
+            const here = world.conn_ids.items[world.wireIndex(i, j)] != null;
+            const there = world.conn_ids.items[world.wireIndex(j, i)] != null;
+            if (round % 10 == 9 and !(here and there)) try world.restore(i, j);
+        };
+        var same = try world.convergedAmong(([_]usize{ 0, 1, 2, 3, 4 })[0..count]);
+        const first = world.nodes.items[0].node;
+        for (world.nodes.items) |*n| {
+            same = same and n.node.queue.queued_bytes == 0;
+            const fold = &n.node.journals.get(jid).?.fold;
+            const leading = &first.journals.get(jid).?.fold;
+            same = same and std.mem.eql(u8, &fold.head_slot_hash, &leading.head_slot_hash);
+        }
+        quiet = if (same) quiet + 1 else 0;
+        if (quiet == 30) break;
+    } else {
+        for (world.nodes.items, 0..) |*n, i| {
+            std.debug.print("node {d}: control {any} data {any} ", .{
+                i, n.node.control.head, n.node.head(jid),
+            });
+            n.cn.simExplain();
+        }
+        return error.NeverConverged;
+    }
+
+    // Nothing in the folds says which member has started again meanwhile, but
+    // that an entry without a header is unknown to it.
+    const reference = try world.nodes.items[0].node.journals.get(jid).?.fold.hash(test_alloc);
+    if (std.mem.eql(u8, kept, "header")) for (world.nodes.items) |*n| {
+        const there = try n.node.journals.get(jid).?.fold.hash(test_alloc);
+        if (!std.mem.eql(u8, &reference, &there)) return error.FoldsDiffer;
+    };
+
+    var acked = std.AutoHashMap(entry.Id, void).init(test_alloc);
+    defer acked.deinit();
+    for (0..count) |i| for (world.wires.items[world.wireIndex(i, i)].frames.items) |body| {
+        var msg = try net.message.decode(test_alloc, body);
+        defer msg.deinit(test_alloc);
+        if (msg == .ack and msg.ack.refusal.len == 0) try acked.put(msg.ack.id, {});
+    };
+    for (world.nodes.items) |*n| {
+        var seen = std.AutoHashMap(entry.Id, [32]u8).init(test_alloc);
+        defer seen.deinit();
+        try n.node.readRange(jid, null, null, true, true, &seen, struct {
+            fn on(c: *@TypeOf(seen), _: *const slot.Slot, en: ?*const entry.Entry) !void {
+                const e = en orelse return; // null once it is erased
+                const known = try c.getOrPut(e.id());
+                if (known.found_existing) return error.SlottedTwice;
+                known.value_ptr.* = e.payload_hash;
+            }
+        }.on);
+        var it = acked.keyIterator();
+        while (it.next()) |id| {
+            const wrote = written.get(id.*); // null for the settings
+            const there = seen.get(id.*) orelse {
+                if (wrote == null or !wrote.?.expires) return error.AcknowledgedAndGone;
+                continue;
+            };
+            if (wrote != null and !std.mem.eql(u8, &there, &wrote.?.payload_hash))
+                return error.AnotherEntry;
+        }
+    }
+    return acked.count();
+}
+
+test "LoopWorld: random splits heal into one chain with every acknowledged entry once" {
+    // These have every kind of world at least once. After a change to how a split
+    // is settled, run some ten thousand more in an optimised build.
+    var acked: usize = 0;
+    for (0..9) |seed| acked += splitWorld(seed) catch |err| {
+        std.debug.print("seed {d}\n", .{seed});
+        return err;
+    };
+    try std.testing.expect(acked > 200);
 }

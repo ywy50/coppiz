@@ -776,12 +776,13 @@ pub const FoldState = struct {
     ) ApplyError!void {
         const reslotted = origin == .reslotted;
         try self.checkChainContinuity(sl);
-        // A journal's first record is written in the term that created it.
-        // A future term's record (the losing branch of a partition) is
-        // refused here and skipped by the refold; a *past* term's record is
-        // the pre-failover data a follower kept when a new leader was
-        // elected — it stays valid and folds against the later control.
-        if (self.head == null and sl.epoch > cluster.epoch.?.number) return error.BadPosition;
+        // A future term's record is refused: the control chain has to come
+        // first. Taken, it was skipped by the next open, stayed in the file,
+        // and the first record after it broke the journal for good. A *past*
+        // term's record is the pre-failover data a follower kept when a new
+        // leader was elected — it stays valid and folds against the later
+        // control.
+        if (sl.epoch > cluster.epoch.?.number) return error.BadPosition;
         // The slot's leader must be a member whose signature verifies; it
         // does not have to be the *current* leader, because data written
         // before a failover keeps its original term's leader (the merge
@@ -798,9 +799,10 @@ pub const FoldState = struct {
         if (en.payload.len > max_bytes) return error.TooLarge;
         if (reslotted) {
             switch (en.kind) {
-                // Journal-scoped settings, checkpoints and stale marks from
-                // the losing branch re-slot as no-ops (OQ 33).
-                .data, .settings, .stale, .checkpoint => {},
+                // Journal-scoped settings and checkpoints from the losing
+                // branch re-slot as no-ops (OQ 33).
+                .data, .settings, .checkpoint => {},
+                .stale => try self.markStale(sl, en),
                 else => return error.WrongJournalType,
             }
         } else {
@@ -860,14 +862,19 @@ pub const FoldState = struct {
                             if (en.kind == .settings) {
                                 try self.applyJournalSettings(sl, en, cluster, term_leader);
                             } else {
-                                try self.applyCheckpoint(sl, en, cluster, term_leader);
+                                try self.applyCheckpoint(sl, en, cluster, term_leader, origin);
                             }
                         }
                         // Otherwise a merge re-slot: a no-op, exactly as
                         // the reslotted branch above.
                     }
                 },
-                .stale => try self.applyStale(sl, en, origin),
+                // A leader marks only what it wrote itself, so one by anybody
+                // else is a re-slot here too.
+                .stale => if (std.meta.eql(
+                    cluster.leaderOfEpoch(sl.epoch),
+                    @as(?[16]u8, en.author),
+                )) try self.applyStale(sl, en, origin) else try self.markStale(sl, en),
                 .genesis, .create_journal => return error.WrongJournalType,
                 .join, .leave, .epoch, .merge => return error.WrongJournalType,
             }
@@ -1201,27 +1208,42 @@ pub const FoldState = struct {
     ) ApplyError!void {
         const enforce = self.settings.getEnum(schema.keyIndex("stale.enforce").?);
         if (!std.mem.eql(u8, enforce, "author")) return error.StalenessDisabled;
-        var payload = decodeStalePayload(en.payload) catch return error.BadControlPayload;
+        const payload = decodeStalePayload(en.payload) catch return error.BadControlPayload;
         if (!std.mem.eql(u8, &payload.target.author, &en.author)) return error.NotAuthor;
-        const info = self.entries.getPtr(payload.target) orelse {
-            // `ttl.retain = none` erased the target, id and all. The mark did
-            // its work before that. Only the leader that takes a new mark
-            // says that nobody ever wrote the entry.
-            if (origin == .accepted and self.erased) return self.registerEntry(sl, en);
-            return error.UnknownTarget;
-        };
+        // `ttl.retain = none` erases a target, id and all. The mark did its work
+        // before that. Only the leader that takes a new mark says that nobody
+        // ever wrote the entry.
+        const lost = origin == .accepted and self.erased;
+        if (!lost and !self.entries.contains(payload.target)) return error.UnknownTarget;
+        try self.markStale(sl, en);
+        try self.registerEntry(sl, en);
+    }
+
+    /// Marks the target of a stale mark, as a merge re-slots it too: its author
+    /// was told that it is marked. It has no effect where marks are off, or
+    /// where the target is not there, because the branch had erased it. A merge
+    /// does not put that on disk, so a member that reads the record back has to
+    /// come to the same.
+    fn markStale(
+        self: *FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+    ) ApplyError!void {
+        const enforce = self.settings.getEnum(schema.keyIndex("stale.enforce").?);
+        if (!std.mem.eql(u8, enforce, "author")) return;
+        const payload = decodeStalePayload(en.payload) catch return;
+        if (!std.mem.eql(u8, &payload.target.author, &en.author)) return;
+        const info = self.entries.getPtr(payload.target) orelse return;
         // Idempotent: a mark for an already-stale or removed entry is a
         // no-op (a retried mark is harmless).
-        if (!info.removed and !info.stale_marked) {
-            info.stale_marked = true;
-            info.stale_position = sl.position();
-            self.may_remove_stale = true;
-            if (info.kind == .data) if (self.removable) |*removable| try removable.stale.push(
-                self.allocator,
-                .{ .at = 0, .id = payload.target },
-            );
-        }
-        try self.registerEntry(sl, en);
+        if (info.removed or info.stale_marked) return;
+        info.stale_marked = true;
+        info.stale_position = sl.position();
+        self.may_remove_stale = true;
+        if (info.kind == .data) if (self.removable) |*removable| try removable.stale.push(
+            self.allocator,
+            .{ .at = 0, .id = payload.target },
+        );
     }
 
     /// `term_leader` is the leader of the epoch this record's slot names -
@@ -1232,6 +1254,7 @@ pub const FoldState = struct {
         en: *const entry.Entry,
         cluster: *const FoldState,
         term_leader: [16]u8,
+        origin: Origin,
     ) ApplyError!void {
         try checkAuthorIsLeader(en, term_leader);
         const payload = decodeCheckpointPayload(en.payload) catch return error.BadControlPayload;
@@ -1247,26 +1270,17 @@ pub const FoldState = struct {
         // itself lives on the control fold too (a data fold never sees a
         // merge entry — bug 2026-08-28-merge-settle-rule-dead).
         //
-        // The window protects the re-slotted losing-branch entries, which
-        // chain *after* the merge entry. A checkpoint at or before the
-        // merge's position cannot reach them, whatever its timestamp —
-        // refusing it would brick the reopen of a survivor whose journal
-        // held a pre-merge checkpoint: the reopen folds the control chain
-        // first (setting last_merge), then the data journal's pre-merge
-        // checkpoint would be refused forever (bug
-        // 2026-08-30-merge-settle-bricks-reopen).
-        if (cluster.last_merge) |merge| {
-            // A checkpoint whose slot predates the merge was authored
-            // before the heal, so its expire_through cannot reach the
-            // re-slotted losing-branch entries the window protects —
-            // refusing it would brick the survivor's reopen: the control
-            // chain (with the merge) folds before this journal on restart,
-            // so a pre-merge checkpoint would be refused forever (bug
-            // 2026-08-30-merge-settle-bricks-reopen).
-            if (sl.slot_ts_ms < merge.slot_ts_ms) return;
+        // It binds the leader that is about to emit one. A checkpoint that is
+        // in the chain already passed it there: a reopen or a backfill folds
+        // the control chain first, with merges in it that came after this
+        // checkpoint, and nothing says so but clocks of different members.
+        // Judged by those, a member did not open again or catch up any more
+        // (bug 2026-08-30-merge-settle-bricks-reopen, and once more with a
+        // merge stamped by a clock that was behind).
+        if (origin == .live) if (cluster.last_merge) |merge| {
             const settle = cluster.settings.getU64(schema.keyIndex("merge.settle_ms").?);
             if (sl.slot_ts_ms < merge.slot_ts_ms +| settle) return error.MergeSettling;
-        }
+        };
         // The default configuration removes nothing (ttl.enforce = off,
         // stale.cleanup = keep): skip the O(entries) candidates pass, which
         // would otherwise materialize the whole entries table for an empty
@@ -3848,11 +3862,10 @@ test "a checkpoint inside merge.settle_ms of a real merge entry is refused" {
     try std.testing.expect(cluster.control.last_merge != null);
 
     // A checkpoint whose slot predates the merge (ts 1500 < the merge's
-    // 2000) must fold: it was authored before the heal, so its
-    // expire_through cannot reach the re-slotted losing-branch entries —
-    // and refusing it would brick the survivor's reopen, which folds the
-    // control chain (with the merge) before this journal (bug
-    // 2026-08-30-merge-settle-bricks-reopen).
+    // 2000) must fold when it is in the chain: refusing it would brick the
+    // survivor's reopen, which folds the control chain (with the merge) before
+    // this journal (bug 2026-08-30-merge-settle-bricks-reopen). A leader whose
+    // clock is behind the merge does not get to emit one, though.
     var pre_buf: [16]u8 = undefined;
     encodeCheckpointPayload(.{ .expire_through = .{ .epoch = 1, .seq = 1 } }, &pre_buf);
     const pre_en = try fix.entryFor(
@@ -3863,7 +3876,11 @@ test "a checkpoint inside merge.settle_ms of a real merge entry is refused" {
         &pre_buf,
     );
     const pre_sl = try fix.slotFor(1, 1, entry.entryHash(&pre_en), slot.genesis_prev, 1500);
-    try cluster.data.applyData(&cluster.control, &pre_sl, &pre_en);
+    try std.testing.expectError(
+        error.MergeSettling,
+        cluster.data.applyData(&cluster.control, &pre_sl, &pre_en),
+    );
+    try cluster.data.applyAccepted(&cluster.control, &pre_sl, &pre_en);
 
     // A checkpoint 3000 ms after the merge's slot: inside settle_ms
     // (default 30000) — refused.
@@ -4351,7 +4368,7 @@ test "checkpoints remove what a pass over every entry would" {
                     try std.testing.expectEqual(want.len, set.count());
                     for (want) |se| try std.testing.expect(set.contains(se.id));
                 }
-                try fold.applyCheckpoint(&sl, &en, &cluster.control, fix.founder_id);
+                try fold.applyCheckpoint(&sl, &en, &cluster.control, fix.founder_id, .live);
                 // `candidates` still holds the facts from before.
                 for (candidates) |*se| {
                     const gone = expiry.removes(
@@ -4422,7 +4439,7 @@ test "a checkpoint that runs out of memory leaks nothing" {
         defer sl.slot_ts_ms = 1000;
         fa.fail_index = fa.alloc_index + i;
         const leader = fix.founder_id;
-        fold.applyCheckpoint(&sl, &checkpoint, &cluster.control, leader) catch |err| {
+        fold.applyCheckpoint(&sl, &checkpoint, &cluster.control, leader, .live) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
@@ -4479,7 +4496,7 @@ test "removableBytes sums what a pass over every entry would" {
                         .seq = if (random.boolean()) i else some_entry,
                     } }, payload[0..16]);
                     en.payload = payload[0..16];
-                    try fold.applyCheckpoint(&sl, &en, &cluster.control, fix.founder_id);
+                    try fold.applyCheckpoint(&sl, &en, &cluster.control, fix.founder_id, .live);
                 },
                 2, 3 => {
                     const target = entry.Id{ .author = fix.founder_id, .author_seq = some_entry };
