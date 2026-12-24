@@ -75,7 +75,7 @@ The general procedure for upgrades is still open ([RFC 0023](../rfcs/0023-rollin
 
 ## What was tested
 
-Settling a split with the new version was tested with 33,829 simulated and 100 real
+Settling a split with the new version was tested with 138,745 simulated and 1,000 real
 clusters. The steps under *If the positions stay different* are ordinary commands and were
 not rehearsed on a damaged cluster.
 

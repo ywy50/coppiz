@@ -8,7 +8,7 @@
   out twice. The same happened with a `join` it had forwarded and not seen slotted yet.
 - **Impact:** the new entry is never slotted, or other members take it for the old one.
   It takes a follower whose newest entry was erased, and a restart.
-- **Resolution:** fixed, unreleased (`dc73a1d`, `492c2fc`). Present in v0.12.0.
+- **Resolution:** fixed, unreleased (`dc73a1d`, `492c2fc`, `8af024a`). Present in v0.12.0.
 
 ## Status
 
@@ -34,7 +34,8 @@ says any more that the number was used.
 ## Resolution
 
 Before a compaction erases a member's newest entry, its number goes into a small file,
-`last-seq`, in the journal's directory. The same is done for a forwarded `join`. The
+`last-seq`, in the journal's directory. The same is done for a forwarded `join`, and for
+an entry that was erased on the other side of a split before this member followed it. The
 next number is one more than the higher of the two sources.
 
 ## Verification
@@ -51,4 +52,4 @@ A v0.12.0 executable ignores the file.
 - Investigation: none
 - Code: `src/journal/store.zig` (`keepLastSeq`), `src/journal/journal.zig`
   (`nextAuthorSeq`, `compactRemoved`)
-- Fix: `dc73a1d`, `492c2fc`
+- Fix: `dc73a1d`, `492c2fc`, `8af024a`

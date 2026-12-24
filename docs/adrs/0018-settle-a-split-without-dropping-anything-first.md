@@ -51,7 +51,8 @@ further back if the shorter control chain does not cover its last records.
 What it cuts goes into one file, `aside`, in the data directory. The member it
 follows may be gone before everything has come back. So the file stays until every
 entry in it is in the journals again, and is put back in any other case. An open
-that finds the file does the same.
+that finds the file does the same. While it changes over, the member asks only the one it
+follows. A third member may be further ahead on a chain that gives way too.
 
 ## Alternatives considered
 
@@ -68,10 +69,10 @@ that finds the file does the same.
 ## Consequences
 
 - **No acknowledged write is lost or doubled in a split** as far as it was tested:
-  - 33,829 simulated clusters with lost frames, crashes, restarts, expiring and stale
-    entries, clocks up to 8 seconds apart, and members that join during the split,
-    and 13,796 more with the final build;
-  - 100 real clusters of three with the final build.
+  - 138,745 simulated clusters with lost frames, crashes, restarts, expiring and stale
+    entries, clocks up to 8 seconds apart, members that join during the split, and slow
+    lines;
+  - 1,000 real clusters of three on a busy machine.
 - **Every member has to run this version.** A v0.12.0 member still drops first. In a
   split of a mixed cluster entries can be lost or doubled: 4 of 30 mixed clusters
   came out right.
