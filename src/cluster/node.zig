@@ -2853,7 +2853,9 @@ pub const ClusterNode = struct {
         if (!self.isLeader()) {
             self.backlog = true;
         } else if (self.backlog) {
-            self.reforwardQueue() catch {};
+            self.reforwardQueue() catch {
+                self.backlog = true;
+            };
             // The disk failed an earlier one. Its number would be passed by.
             if (self.backlog and !self.aside) {
                 for (group) |*w| self.refuseWrite(w.origin, "failed");
@@ -3636,13 +3638,11 @@ pub const ClusterNode = struct {
                 // etc. — the chain's own rules decide; the fold refused the
                 // entry and is untouched, so there is nothing to do.
                 if (chain.refusalName(e) != null) return;
-                // Anything else came from the store write, which runs after
-                // the fold has already advanced (`Node.applyReplicated`
-                // folds, then appends). The fold is now one record ahead of
-                // the segment file: this member can neither serve that
-                // record nor reopen the chain, so it stops rather than
-                // carrying the divergence (bug
-                // 2026-08-29-onslot-swallows-store-write-failure).
+                // Anything else came from the store write. A member that
+                // cannot store what the leader slotted stops (bug
+                // 2026-08-29-onslot-swallows-store-write-failure). Nothing
+                // is written behind a record the file lacks: the fold does
+                // not have it either, or `Store.broken` says so.
                 self.fatal();
                 return e;
             },
