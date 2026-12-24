@@ -2897,13 +2897,14 @@ pub const ClusterNode = struct {
             self.slotOne(&w.en, w.origin, made, ok[i], group.len > 1) catch |err| {
                 // One of mine that is refused stays in the queue.
                 self.refuseWrite(w.origin, clientRefusalName(err));
-                if (chain.refusalName(err) != null) continue;
-                // Not refused for good, so the ones behind it have to wait.
+                const refused = chain.refusalName(err) != null;
                 switch (w.origin) {
-                    .forward => |conn_id| if (self.conns.getPtr(conn_id)) |cs| {
-                        cs.forwards_to = nowhere;
+                    // Not for good: the disk, or the author's `join` is still on
+                    // its way. The ones behind it have to wait.
+                    .forward => |conn_id| if (!refused or err == error.UnknownAuthor) {
+                        if (self.conns.getPtr(conn_id)) |cs| cs.forwards_to = nowhere;
                     },
-                    else => return i + 1,
+                    else => if (!refused) return i + 1,
                 }
             };
         }
@@ -7495,6 +7496,45 @@ test "after a dropped forward nothing is taken from that connection" {
     for (&frames) |*frame| try cn.onForward(8, .{ .entry_bytes = frame });
     cn.commit();
     try std.testing.expectEqual(2, cn.node.store.recordCount(lone.data_id));
+}
+
+test "writes wait behind one whose author is not known yet" {
+    // Its join was slotted between its first and its second write, so the
+    // second one was taken and the first one never could be.
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    for ([_]u8{ 7, 8 }) |m| try lone.connect(m, m);
+    const pair = std.crypto.sign.Ed25519.KeyPair.generate(lone.owned.io());
+    const newcomer = membership.JoinPayload{
+        .member_id = chain.deriveMemberId(pair.public_key.toBytes()),
+        .public_key = pair.public_key.toBytes(),
+        .address = "newcomer",
+    };
+    var frames: [2][entry.header_len + 3]u8 = undefined;
+    for (&frames, [_][]const u8{ "one", "two" }, 1..) |*frame, payload, seq| {
+        var en = cn.unsignedEntry(lone.data_id, payload, 0);
+        en.author = newcomer.member_id;
+        en.author_seq = seq;
+        en.payload_hash = entry.payloadHash(payload);
+        en.signature = (try entry.sign(pair, &en)).toBytes();
+        entry.encodeHeader(&en, frame[0..entry.header_len]);
+        @memcpy(frame[entry.header_len..], payload);
+    }
+    try cn.onForward(7, .{ .entry_bytes = &frames[0] });
+    cn.commit();
+    var join: [200]u8 = undefined;
+    const payload = join[0..membership.joinPayloadLen(newcomer)];
+    membership.encodeJoinPayload(newcomer, payload);
+    try lone.node.appendControl(.join, payload, &lone.node.control);
+    try cn.onForward(7, .{ .entry_bytes = &frames[1] });
+    cn.commit();
+    try std.testing.expectEqual(0, lone.node.store.recordCount(lone.data_id));
+    try std.testing.expect(cn.conns.getPtr(7).?.closing);
+    for (&frames) |*frame| try cn.onForward(8, .{ .entry_bytes = frame });
+    cn.commit();
+    try std.testing.expectEqual(2, lone.node.store.recordCount(lone.data_id));
 }
 
 test "a queued entry whose slot was erased meanwhile is done" {
