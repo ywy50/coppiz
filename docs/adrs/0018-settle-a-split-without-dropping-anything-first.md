@@ -51,7 +51,9 @@ further back if the shorter control chain does not cover its last records.
 What it cuts goes into one file, `aside`, in the data directory. The member it
 follows may be gone before everything has come back. So the file stays until every
 entry in it is in the journals again, and is put back in any other case. An open
-that finds the file does the same. While it changes over, the member asks only the one it
+that finds the file does the same. What is put back shares one sync. A power loss
+can leave a hole in it, so the open also cuts off damage behind the last shared
+record while the file is there. While it changes over, the member asks only the one it
 follows. A third member may be further ahead on a chain that gives way too.
 
 Storing one page can take longer than `cluster.suspect_after_ms`, because each record

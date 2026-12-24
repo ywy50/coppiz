@@ -2486,6 +2486,23 @@ pub const Store = struct {
         return next.order(first) != .lt;
     }
 
+    /// Whether the break lies behind the last record that `aside` says both chains
+    /// share. Then nothing behind it is lost with it: `aside` has what was cut off
+    /// there, and whatever came since came from the other chain. `takeAsideBack`
+    /// puts many records under one sync, so a power loss can leave a hole there.
+    fn asideCovers(self: *Store, journal_id: [16]u8, last: ?slot.Position) !bool {
+        var aside = try Aside.open(self) orelse return false;
+        defer aside.file.close(self.io);
+        var w = self.newWindow();
+        defer w.deinit();
+        const good = last orelse slot.Position{ .epoch = 0, .seq = 0 };
+        while (try aside.next(&w)) |part| {
+            if (std.mem.eql(u8, &part.journal_id, &journal_id))
+                return slot.Position.order(good, part.shared) != .lt;
+        }
+        return false;
+    }
+
     /// Whether no other member ever joined, as far as the files say. False if
     /// one of them cannot be read to its end. `mending` has the hole; members
     /// are never recorded there, for only data waits in the queue.
@@ -2570,7 +2587,8 @@ pub const Store = struct {
             if (try file.readPositionalAll(self.io, tail, walked.good) != tail.len)
                 return error.Truncated;
             if (walked.bad_seal or findValidRecordAfter(tail, 0)) {
-                if (newest and try self.queueCovers(file, walked, journal_id, last)) break;
+                if (newest and (try self.asideCovers(journal_id, last) or
+                    try self.queueCovers(file, walked, journal_id, last))) break;
                 return error.Corrupt;
             }
             if (size == left) break;
@@ -5078,6 +5096,42 @@ test "what is set aside comes back on the next open, or goes once it is back" {
     try std.testing.expect(!try store.dropAside({}, lack.none));
     try std.testing.expect(try store.dropAside({}, lack.third));
     try std.testing.expectEqual(11, store.recordCount(id));
+}
+
+test "a hole that a power loss left while putting records back does not refuse the open" {
+    // They share one sync, and until then the file `aside` has all of them.
+    const id = "0123456789abcdef".*;
+    for ([_]u64{ 5, 6, 8, 3 }) |lost| {
+        var env = TestEnv.init();
+        defer env.deinit();
+        {
+            const store = try env.openStore();
+            defer store.deinit();
+            try store.createJournal(id, @splat(0));
+            for (1..15) |i| {
+                if (i == 10) try store.setAside(&.{.{ .journal_id = id, .keep = 4 }});
+                const seq = if (i < 10) i else i - 5;
+                const en = testEntry(seq, "payload");
+                var sl = testSlot(seq);
+                sl.entry_hash = entry.entryHash(&en);
+                try store.append(id, &sl, &en);
+            }
+            const jd = store.journals.get(id).?;
+            const at = jd.index.get(testSlot(lost).position()).?.offset;
+            const zeros: [50]u8 = @splat(0);
+            const file = jd.segments.items[jd.segments.items.len - 1].file;
+            try file.writePositionalAll(tio, &zeros, at);
+        }
+        if (lost <= 4) {
+            // Nothing but the journal has that one.
+            try std.testing.expectError(error.Corrupt, env.openStore());
+            continue;
+        }
+        const store = try env.openStore();
+        defer store.deinit();
+        try std.testing.expectEqual(9, store.recordCount(id));
+        try std.testing.expectError(error.FileNotFound, store.data_dir.access(tio, "aside", .{}));
+    }
 }
 
 test "the number of an erased entry is known after a reopen" {

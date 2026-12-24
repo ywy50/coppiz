@@ -3996,13 +3996,18 @@ pub const ClusterNode = struct {
         }
         const after = self.headFor(p.journal_id);
         const grew = slot.Position.order(after, before) == .gt;
-        // Whoever sent that has it. Its next heartbeat may be a while away, and
-        // until then nothing would be compared, nor forwarded.
-        if (grew and !is_data) if (self.conns.get(conn_id)) |cs| if (cs.member_id) |id| {
-            if (self.members.getPtr(id)) |ms| {
-                if (slot.Position.order(after, ms.head) == .gt) ms.head = after;
-            }
-        };
+        // Whoever sent a page that ends at my head is not behind me. Its last
+        // heartbeat may say so, because it is older, or because it was compared
+        // with a chain that I have cut back since. Until the next one I would
+        // take over the lead from it, and neither compare nor forward.
+        if (!is_data and p.records.len != 0 and std.meta.eql(p.next, after.next())) {
+            if (self.conns.get(conn_id)) |cs| if (cs.member_id) |id| {
+                if (self.members.getPtr(id)) |ms| {
+                    if (slot.Position.order(after, ms.head) == .gt) ms.head = after;
+                    if (ms.state == .syncing) ms.state = .member;
+                }
+            };
+        }
         // A page ends in front of a record that does not fit, however little is
         // on it, and one that starts at my head may hold nothing but that. Only
         // an empty page from behind my head says that this was all.
@@ -10303,6 +10308,49 @@ test "a member that stores for long neither falls silent nor takes others for si
     // Now there is really nothing from it.
     try n.cn.onTick();
     try std.testing.expect(ms.state == .lost and ms.conn_id == null);
+}
+
+test "whoever sent all I have is not behind me, whatever its last heartbeat said" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var a: Leader = undefined;
+    try a.init(template.dir, tio);
+    defer a.deinit();
+    const peer: [16]u8 = @splat(7);
+    const control_id = a.node.control.journal_id;
+    // From an earlier point on, and from the head on, which brings nothing new.
+    for ([_]bool{ true, false }) |grows| {
+        var b: Leader = undefined;
+        try b.init(template.dir, tio);
+        defer b.deinit();
+        const early = b.cn.headFor(control_id);
+        try b.cn.members.put(test_alloc, peer, .{
+            .address = try test_alloc.dupe(u8, "peer"),
+            .public_key = @splat(0),
+            .conn_id = Leader.member,
+        });
+        // It was compared with a longer chain than `b` has now.
+        const ms = b.cn.members.getPtr(peer).?;
+        ms.state = .syncing;
+        ms.head = .{ .epoch = 1, .seq = 1 };
+        if (grows) {
+            const max = schema.keyIndex("cluster.max_journals").?;
+            try a.node.changeSettings(control_id, &.{.{ .key = max, .value = .{ .u32 = 9 } }});
+        }
+        try std.testing.expect(try b.cn.requestSync(Leader.member, control_id, early));
+        b.cn.asked_head = true;
+        const n = a.wires[1].frames.items.len;
+        try a.cn.onSyncReq(1, .{ .journal_id = control_id, .from = early, .max_bytes = 1 << 16 });
+        b.cn.takeFrame(Leader.member, a.wires[1].frames.items[n]);
+        const head = b.cn.headFor(control_id);
+        try std.testing.expectEqual(grows, slot.Position.order(head, early) == .gt);
+        try std.testing.expectEqual(a.cn.headFor(control_id), head);
+        try std.testing.expectEqual(head, ms.head);
+        try std.testing.expectEqual(.member, ms.state);
+        // As it was, for the next round.
+        a.deinit();
+        try a.init(template.dir, tio);
+    }
 }
 
 test "a member catches up past records that do not fit on a page together" {
