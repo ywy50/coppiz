@@ -11,7 +11,7 @@ RFC can be withdrawn without ever producing an ADR.
 Open a new ADR from the template, numbered after the last in the inventory:
 
 ```bash
-cp docs/adrs/TEMPLATE.md "docs/adrs/0018-<slug>.md"
+cp docs/adrs/TEMPLATE.md "docs/adrs/0019-<slug>.md"
 ```
 
 The title is the **choice**, not the question. Add it to the inventory
@@ -39,3 +39,4 @@ forward to its replacement.
 | [0015](0015-sync-the-rewritten-queue-before-it-takes-the-name.md) | Accepted | Sync the rewritten queue file before it takes the old one's name |
 | [0016](0016-follow-compares-every-byte-and-verifies-what-is-new.md) | Accepted | `follow` compares every byte at every poll and verifies only what is new |
 | [0017](0017-read-frames-in-place.md) | Accepted | The node and the read client use a frame's bytes in place; `decode` keeps handing out copies |
+| [0018](0018-settle-a-split-without-dropping-anything-first.md) | Accepted | Settle a split without dropping anything before the other side holds it |

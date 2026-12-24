@@ -374,6 +374,26 @@ id=$(coppiz append --dir "$data" --journal main --ttl 60000 --payload "temporary
 coppiz mark-stale --dir "$data" --journal main --id "$id"
 ```
 
+### What is in a data directory
+
+| Name | What it is |
+|---|---|
+| `member.key` | this member's identity. Nobody can restore it, and whoever has it can write as this member |
+| a directory of 32 hexadecimal digits | one journal: numbered segment files `seg-…`, and sometimes `last-seq` |
+| `unslotted.queue` | accepted entries that have no position yet |
+| `aside` | only while a cluster settles a split: entries that this member is about to get back from the others |
+| `pending.admit` | newcomers that wait for `coppiz admit` |
+| `coppiz.toml` | your local configuration |
+| `LOCK`, `CLI.LOCK` | locks. They hold no data, but leave them in place |
+
+**Never delete `aside` or `unslotted.queue`.** Each can hold the only copy of an
+acknowledged entry on this machine. The member removes or empties them itself.
+
+**To back up a directory,** stop the process and copy all of it. For a single member that
+cannot stop, use a [live check](#checking-a-live-writers-history) and save what it prints.
+[What to do when members of a cluster disagree](docs/runbooks/members-disagree-after-a-split.md)
+has its own page.
+
 ### Experimental single-member C adapter
 
 Build the shared library and header into `zig-out/lib` and `zig-out/include`.
@@ -406,15 +426,14 @@ first host integration, and the service API. The full narrative is in
 *[Status and where things are](#status-and-where-things-are)* below, and
 what ships in what order in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-Known defects are in the [reports](docs/reports/README.md). Three to know before
+Known defects are in the [reports](docs/reports/README.md). Two things to know before
 you rely on it:
 
-- When a killed leader returns to a cluster, the other members can lose the writes
-  they acknowledged in between and stay behind. Sometimes only the returned leader
-  still has them. Compare `coppiz head` on every member after a failover
+- **v0.12.0 and earlier can lose or double acknowledged writes in a cluster** that was
+  split or had a failover
   ([report](docs/reports/bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md)).
-- A write to a follower that has lost the leader can wait for ever
-  ([report](docs/reports/bugs/2026-12-24-write-on-a-follower-can-wait-forever.md)).
+  This version fixes it, and only if every member runs it.
+  [Upgrade while the cluster is whole](docs/runbooks/members-disagree-after-a-split.md#upgrading-a-cluster-that-runs-v0120).
 - On macOS a sync may stop at the drive's cache, so a power loss there may lose
   acknowledged entries
   ([report](docs/reports/bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md)).
@@ -567,7 +586,8 @@ loop over the wire - failure detection, election → epoch, admission
 (allowlist/open/prompt), and forward/broadcast/backfill, so real processes
 replicate: `coppiz serve` runs a node, members join live, appends through a
 follower replicate to the leader and back, and a healed partition merges
-deterministically.
+deterministically and without dropping an acknowledged entry
+([ADR 0018](docs/adrs/0018-settle-a-split-without-dropping-anything-first.md)).
 
 The leader's checkpoint cadence ([PRD
 0002](docs/prds/0002-ttl-and-staleness.md) phases 4–5) keeps every member's
@@ -594,6 +614,7 @@ the records, not here.
 | [docs/rfcs/](docs/rfcs/) | decisions still open, with recommendations |
 | [docs/adrs/](docs/adrs/) | decisions made |
 | [docs/research/](docs/research/) | evidence, with read dates; open measurement questions live here too |
+| [docs/runbooks/](docs/runbooks/) | what to do now when something went wrong |
 | [docs/glossary.md](docs/glossary.md) | every term, defined once |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | what ships in what order |
 | [CHANGELOG.md](CHANGELOG.md), [RELEASES.md](RELEASES.md) | consumer-visible changes; version and release policy |

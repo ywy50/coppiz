@@ -203,8 +203,15 @@ resolved, twenty were fixed
 - [2026-12-24 - a power loss while a group is written can leave a gap that refuses the open](bugs/2026-12-24-power-loss-in-a-group-leaves-a-gap.md) - fixed, unreleased
 - [2026-12-24 - an ordinary open accepts an entry that is not the one its slot was signed for](bugs/2026-12-24-open-accepts-an-entry-its-slot-does-not-name.md) - fixed, unreleased
 - [2026-12-24 - on macOS a sync does not reach past the drive's cache](bugs/2026-12-24-macos-sync-stops-at-the-drive-cache.md) - **open**
-- [2026-12-24 - when a killed leader returns, members lose writes they had acknowledged and stay behind](bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md) - **open**
-- [2026-12-24 - a write sent to a follower without a connection to the leader can wait for ever](bugs/2026-12-24-write-on-a-follower-can-wait-forever.md) - **open**
+- [2026-12-24 - when a killed leader returns, members lose writes they had acknowledged and stay behind](bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md) - fixed, unreleased
+- [2026-12-24 - a write sent to a follower without a connection to the leader can wait for ever](bugs/2026-12-24-write-on-a-follower-can-wait-forever.md) - fixed, unreleased
+- [2026-12-24 - a member whose clock is behind stops instead of taking over as leader](bugs/2026-12-24-slow-clock-stops-the-member-that-takes-over.md) - fixed, unreleased
+- [2026-12-24 - `merge.settle_ms` refuses checkpoints that are already in the chain](bugs/2026-12-24-settle-rule-refuses-checkpoints-already-in-the-chain.md) - fixed, unreleased
+- [2026-12-24 - a forwarded write that is dropped can never be slotted once a later one got through](bugs/2026-12-24-dropped-forward-strands-the-write-before-it.md) - fixed, unreleased
+- [2026-12-24 - a data record of a term the control chain does not have breaks the journal for good](bugs/2026-12-24-data-of-an-unknown-term-breaks-the-journal.md) - fixed, unreleased
+- [2026-12-24 - after a restart a member gives the number of an erased entry to a new one](bugs/2026-12-24-erased-entrys-number-is-given-out-again.md) - fixed, unreleased
+- [2026-12-24 - the open writes a queued entry to the journal before it knows that the rules accept it](bugs/2026-12-24-open-stores-a-queued-entry-the-fold-refuses.md) - fixed, unreleased
+- [2026-12-24 - a stale mark that a merge slotted again counts only after a restart](bugs/2026-12-24-merged-stale-mark-counts-only-after-a-restart.md) - fixed, unreleased
 
 ### Investigations
 

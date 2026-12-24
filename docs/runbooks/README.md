@@ -8,8 +8,12 @@ fenced blocks.
 
 ## Inventory
 
-None yet. The first ones the design already predicts are listed with the
-records that will settle them: rolling upgrade ([RFC 0023](../rfcs/0023-rolling-upgrade.md)),
+| Runbook | Use it when |
+|---|---|
+| [Members disagree after a split or a failover](members-disagree-after-a-split.md) | positions differ between members, a data directory holds `aside`, or a cluster is upgraded from v0.12.0 |
+
+The next ones the design already predicts are listed with the
+records that will settle them: rolling upgrade in general ([RFC 0023](../rfcs/0023-rolling-upgrade.md)),
 backup and restore without forking the chain ([RFC 0024](../rfcs/0024-backup-restore.md)),
 and offline reconfigure when `leadership.reconfigurable = false`
 ([RFC 0014](../rfcs/0014-offline-reconfigure.md)).

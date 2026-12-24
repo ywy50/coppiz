@@ -88,7 +88,7 @@ to land. Update it when a PRD changes status.
 
 - **Faster checks and safer recovery** (2026-12-24, unreleased) - the design is
   in ADRs [0011](adrs/0011-check-and-sign-ed25519-with-our-own-code-judged-by-std.md) to
-  [0017](adrs/0017-read-frames-in-place.md), the counts in
+  [0018](adrs/0018-settle-a-split-without-dropping-anything-first.md), the counts in
   [research 0011](research/0011-cost-of-a-command.md):
   - signatures and hashes with code of our own, judged by the standard library,
     and with the processor's instructions chosen at run time;
@@ -99,9 +99,10 @@ to land. Update it when a PRD changes status.
     ([reports](reports/README.md), 2026-12-24);
   - a cluster member that sleeps when idle, handles waiting writes in groups and
     catches up without waiting for the next broadcast;
-  - still open: wall-clock times, and two defects of v0.12.0 in failover
-    ([returning leader](reports/bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md),
-    [waiting write](reports/bugs/2026-12-24-write-on-a-follower-can-wait-forever.md)).
+  - splits that heal without losing or doubling a write, tested with 33,829 simulated and
+    100 real clusters ([ADR 0018](adrs/0018-settle-a-split-without-dropping-anything-first.md)).
+    Every member has to run the new version;
+  - still open: AArch64 and macOS hardware, real power loss, clusters of more than five.
 - **Public releases** - versioned source since v0.1.0 and downloadable
   command-line executables from v0.10.0. [ADR 0010](adrs/0010-verify-packaged-executables-on-each-release-platform.md)
   records CI and the native checks. See [installation and release policy](../RELEASES.md).

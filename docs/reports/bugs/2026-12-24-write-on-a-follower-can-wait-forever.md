@@ -7,11 +7,11 @@
   is answered, but not when the leader dials it.
 - **Impact:** the caller gets no answer, not even an error. The entry is safe in
   the queue and is sent at the next occasion, for example a restart.
-- **Resolution:** open. Present in v0.12.0 and in the unreleased version.
+- **Resolution:** fixed, unreleased (`27756f0`). Present in v0.12.0.
 
 ## Status
 
-Open - 2026-12-24. Found by reading. Not reproduced.
+Fixed, unreleased - 2026-12-24. Found by reading. Not reproduced on its own.
 
 ## Symptom and impact
 
@@ -35,21 +35,25 @@ the accepting side, does not call it. Of each pair of members only one dials.
 
 ## Resolution
 
-None yet. Forwarding the queue again when a leader's hello has been accepted
-would close it.
+A member now compares its journals with every new leader, on a connection that either
+side dialed. When that is done it sends its queue again (`compareHeads`). So a waiting
+write goes out as soon as the two are connected and agree on their history.
 
 ## Verification
 
-Read in `src/cluster/node.zig` of v0.12.0 and of the current tree: the calls of
-`reforwardQueue`.
+By reading: `onHello` and `onHelloAck` both start the comparison. The simulator
+(`LoopWorld: random splits heal into one chain with every acknowledged entry once`)
+writes to every member during splits and demands an answer in the end.
 
 ## Follow-up
 
-A write that a member forwarded and the leader never answered has the same end
+Under `configured` leadership with `fallback = stall` a queued write still waits for as
+long as there is no leader
 ([PRD 0003](../../prds/0003-membership-and-leadership.md) G4, "Not covered").
 
 ## References
 
 - Investigation: none
 - Code: `src/cluster/node.zig` (`sendForward`, `reforwardQueue`, `onHello`,
-  `onHelloAck`)
+  `onHelloAck`, `compareHeads`)
+- Fix: `27756f0`

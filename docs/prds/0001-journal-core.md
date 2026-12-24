@@ -409,6 +409,19 @@ one whose records reach furthest
 ([ADR 0014](../adrs/0014-keep-the-generation-whose-records-reach-furthest.md)).
 It deletes the other only after the chosen one has loaded.
 
+**Two small files beside the segments** exist only when they are needed. Versions up to
+v0.12.0 do not know them.
+
+| File | Contents | Purpose |
+|---|---|---|
+| `aside` in the data directory | the magic `COPZASD1`, then for every journal: its id (16 bytes), the last position it kept (epoch and seq, u64 each), the length of the records that follow (u64), and those records as they were in the segments | what a member cut off its chains when its branch gave way ([ADR 0018](../adrs/0018-settle-a-split-without-dropping-anything-first.md)) |
+| `last-seq` in a journal's directory | one u64 | the number of this member's newest entry that nothing else shows: a checkpoint has erased it, or it is a `join` on its way to the leader |
+
+An open that finds `aside` drops it if every entry in it is in the journals again.
+Otherwise it cuts the journals back to the positions in the file and appends its records.
+Both files are written under another name, synced and renamed. **Deleting `aside` by hand
+can lose acknowledged entries.** A backup has to hold the whole directory.
+
 Everything else - membership,
 settings, leader, stale/expired sets - is folded from the log at open. A
 snapshot (a verified fold at a named slot) would bound the restart time. It is
@@ -473,6 +486,8 @@ creates them is the source of truth):
 | `prev_slot_hash` mismatch | refused; the receiving member suspects its own history or the sender's and enters reconciliation (PRD 0003 *merge*); it does not overwrite |
 | Torn write at the segment tail | truncated at open; the entries lost were never acknowledged past `local` |
 | Crash or full disk while segments are rewritten | the old files stay valid until the new ones are complete; the open picks one set and deletes the other after it has loaded. A file it cannot delete refuses the open |
+| Crash while a member changes over to another chain | the next open finds `aside` and puts everything back, unless it has all come back already |
+| Data records of a term the control chain does not have | refused when they arrive. An open that finds some puts their entries into the queue and slots them again |
 | Hole in a segment with valid records behind it | refused as damage (`Corrupt`), unless every record from the hole on waits in the queue and no other member ever joined. Then it is what a power loss left of a group, and the queue fills it |
 | Payload larger than `journal.max_entry_bytes` | refused at `append` with `too_large` before anything is written |
 | Unknown entry or segment `version` | refused with `UnsupportedVersion`; a directory that holds one does not open |

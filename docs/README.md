@@ -38,6 +38,7 @@ shipped narrative (that is the roadmap).
 | who is leader at 1, 2, 6 members, and what a partition does | [PRD 0003](prds/0003-membership-and-leadership.md), [RFC 0002](rfcs/0002-how-join-order-is-made-unspoofable.md) |
 | where settings live and why not in a config file | [PRD 0004](prds/0004-settings.md) |
 | what is checked, recovered and rewritten at an open, and why | [PRD 0001](prds/0001-journal-core.md) *Storage*, [ADRs 0011 to 0016](adrs/README.md) |
+| what happens when parts of a cluster meet again | [PRD 0003](prds/0003-membership-and-leadership.md#design) *Partition and merge*, [ADR 0018](adrs/0018-settle-a-split-without-dropping-anything-first.md), and the [runbook](runbooks/members-disagree-after-a-split.md) |
 | what a command costs | [research 0011](research/0011-cost-of-a-command.md) |
 | how a program embeds it, with clanker as the worked example | [PRD 0005](prds/0005-embedding-the-library-as-the-product.md), [RFC 0001](rfcs/0001-library-first-or-service-first.md) |
 | how it gets to 1,000 or 100,000 instances | [PRD 0006](prds/0006-scaling-to-groups-sharding-and-parity.md) - groups, ownership, parity, and what the core must get right now |
@@ -85,7 +86,8 @@ are partitioned. Three modes - `seniority` (earliest join slot), `configured`
 all well-defined at n = 1, 2, and any even n.
 
 A partition under `seniority`
-yields a leader per side and a deterministic merge on heal; `configured` with
+yields a leader per side and a deterministic merge on heal, in which nobody drops
+an entry before the other side holds it ([ADR 0018](adrs/0018-settle-a-split-without-dropping-anything-first.md)); `configured` with
 `fallback = stall` refuses writes instead. Modes are settings, so a cluster
 can start as one member and change mode as it grows, gated by
 `leadership.reconfigurable` (PRD 0003).

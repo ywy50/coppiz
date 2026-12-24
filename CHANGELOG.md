@@ -33,6 +33,28 @@ Losing or locking a journal:
 - Taking an entry out of the middle of the unslotted queue replaced the file
   before the new one was on the disk. A power loss could empty the queue.
 
+Clusters. **Upgrade every member while the cluster is whole.** With one v0.12.0 member
+left, a split can still lose or double entries:
+
+- When a killed leader came back, or parts of a cluster met again, members could lose
+  writes they had acknowledged, hold them twice, or stay behind for good. Now nobody
+  drops an entry before the other side holds it, and what is cut stays on the disk until
+  it has come back.
+- A write to a follower that had no connection to the leader could wait for ever.
+- A forwarded write that was dropped during a change of leadership could never be slotted
+  once a later one had been.
+- A member whose clock was behind stopped instead of taking over as leader.
+- After a merge, a member could refuse checkpoints in its own journal with
+  `MergeSettling`.
+- A data record of a term whose control entry was missing made the journal unopenable
+  after the next append. Its entries are now put back in the queue. After damage to such
+  a control entry, `read` therefore shows entries that v0.12.0 hid.
+- With `ttl.retain = none` a restarted member could give the number of an erased entry to
+  a new one.
+- A queued entry that the journal does not accept no longer makes the open fail for good.
+- A stale mark from the other side of a split counts on every member, not only on those
+  that restarted.
+
 Checking:
 
 - An entry stored under a slot that was signed for another entry is refused with
@@ -70,6 +92,9 @@ New refusals and costs:
   compaction left behind. v0.12.0 ignored that.
 - `coppiz init` makes nine syncs instead of five, and each new segment and each
   compaction one more: the names of new files are now synced too.
+- A data directory can hold two new files: `aside` while a cluster settles a split, and
+  `last-seq` in a journal's directory. Never delete `aside`, and copy the whole
+  directory for a backup. v0.12.0 does not know them.
 - Executables are larger, by 77% for x86-64 Linux and 37% for Arm64 Linux.
 - Commands on a small journal peak at 1.6 MiB of memory instead of 0.8.
 - On x86-64, a build that compiles `src/root.zig` without coppiz's `build.zig` must

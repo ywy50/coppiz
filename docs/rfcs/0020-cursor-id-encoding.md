@@ -42,7 +42,7 @@ consistency (RFC 0018).
 The library exposes `slot.Position` `(epoch, seq)` for cursors and
 `entry.Id` `(author, author_seq)` for ids; both are structs in Zig, and
 the CLI renders cursors as `EPOCH:SEQ` text. Entry ids are stable forever
-(PRD 0001); positions change exactly once at a merge, for losing-side
+(PRD 0001); positions change at a merge, for losing-side
 entries (PRD 0003). There is no HTTP surface yet.
 
 ## Options considered
@@ -53,7 +53,7 @@ entries (PRD 0003). There is no HTTP surface yet.
   `author:author_seq` as the wire text, exactly like the CLI.
 - **Pros:** one encoding; the CLI's forms already exist; a consumer can
   reason about positions.
-- **Cons:** a position is not a stable handle (it can move once at
+- **Cons:** a position is not a stable handle (it can move at
   merge) - exposing it as a cursor is fine, exposing it as a *token that
   looks permanent* is the trap; an id is two numbers to get wrong.
 - **Cost to adopt:** none.

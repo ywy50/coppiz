@@ -13,11 +13,12 @@ Phases 1–3 shipped 2026-08-27, on the RFC's decision ([ADR
 0005](../adrs/0005-join-order-is-slot-position.md), option A): the pure
 membership fold, the election function, and the epoch/merge rules, plus the
 deterministic simulator that drives them (OQ 27).
+
 Source of truth: `src/cluster/membership.zig`, `src/cluster/election.zig`,
 `src/cluster/epoch.zig`, the `join`/`leave`/`epoch`/`merge` rules wired into
 `src/journal/chain.zig`, and `src/sim/sim.zig` (the deterministic simulator). OQ 58 (concurrent-join ordering) and OQ 33 (settings at merge) resolved
-with the drafted defaults (admitter receipt order; losing-side `settings`
-re-slotted as no-ops).
+with the drafted defaults (admitter receipt order; losing-side `settings` and
+checkpoints re-slotted as no-ops). Losing-side stale marks count since 2026-12-24.
 
 Phases 4–6 shipped 2026-08-27, on OQ 19 decided
 (own binary framing over one TCP connection): the replication wire
@@ -57,13 +58,14 @@ it (`cluster.ClusterNode.localAppend`, PRD 0005 step 1). The simulator driving t
 connectivity, liveness and elapsed time so a scenario is deterministic. Remaining: the
 open questions the matrix names.
 
-Known issues, both open and both in v0.12.0:
-
-- When a killed leader comes back after the others have accepted writes,
-  [one or both of the others lose those writes and stay behind](../reports/bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md).
-  In about a third of the runs only the returned leader still had them.
-- A write sent to a follower that has no connection to the leader
-  [can wait for ever](../reports/bugs/2026-12-24-write-on-a-follower-can-wait-forever.md).
+**Splits are settled in a new way** since 2026-12-24 (unreleased,
+[ADR 0018](../adrs/0018-settle-a-split-without-dropping-anything-first.md)). v0.12.0
+[lost acknowledged writes](../reports/bugs/2026-12-24-members-lose-acknowledged-writes-when-a-leader-returns.md)
+when a killed leader came back, and
+[could leave a write waiting for ever](../reports/bugs/2026-12-24-write-on-a-follower-can-wait-forever.md).
+Both are fixed. The rules are in *Partition and merge* below. A cluster with a v0.12.0
+member can still lose or double entries in a split, so every member has to be upgraded
+while the cluster is whole.
 
 How the loop handles load, since 2026-12-24 (unreleased):
 
@@ -297,22 +299,38 @@ different branches, which the merge rule orders.
 
 **Partition and merge.** Under `seniority` (or any mode with
 `fallback = seniority`), a partition yields one leader per side, each in its
-own epoch, each slotting its own side's entries. On heal, members exchange
-heads; the side whose leader ranks higher under the mode (earlier seniority,
-or earlier in `authorities[]`) is the *surviving branch*. Its leader appends a
-`merge` control entry naming the other branch's epoch and head, then re-slots
-every entry of the other branch, in that branch's order, after the `merge`.
-Entries are unchanged (same bytes, same ids); only their slots are new.
+own epoch, each slotting its own side's entries. When they meet again, the side
+whose leader ranks higher under the mode (earlier seniority, or earlier in
+`authorities[]`) is the *surviving branch*. If one of the two leaders is gone, the
+other one's branch survives.
 
-The
-other branch's slots remain readable as history on members that had them and
-are delivered as an archived branch to members that did not, so a chain
-verifier can still check them. The rule is deterministic - any member given
-both heads computes the same survivor and the same re-slot order - so even
-members that were on neither side converge. What readers see: an entry's
-`(epoch, seq)` can change exactly once, at merge, and only for entries
-written on the losing side during the partition; its entry id never changes.
+First the surviving leader asks whether the other side holds everything it holds. If
+so it was only away. It follows them, and is elected on top of their chain. Nothing is
+merged and no entry moves. Most failovers end this way.
+
+Otherwise its leader takes over what it lacks, in this order:
+
+1. It finds the last record both chains share and reads the other branch from there.
+2. If that branch has control entries of its own, it appends a `merge` entry naming the
+   branch's epoch and head, then those entries. A `leave` waits until the end, so that no
+   author is gone while there are still entries by it.
+3. It re-slots every data entry it does not have, in that branch's order.
+4. Each entry is synced. Only then it answers `merge_ack`.
+
+The other member keeps its chain and slots nothing until that answer. Then it cuts back
+to the last shared record, sets aside what it cuts until all of it has come back, and
+follows. With several members on the other side, the leader takes their offers one after
+the other and passes over entries it already has.
+
+Entries are unchanged (same bytes, same ids); only their slots are new. The old slots of
+the losing branch are not kept. What readers see: an entry's `(epoch, seq)` can change at
+a merge, and only for entries written on the losing side; its entry id never changes.
 Readers that need a stable handle use entry ids ([PRD 0001](0001-journal-core.md)).
+
+What the losing side decided about itself has no second effect: its `settings` and
+checkpoints are re-slotted as no-ops, because the surviving side's settings and cleanup
+count. Its `join` and `leave` entries count, and so do its stale marks. A mark has no
+effect if its target is gone or marks are switched off.
 
 The cost, stated: a writer on the losing side that asked for `write.ack =
 slotted` got a slot that later moved. `slotted` therefore means "ordered
@@ -400,9 +418,11 @@ join-order mechanism), clanker PRD 0011 (admission modes, reused as design).
 |---|---|
 | Leader becomes unreachable | each member that notices runs `leader(...)`; the new leader appends `epoch`; writers forwarded to the old leader time out and retry at the new one |
 | Two members both believe they lead | by construction they are partitioned; each slots its side; merge on heal |
+| The surviving leader disappears during a merge | a member that has cut its chain puts it back and goes on with it; one that has not simply goes on. The next leader starts over |
+| A member crashes during a merge | its next open finds the file `aside` and puts back what was cut, unless everything has come back already |
 | `configured`, no authority live, `fallback = stall` | `append` returns `no_leader`; reads, follows and backfill continue. Shipped 2026-08-31 (`electsNobody`); a `settings` entry is refused the same way, including the one that would end the stall - only a leader may author one, which is what the offline procedure ([RFC 0014](../rfcs/0014-offline-reconfigure.md)) is for |
 | A `join` arrives for a key already a member | refused `already_member`; a key that `left` may rejoin with new seniority |
-| A member presents a chain whose `join` slots differ from ours | its chain fails `prev_slot_hash` at the first divergence; the branch the mode's ranking makes the loser (*Partition and merge*, above) is archived, never accepted as truth |
+| A member presents a chain whose `join` slots differ from ours | its chain fails `prev_slot_hash` at the first divergence; the branch the mode's ranking makes the loser (*Partition and merge*, above) is merged into the other and then cut |
 | `settings` touches `leadership.*` while `reconfigurable = false` | refused by every member, `leadership frozen` |
 | Newcomer cannot reach any member to backfill | stays `syncing`; never eligible; retries with backoff |
 | Authority list names an address no member advertised | that entry matches nobody; `coppiz doctor` warns; election skips it |

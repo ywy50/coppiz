@@ -54,9 +54,10 @@ record. When a PRD needs a new term, add it here in the same commit.
 | **AP / CP** | the two partition postures, from CAP: an AP choice keeps accepting writes during a partition and heals the divergence afterwards (merge); a CP choice refuses writes rather than risk two leaders (`stall`) | PRD 0001, PRD 0003 |
 | **branch** | the slots one side of a partition produced in its own epoch | PRD 0003 |
 | **branch start** | the first slot of a branch - the epoch entry that opened it | PRD 0003 |
-| **common tail** | the last slot before a branch started - the shared prefix both sides of a partition have; a losing branch truncates to it and re-folds the survivor's chain from it | PRD 0003 |
+| **common tail** | the last slot before a branch started - the shared prefix both sides of a partition have; a losing branch truncates to it and re-folds the survivor's chain from it; found by comparing records, never remembered | PRD 0003, ADR 0018 |
 | **surviving branch** | the branch a merge keeps: its leader appends the `merge` entry and the losing branch's entries are re-slotted after it, in that branch's order | PRD 0003 |
-| **archived branch** | a losing branch's original slots after a merge: its entries are re-slotted into the surviving chain, and these slots are kept (delivered to members without them) so the partition stays verifiable; never appended to again; not to be confused with an archival checkpoint | PRD 0003 |
+| **set aside** | what a member cuts off its chains when its branch gives way: one file, `aside`, in the data directory, kept until every entry in it has come back with the other chain, and put back in any other case | PRD 0001, ADR 0018 |
+| **give way** | what the members of a losing branch do: offer their chain, slot nothing until the other leader holds all of it, then cut back and follow | PRD 0003, ADR 0018 |
 | **merge** | the control entry and rule by which the surviving branch re-slots the losing branch's entries after it | PRD 0003 |
 | **re-slot** | giving an unchanged entry a new slot after a merge; its entry id does not change | PRD 0003 |
 | **TTL** | an entry's time to live in ms; 0 = none | PRD 0002 |

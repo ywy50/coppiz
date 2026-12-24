@@ -46,7 +46,11 @@ Update 2026-12-24: twelve releases exist, v0.1.0 to v0.12.0. The next version ad
 a concrete case: its checkpoints leave a control entry alone that a v0.12.0
 member would remove when an author marked it stale
 ([report](../reports/bugs/2026-12-24-marking-a-control-entry-stale-bricks-the-journal.md)),
-so two members on different versions can hold different bytes for it.
+so two members on different versions can hold different bytes for it. The stronger case
+is a split: v0.12.0 loses or doubles entries there, and so does a cluster that still has
+one such member. Until there is a general procedure, a
+[runbook](../runbooks/members-disagree-after-a-split.md#upgrading-a-cluster-that-runs-v0120)
+covers this upgrade.
 
 ## Options considered
 

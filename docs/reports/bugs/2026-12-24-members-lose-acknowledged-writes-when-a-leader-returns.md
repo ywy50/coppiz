@@ -9,12 +9,13 @@
 - **Impact:** wrong reads on those members that stay wrong. In about a third of
   the runs only the returned leader still held the writes, so there was one copy
   left. In one of 14 runs on v0.12.0 an acknowledged write was on no member at all.
-- **Resolution:** open. Present in v0.12.0 and in the unreleased version.
+- **Resolution:** fixed, unreleased (`27756f0`, `277f93c`, `dc73a1d`, `492c2fc`).
+  Present in v0.12.0. All members have to run the new version.
 
 ## Status
 
-Open - 2026-12-24. Reproduced on the published v0.12.0 executable and on the
-unreleased build, in most runs. The cause is not known.
+Fixed, unreleased - 2026-12-24. Reproduced on the published v0.12.0 executable in
+most runs, and on a development build from before the fix.
 
 ## Symptom and impact
 
@@ -37,7 +38,7 @@ Three `coppiz serve` processes on one machine, `cluster.heartbeat_ms = 300` and
 
 Expected: every acknowledged entry on every member. Actual, 14 runs each:
 
-| Outcome | v0.12.0 | Unreleased |
+| Outcome | v0.12.0 | Before the fix |
 |---|---|---|
 | nothing missing anywhere | 2 | 1 |
 | one member lacks the 40 entries from step 3 | 6 | 6 |
@@ -48,38 +49,48 @@ The entries from step 1 were never missing. Members that lacked the 40 also lack
 the entries of step 5. In one v0.12.0 run one of those was missing on all three. A
 write in step 5 got no answer in 5 of 14 runs with either version.
 
-The runs were too few to tell the two versions apart.
+The second column is a development build that had everything but this fix. The runs
+were too few to tell the two apart.
 
 ## Root cause
 
-Not known. The old leader outranks the new one by seniority, so its return makes
-the other two the losing side of a merge: they drop their branch and fetch the
-survivor's. The deterministic simulator heals a partition of three members
-(`LoopWorld: a three-member partition elects a second leader and heals`). It does
-not kill and restart a member.
+The returning leader outranks the new one, so the other two have to give way and hand
+over what they wrote. Four mistakes in how the node loop did that:
+
+- While the leader merged one member's branch, the offer of the second was ignored.
+- A branch that two members brought was slotted twice, or without end.
+- The giving member could cut its control chain before the leader had read it.
+- The point where the chains parted was remembered from the last election, which is
+  wrong after a restart or a second split.
+
+There was a fifth, for a moment only: between cutting its chain and fetching the other
+one a member lacks its own entries. If the leader disappeared then, it went on without
+them.
 
 ## Resolution
 
-None yet. Until there is one, compare `coppiz head` on every member after a
-failover, and keep the returned leader's directory: it may be the only complete
-one. A member that stays behind would have to fetch the journal again as a new
-member with an empty directory. That recovery was not tried here.
+Nobody drops anything before the leader of the chain that stays has said that it holds
+all of it, and what is cut stays in a file until it has come back
+([ADR 0018](../../adrs/0018-settle-a-split-without-dropping-anything-first.md)). A leader
+that was only away follows first and is then elected again, so this scenario mostly needs
+no merge any more.
+
+A cluster in which one member still runs v0.12.0 can lose or double entries in a split.
+Upgrade every member while the cluster is whole.
 
 ## Verification
 
-The runs above.
+@VERIFY@
 
 ## Follow-up
 
-- The scenario belongs into the simulator, where it is deterministic.
-- Whether the missing answers have the cause of
-  [the waiting write](2026-12-24-write-on-a-follower-can-wait-forever.md) is not
-  established.
+None. Clusters of more than five members were not tested.
 
 ## References
 
 - Investigation: none
-- Code: `src/cluster/node.zig` (`onDivergence`, `becomeLoser`, `onMergeAck`)
+- Code: `src/cluster/node.zig`, section "settling a split"
+- Fix: `27756f0`, `277f93c`, `dc73a1d`, `492c2fc`
 - Spec: [PRD 0003](../../prds/0003-membership-and-leadership.md) G7
 - Related: [a three-member merge strands the losing branch's follower](2026-08-30-three-member-merge-strands-the-losing-follower.md),
   resolved in August

@@ -71,6 +71,10 @@ sound and cross-chain comparisons are avoided.
 
 None.
 
+The rule still refused checkpoints written before a merge by a member whose clock is
+ahead. It binds only the leader that writes one since
+[2026-12-24](2026-12-24-settle-rule-refuses-checkpoints-already-in-the-chain.md).
+
 ## References
 
 - Code: src/journal/chain.zig (`applyCheckpoint`)

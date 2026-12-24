@@ -236,11 +236,19 @@ retroactively remove entries appended before it):
 a partition names slots of *its* epoch. After a merge, the surviving chain
 contains both sides' checkpoints; each removes only what its own fold says it
 removes, so nothing is removed twice and nothing that the other side slotted
-later is touched. A checkpoint is never emitted for slots newer than the last
+later is touched.
+
+A checkpoint is never emitted for slots newer than the last
 `merge` until `merge.settle_ms` has passed (default and bounds [OQ
 60](../research/0008-merge-settle-default.md)) - the conservative rule that
 keeps a just-healed cluster from deleting the other side's fresh writes on a
-clock it did not stamp.
+clock it did not stamp. The rule binds the leader that is about to write a
+checkpoint. One that is in the chain already is never refused by it, whatever its
+time stamp says.
+
+A stale mark from the losing side counts after the merge, on every member. A
+checkpoint from that side is slotted again without effect. If that side had erased an
+entry before the merge, the entry is not brought back.
 
 **Dependencies.** PRD 0001 (`checkpoint`, `stale` kinds; fold), PRD 0003
 (leader, merge), PRD 0004 (settings entries).
