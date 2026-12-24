@@ -1357,6 +1357,25 @@ pub const LoopWorld = struct {
         return wall_ms orelse journal.wallClock(io);
     }
 
+    /// How far each node's time of day is off.
+    threadlocal var skew_ms: [5]i64 = @splat(0);
+
+    fn clockOf(i: usize) *const fn (std.Io) i64 {
+        const Skewed = struct {
+            fn clock(comptime n: usize) *const fn (std.Io) i64 {
+                return &struct {
+                    fn now(io: std.Io) i64 {
+                        return wallClock(io) + skew_ms[n];
+                    }
+                }.now;
+            }
+        };
+        return switch (i) {
+            inline 0...4 => |n| Skewed.clock(n),
+            else => &wallClock,
+        };
+    }
+
     const Wire = struct {
         frames: std.ArrayListUnmanaged([]u8) = .empty,
     };
@@ -1461,7 +1480,7 @@ pub const LoopWorld = struct {
             const dd = try tmp.dir.openDir(io, "data", .{ .iterate = true });
             const node = try journal.Node.open(allocator, io, dd, .{
                 .fsync = .never,
-                .now = &wallClock,
+                .now = clockOf(i),
             });
             // `ClusterNode` borrows the address; it has to outlive the node.
             const address = try std.fmt.allocPrint(allocator, "sim-{d}", .{i});
@@ -1511,7 +1530,7 @@ pub const LoopWorld = struct {
         n.node = journal.Node.open(self.allocator, self.io, dd, .{
             .fsync = .never,
             .replay_forward = true,
-            .now = &wallClock,
+            .now = clockOf(i),
         }) catch |err| std.debug.panic("node {d} does not open: {s}", .{ i, @errorName(err) });
         n.cn = try self.startLoop(n.node, n.address);
         const id = try n.cn.simRegisterConn(self.connFor(i, i), false);
@@ -2236,18 +2255,25 @@ fn splitWorld(seed: u64) !usize {
     const erases = seed % 3 == 2;
     LoopWorld.wall_ms = 1_700_000_000_000;
     defer LoopWorld.wall_ms = null;
+    // In some the clocks do not agree, and in some the last member joins late.
+    if (seed % 5 == 4) for (&LoopWorld.skew_ms) |*ms| {
+        ms.* = random.intRangeAtMost(i64, -8000, 8000);
+    };
+    defer LoopWorld.skew_ms = @splat(0);
+    const early = if (seed % 7 == 6) count - 1 else count;
     var world = try LoopWorld.init(test_alloc, owned.io(), count, &genesis);
     defer world.deinit();
     world.tick_advance_ms = 100;
     // What the nodes answer their clients stays on that wire, to be read.
     for (0..count) |i| world.links.items[world.wireIndex(i, i)] = true;
-    for (1..count) |i| {
+    for (early..count) |i| for (0..early) |j| world.sever(i, j);
+    for (1..early) |i| {
         try world.connect(i, 0);
         for (0..12) |_| try world.tick();
         for (1..i) |j| try world.connect(i, j);
         for (0..4) |_| try world.tick();
     }
-    try world.assertConverged();
+    try world.assertConvergedAmong(([_]usize{ 0, 1, 2, 3, 4 })[0..early]);
     for (0..count) |i| try world.sayHello(i);
     const jid = world.nodes.items[0].node.journalIdByName("main").?;
     const kept = if (erases and random.boolean()) "none" else "header";
@@ -2264,7 +2290,7 @@ fn splitWorld(seed: u64) !usize {
             try world.deliverOwn(0, .{ .settings = .{ .journal = "main", .changes = changes } });
             try world.tick();
         }
-        const settings = &world.nodes.items[count - 1].node.journals.get(jid).?.fold.settings;
+        const settings = &world.nodes.items[early - 1].node.journals.get(jid).?.fold.settings;
         const every = settings.getU64(schema.keyIndex("checkpoint.every_ms").?);
         try std.testing.expectEqual(700, every);
     }
