@@ -467,6 +467,11 @@ pub const Store = struct {
     detached: bool = false,
     journals: std.AutoHashMap([16]u8, *JournalDir),
     queue_replays: bool = false,
+    /// A fold and its file have gone apart: one has a record that the other
+    /// has not. What was written now would chain to a record that is not there,
+    /// and no open would take the journal again. So nothing is, until an open
+    /// has read the files.
+    broken: bool = false,
     /// Tests shrink this to put a window's edge inside every record.
     window: u64 = segment_window,
 
@@ -690,6 +695,7 @@ pub const Store = struct {
         sl: *const slot.Slot,
         en: *const entry.Entry,
     ) !void {
+        if (self.broken) return error.StoreBroken;
         const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
         if (jd.head_records_len >= self.seal_threshold) try self.sealHead(jd);
 
@@ -699,18 +705,28 @@ pub const Store = struct {
         segment.encodeRecordHead(sl, en, &record_head);
 
         const offset = segment.header_len + jd.head_records_len;
+        errdefer self.takeBack(head.file, offset);
         try writeRecord(head.file, self.io, &record_head, en.payload, offset);
-        if (head.digest) |*hash| {
-            hash.update(&record_head);
-            hash.update(en.payload);
-        }
+        if (self.fsync == .every) try head.file.sync(self.io);
         if (!self.streaming) try jd.index.put(sl.position(), .{
             .segment = jd.segments.items.len - 1,
             .offset = offset,
         });
+        if (head.digest) |*hash| {
+            hash.update(&record_head);
+            hash.update(en.payload);
+        }
         jd.head_records_len += size;
         head.records_len = jd.head_records_len;
-        if (self.fsync == .every) try head.file.sync(self.io);
+    }
+
+    /// Takes away what an append that failed has left in the file, also when it
+    /// was the sync that did: the disk may then never get those bytes, and
+    /// the next sync would not say so. The next append writes all of them anew.
+    fn takeBack(self: *Store, file: std.Io.File, len: u64) void {
+        file.setLength(self.io, len) catch {
+            self.broken = true;
+        };
     }
 
     /// Appends consecutive records with the bytes, segment rolls and index
@@ -728,6 +744,7 @@ pub const Store = struct {
         records: []const segment.Record,
         buf: []u8,
     ) !void {
+        if (self.broken) return error.StoreBroken;
         const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
         const policy = self.fsync;
         if (policy == .every) self.fsync = .batched;
@@ -781,6 +798,7 @@ pub const Store = struct {
         position: slot.Position,
         record: []const u8,
     ) !void {
+        if (self.broken) return error.StoreBroken;
         const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
         if (record.len < segment.record_prefix_len) return error.BadRecord;
         // usize arithmetic: `record_prefix_len` is a comptime_int, so a bare
@@ -793,15 +811,16 @@ pub const Store = struct {
 
         const head = &jd.segments.items[jd.segments.items.len - 1];
         const offset = segment.header_len + jd.head_records_len;
+        errdefer self.takeBack(head.file, offset);
         try head.file.writePositionalAll(self.io, record, offset);
-        if (head.digest) |*hash| hash.update(record);
+        if (self.fsync == .every) try head.file.sync(self.io);
         try jd.index.put(position, .{
             .segment = jd.segments.items.len - 1,
             .offset = offset,
         });
+        if (head.digest) |*hash| hash.update(record);
         jd.head_records_len += size;
         head.records_len = jd.head_records_len;
-        if (self.fsync == .every) try head.file.sync(self.io);
     }
 
     /// Seals the head segment (recorded hash) and opens the next one.
@@ -823,7 +842,9 @@ pub const Store = struct {
         // count no longer bounds the names (bug
         // 2026-08-28-segment-ordinal-collision-after-compact). The ordinal
         // is consumed even if the create fails below — skipping a number is
-        // harmless, reusing one is data loss.
+        // harmless, reusing one is data loss. Only once the file of a step
+        // that failed is gone does its number come back: left there, without
+        // records or even a header, it would stand between two segments.
         const ordinal = jd.next_ordinal;
         jd.next_ordinal += 1;
         const name_buf = try std.fmt.allocPrint(self.allocator, "seg-{d:0>8}", .{ordinal});
@@ -832,6 +853,11 @@ pub const Store = struct {
             .read = true,
             .permissions = data_file_perm,
         });
+        errdefer if (jd.dir.deleteFile(self.io, name_buf)) {
+            jd.next_ordinal = ordinal;
+        } else |_| {
+            self.broken = true;
+        };
         errdefer file.close(self.io);
 
         const header = try self.readSegmentHeader(&jd.segments.items[0]);
@@ -3295,6 +3321,85 @@ test "a stream of a long segment keeps to its window" {
     var seen: usize = 0;
     try store.streamFrom(journal_id, .{ .epoch = 0, .seq = 0 }, &seen, Walk.cb);
     try std.testing.expectEqual(count, seen);
+}
+
+test "an append that the disk fails leaves the store as it was" {
+    const id = "0123456789abcdef".*;
+    const payload: [9000]u8 = @splat('x');
+    var buf: [10_000]u8 = undefined;
+    for ([_]bool{ false, true }) |encoded| for ([_]bool{ false, true }) |on_sync| {
+        var env = TestEnv.init();
+        defer env.deinit();
+        const store = try Store.open(test_alloc, TestIo.init(1 << 20), try env.dataDir(), .{});
+        {
+            defer store.deinit();
+            try store.createJournal(id, @splat(0));
+            try store.append(id, &testSlot(1), &testEntry(1, "one"));
+            try store.trackPrefix(id);
+            const seg = &store.journals.get(id).?.segments.items[0];
+            const len = try seg.file.length(tio);
+            const big = testEntry(2, &payload);
+            const size = segment.recordSize(&testSlot(2), &big);
+            segment.encodeRecord(&testSlot(2), &big, buf[0..size]);
+            if (on_sync) TestIo.sync_fails = true else TestIo.room = 5000;
+            const at = testSlot(2).position();
+            const failed = if (encoded)
+                store.appendRecord(id, at, buf[0..size])
+            else
+                store.append(id, &testSlot(2), &big);
+            try std.testing.expectError(
+                if (on_sync) error.InputOutput else error.NoSpaceLeft,
+                failed,
+            );
+            try std.testing.expectEqual(len, try seg.file.length(tio));
+            try std.testing.expectEqual(null, try store.read(id, at, &buf));
+            TestIo.sync_fails = false;
+            TestIo.room = 1 << 20;
+            // Its place, and the running hash, are free for the next one.
+            try store.append(id, &testSlot(2), &testEntry(2, "two"));
+            const parts = try store.capturePrefix(id);
+            defer test_alloc.free(parts);
+            const all = try test_alloc.alloc(u8, @intCast(parts[0].size));
+            defer test_alloc.free(all);
+            try std.testing.expectEqual(all.len, try seg.file.readPositionalAll(tio, all, 0));
+            var hash = Sha256.init(.{});
+            hash.update(all);
+            try std.testing.expectEqualSlices(u8, &hash.finalResult(), &parts[0].digest);
+        }
+        const again = try env.openStore();
+        defer again.deinit();
+        try std.testing.expectEqual(2, again.recordCount(id));
+        const rec = (try again.read(id, testSlot(2).position(), &buf)).?;
+        try std.testing.expectEqualStrings("two", rec.entry.?.payload);
+    };
+}
+
+test "a segment that the disk does not let start leaves no file between two others" {
+    const id = "0123456789abcdef".*;
+    for (0..segment.seal_len + segment.header_len + 1) |room| {
+        var env = TestEnv.init();
+        defer env.deinit();
+        {
+            const store = try Store.open(test_alloc, TestIo.init(1 << 20), try env.dataDir(), .{
+                .seal_threshold = 1000,
+            });
+            defer store.deinit();
+            try store.createJournal(id, @splat(0));
+            const payload: [1000]u8 = @splat('x');
+            try store.append(id, &testSlot(1), &testEntry(1, &payload));
+            TestIo.room = room;
+            const second = testEntry(2, "second");
+            try std.testing.expectError(error.NoSpaceLeft, store.append(id, &testSlot(2), &second));
+            TestIo.room = 1 << 20;
+            try store.append(id, &testSlot(2), &second);
+            const segments = store.journals.get(id).?.segments.items;
+            try std.testing.expectEqual(2, segments.len);
+            try std.testing.expectEqual(2, segments[1].ordinal);
+        }
+        const again = try env.openStore();
+        defer again.deinit();
+        try std.testing.expectEqual(2, again.recordCount(id));
+    }
 }
 
 test "a stream refuses a shortened segment before its first record" {

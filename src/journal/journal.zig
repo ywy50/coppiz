@@ -396,8 +396,12 @@ pub const Node = struct {
 
         // 2. Slot as leader and append to the store.
         const sl = try self.slotFor(fold, &en);
+        const facts = try fold.admitData(&self.control, &sl, &en, .live, false);
         try self.store.append(journal_id, &sl, &en);
-        try fold.applyData(&self.control, &sl, &en);
+        fold.registerData(&sl, &en, &facts) catch |err| {
+            self.store.broken = true;
+            return err;
+        };
         try self.queue.clear();
         self.notifyFollowers(journal_id, &sl, &en);
         return en.id();
@@ -502,6 +506,7 @@ pub const Node = struct {
         try staged.await(self.io);
         // Failure closes this exclusive writer. The synced queue recovers
         // any suffix missing from the segment on the next open.
+        errdefer self.store.broken = true;
         try fold.applyBatch(&self.control, records, .group);
         try self.store.appendGroup(jid, records, buf);
         try self.queue.clear();
@@ -650,8 +655,7 @@ pub const Node = struct {
         en.signature = (try entry.sign(self.keypair, &en)).toBytes();
         const sl = try self.slotAt(SlotCursor.from(fold), &en, now_ms);
 
-        try fold.applyData(&self.control, &sl, &en);
-        try self.store.append(journal_id, &sl, &en);
+        try self.foldAndStore(fold, &sl, &en);
         self.notifyFollowers(journal_id, &sl, &en);
         try self.compactRemoved(fold, removed);
         return .{ .sl = sl, .en = en };
@@ -825,13 +829,29 @@ pub const Node = struct {
         };
         en.signature = (try entry.signWith(try self.key(), &en)).toBytes();
         const sl = try self.slotFor(fold, &en);
-        if (fold.is_control) {
-            try fold.applyControl(&sl, &en);
-        } else {
-            try fold.applyData(&self.control, &sl, &en);
-        }
-        try self.store.append(fold.journal_id, &sl, &en);
+        try self.foldAndStore(fold, &sl, &en);
         self.notifyFollowers(fold.journal_id, &sl, &en);
+    }
+
+    /// For a record whose checks and effects are one step in the fold. On any
+    /// error but a refusal the fold may have it, in full or in part, and the
+    /// store has not.
+    fn foldAndStore(
+        self: *Node,
+        fold: *chain.FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+    ) !void {
+        const folded = if (fold.is_control)
+            fold.applyControl(sl, en)
+        else
+            fold.applyData(&self.control, sl, en);
+        folded catch |err| {
+            if (chain.refusalName(err) == null) self.store.broken = true;
+            return err;
+        };
+        errdefer self.store.broken = true;
+        try self.store.append(fold.journal_id, sl, en);
     }
 
     // -- open-time folding ---------------------------------------------------
@@ -851,6 +871,29 @@ pub const Node = struct {
         reslotted: bool,
         record: ?[]const u8,
     ) !void {
+        var apart = false;
+        self.foldRecord(journal_id, sl, en, reslotted, record, &apart) catch |err| {
+            // Running out of memory can leave part of a record in the fold.
+            if (apart or err == error.OutOfMemory) self.store.broken = true;
+            return err;
+        };
+        if (!self.keep_queued and std.mem.eql(u8, &en.author, &self.member_id)) {
+            self.queue.remove(journal_id, en.id()) catch {};
+        }
+        self.notifyFollowers(journal_id, sl, en);
+    }
+
+    /// Sets `apart` while one of the two, fold and file, has the record and the
+    /// other has not.
+    fn foldRecord(
+        self: *Node,
+        journal_id: [16]u8,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        reslotted: bool,
+        record: ?[]const u8,
+        apart: *bool,
+    ) !void {
         // A member with no chain yet folds its first record — the genesis —
         // into the control fold, which adopts the founder's journal id; a
         // chainless member cannot know the control id before that.
@@ -863,6 +906,7 @@ pub const Node = struct {
             } else {
                 try self.control.applyControl(sl, en);
             }
+            apart.* = true;
             if (en.kind == .genesis) {
                 // Bootstrap: this genesis founds the control journal's store
                 // directory and names the group (PRD 0006).
@@ -888,6 +932,21 @@ pub const Node = struct {
             }
         } else {
             const js = self.journals.get(journal_id) orelse return error.UnknownJournal;
+            if (en.kind == .data) {
+                // The file first: a disk that refuses the record then leaves
+                // everything as it was, and the next one gets its place.
+                const origin: chain.FoldState.Origin = if (reslotted)
+                    .reslotted
+                else if (record == null or self.slotting)
+                    .live
+                else
+                    .accepted;
+                const verified = self.checked and !reslotted;
+                const facts = try js.fold.admitData(&self.control, sl, en, origin, verified);
+                try self.storeRecord(journal_id, sl, en, record);
+                apart.* = true;
+                return js.fold.registerData(sl, en, &facts);
+            }
             if (reslotted) {
                 try js.fold.applyDataReslotted(&self.control, sl, en);
             } else if (self.checked) {
@@ -903,6 +962,7 @@ pub const Node = struct {
             } else {
                 try js.fold.applyData(&self.control, sl, en);
             }
+            apart.* = true;
             // A re-slotted checkpoint is a no-op (OQ 33): the losing
             // branch's cleanup already served its purpose there, and the
             // survivor's own checkpoint cadence removes the bytes (bug
@@ -921,20 +981,25 @@ pub const Node = struct {
                 );
             }
         }
-        // The store write uses the wire's own record bytes when the caller
-        // has them (a broadcast slot or a sync page carries the exact
-        // on-disk form): appending them verbatim skips a re-encode and its
-        // CRC. The local paths (leader authoring, open-time folds) pass null
-        // and encode as before.
+        try self.storeRecord(journal_id, sl, en, record);
+    }
+
+    /// The store write uses the wire's own record bytes when the caller has
+    /// them (a broadcast slot or a sync page carries the exact on-disk form):
+    /// appending them verbatim skips a re-encode and its CRC. The local paths
+    /// (leader authoring, open-time folds) pass null and encode as before.
+    fn storeRecord(
+        self: *Node,
+        journal_id: [16]u8,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        record: ?[]const u8,
+    ) !void {
         if (record) |raw| {
             try self.store.appendRecord(journal_id, sl.position(), raw);
         } else {
             try self.store.append(journal_id, sl, en);
         }
-        if (!self.keep_queued and std.mem.eql(u8, &en.author, &self.member_id)) {
-            self.queue.remove(journal_id, en.id()) catch {};
-        }
-        self.notifyFollowers(journal_id, sl, en);
     }
 
     /// Creates the store directory for a journal the control fold just

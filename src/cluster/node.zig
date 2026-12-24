@@ -595,6 +595,8 @@ pub const ClusterNode = struct {
     tick_ms: std.atomic.Value(u32) = std.atomic.Value(u32).init(100),
     /// Set by `stop`; the loop exits on the next event once it is set.
     stopped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// It was an error that stopped the loop, not a request.
+    failed: std.atomic.Value(bool) = .init(false),
     /// Set by the loop task itself when it returns. `waitForStop` waits for
     /// this — not `stopped` — before cancelling the group: a cancel must
     /// never land while the loop is mid-event (it runs the store and the
@@ -1129,11 +1131,18 @@ pub const ClusterNode = struct {
             if (leads) {
                 _ = self.slotAndBroadcast(&en, false) catch |err| {
                     refused = true;
+                    // Not a verdict on this entry: it is tried again, and those
+                    // behind it wait, or it would never be slotted.
+                    if (mayPass(err)) {
+                        self.backlog = true;
+                        self.refused_at = null;
+                    }
                     // The embedded host's completion and the wire client's
                     // ack are resolved on both outcomes, with the refusal on
                     // the error path — otherwise the host hangs (bug
                     // 2026-08-29-reforward-queue-loses-local-completion).
                     self.refusePending(en.scopedId(), clientRefusalName(err));
+                    if (self.backlog) break;
                     continue;
                 };
                 self.completePendingFor(&en);
@@ -1242,6 +1251,11 @@ pub const ClusterNode = struct {
         self.grouping = true;
         var skipping = false;
         while (true) {
+            // Not one event more: the next start finds out what the files hold.
+            if (self.node.store.broken) {
+                self.commit(); // which refuses whatever still waits
+                return self.fatal();
+            }
             if (skipping and self.stirred) {
                 skipping = false;
                 self.mailbox.resumeTicks(self.io);
@@ -1251,6 +1265,7 @@ pub const ClusterNode = struct {
                 // Nobody else is waiting to join the group.
                 self.commit();
                 self.trim();
+                if (self.node.store.broken) continue;
                 break :ev self.mailbox.wait(self.io) catch return;
             };
             if (!staysInGroup(ev)) {
@@ -1350,6 +1365,7 @@ pub const ClusterNode = struct {
     /// Fatal errors stop the loop; `waitForStop` (the CLI's serve) only
     /// unblocks once `stopped` is set, so this must go through `stop`.
     fn fatal(self: *ClusterNode) void {
+        self.failed.store(true, .release);
         self.stop();
     }
 
@@ -1944,6 +1960,8 @@ pub const ClusterNode = struct {
             refused: bool,
             /// Something other than a verdict of the fold stopped an entry.
             again: bool = false,
+            /// It may work the next time, so those behind it have to wait.
+            waits: bool = false,
         };
         const refused = if (self.refused_at) |at| at == self.chainStamp() else false;
         var ctx = Ctx{ .self = self, .refused = refused };
@@ -1957,7 +1975,7 @@ pub const ClusterNode = struct {
                     c.self.completePendingFor(en);
                     return;
                 }
-                if (c.refused) return;
+                if (c.refused or c.waits) return;
                 _ = c.self.slotAndBroadcast(en, false) catch |err| {
                     // A refusal is this entry's, not the node's: a bare
                     // `try` here left the queue scan and reached `onTick`'s
@@ -1968,6 +1986,7 @@ pub const ClusterNode = struct {
                     // on; both queue-drain paths now do (bug
                     // 2026-08-28-sweep3-slotqueued-refusal-fatal).
                     if (chain.refusalName(err) == null) c.again = true;
+                    c.waits = mayPass(err);
                     c.self.refusePending(en.scopedId(), clientRefusalName(err));
                     return;
                 };
@@ -2785,17 +2804,24 @@ pub const ClusterNode = struct {
             self.backlog = true;
         } else if (self.backlog) {
             self.reforwardQueue() catch {};
+            // The disk failed an earlier one. Its number would be passed by.
+            if (self.backlog and !self.aside) {
+                for (group) |*w| self.refuseWrite(w.origin, "failed");
+                return;
+            }
         }
         const queued, const failure = self.queueAll(group);
         if (!self.isLeader()) self.forwardAll(group[0..queued]);
-        const done = if (self.isLeader()) self.slotAll(group[0..queued]) else queued;
-        if (done < queued) {
-            // The disk failed the one before. Alone, the rest would not even
-            // be in the queue yet.
+        const failing = if (self.isLeader()) self.slotAll(group[0..queued]) else null;
+        if (failing) |i| {
+            // The disk failed that one, and it is refused. Alone, the rest
+            // would not even be in the queue yet.
             var bytes: u64 = 0;
-            for (group[done..queued]) |*w| bytes += queueSize(&w.en);
-            self.node.queue.cut(bytes) catch {};
-            return self.writeSingly(group[done..]);
+            for (group[i..queued]) |*w| bytes += queueSize(&w.en);
+            self.node.queue.cut(bytes) catch {
+                self.node.store.broken = true;
+            };
+            return self.writeSingly(group[i + 1 ..]);
         }
         const err = failure orelse return;
         // The first one that is not in the queue is refused, and its number is
@@ -2841,15 +2867,7 @@ pub const ClusterNode = struct {
             if (q.exchange(self.trims.items, all)) {
                 self.trims.clearRetainingCapacity();
                 return .{ all.len, null };
-            } else |err| if (err == error.NotDurable) {
-                // A sync that fails refuses the first write that meets it,
-                // and leaves that one in the file.
-                const policy = q.fsync;
-                q.fsync = .never;
-                defer q.fsync = policy;
-                q.append(&all[0]) catch |e| return .{ 0, e };
-                return .{ 0, err };
-            }
+            } else |err| if (err == error.NotDurable) return .{ 0, err };
             // Otherwise it was only this way of writing them that failed.
         }
         for (all, 0..) |*en, i| q.append(en) catch |err| return .{ i, err };
@@ -2898,9 +2916,9 @@ pub const ClusterNode = struct {
     /// the open refuses as damage. The queue would have the entries of this
     /// member, but not say whether anyone has been told of their slots.
     ///
-    /// Returns how many it got to: all, unless the disk failed one of mine.
-    fn slotAll(self: *ClusterNode, group: []const Write) usize {
-        if (group.len == 0) return 0;
+    /// Returns which of mine the disk failed, if it did. It got no further.
+    fn slotAll(self: *ClusterNode, group: []const Write) ?usize {
+        if (group.len == 0) return null;
         var records: [max_group]segment.Record = undefined;
         var ok: [max_group]bool = @splat(false);
         const ready = group.len > 1 and self.slotAhead(group, records[0..group.len], &ok);
@@ -2917,11 +2935,11 @@ pub const ClusterNode = struct {
                     .forward => |conn_id| if (!refused or err == error.UnknownAuthor) {
                         if (self.conns.getPtr(conn_id)) |cs| cs.forwards_to = nowhere;
                     },
-                    else => if (!refused) return i + 1,
+                    else => if (!refused) return i,
                 }
             };
         }
-        return group.len;
+        return null;
     }
 
     /// Fills in the slots a group gets if none of it is refused, and checks
@@ -3413,6 +3431,12 @@ pub const ClusterNode = struct {
         const epoch_state = self.node.control.epoch orelse return null;
         const ms = self.members.get(epoch_state.leader) orelse return null;
         return ms.conn_id;
+    }
+
+    /// Whether it was the disk or the memory that failed an entry, and not
+    /// something about the entry itself.
+    fn mayPass(err: anyerror) bool {
+        return chain.refusalName(err) == null and err != error.UnknownJournal;
     }
 
     fn clientRefusalName(err: anyerror) []const u8 {
@@ -3998,8 +4022,9 @@ pub const ClusterNode = struct {
         const slot_leader = self.node.control.memberById(sl.leader) orelse
             return error.NotLeader;
         try chain.FoldState.verifySlotSignature(slot_leader, sl);
-        try fold.advanceHead(sl);
+        try fold.checkChainContinuity(sl);
         try self.node.store.appendRecord(journal_id, sl.position(), record);
+        try fold.advanceHead(sl);
         return true;
     }
 
@@ -5080,6 +5105,7 @@ pub const ClusterNode = struct {
 
 const test_alloc = std.testing.allocator;
 const tio = std.testing.io;
+const TestIo = store.TestIo;
 
 test "unavailable network workers drop the connection and schedule a dial retry" {
     var owned = std.Io.Threaded.init(test_alloc, .{ .concurrent_limit = .nothing });
@@ -9306,6 +9332,31 @@ const Leader = struct {
         return tmp;
     }
 
+    fn append(self: *Leader, payload: []const u8) !void {
+        try self.cn.onAppend(1, .{ .journal = "main", .payload = payload, .ttl_ms = 0 });
+    }
+
+    /// That another open of the files as they are finds these in the journal.
+    fn expectReopened(self: *Leader, payloads: []const []const u8) !void {
+        const lock = self.node.store.lock_file;
+        lock.unlock(tio);
+        defer _ = lock.tryLock(tio, .exclusive) catch {};
+        const data = try self.tmp.dir.openDir(tio, "data", .{ .iterate = true });
+        const node = try journal.Node.open(test_alloc, tio, data, .{ .now = &ckptFakeClock });
+        defer node.deinit();
+        const Ctx = struct { want: []const []const u8, at: usize = 0 };
+        var ctx = Ctx{ .want = payloads };
+        const first = slot.Position{ .epoch = 1, .seq = 1 };
+        try node.store.streamFrom(self.jid, first, &ctx, struct {
+            fn cb(c: *Ctx, _: *const slot.Slot, en: ?*const entry.Entry) anyerror!void {
+                try std.testing.expect(c.at < c.want.len);
+                try std.testing.expectEqualStrings(c.want[c.at], en.?.payload);
+                c.at += 1;
+            }
+        }.cb);
+        try std.testing.expectEqual(payloads.len, ctx.at);
+    }
+
     fn segment1(self: *Leader) ![]u8 {
         var buf: [80]u8 = undefined;
         const path = try std.fmt.bufPrint(&buf, "data/{x}/seg-00000001", .{self.jid});
@@ -9395,8 +9446,8 @@ test "a group whose sync fails acks nothing and broadcasts nothing" {
         SyncIo.passing = passing;
         n.cn.commit();
         SyncIo.passing = std.math.maxInt(usize);
-        // None is lost either: the queue still has them, as it had the one.
-        try std.testing.expect(n.node.queue.queued_bytes != 0);
+        // Refused is refused: none of them comes back later.
+        try std.testing.expectEqual(0, n.node.queue.queued_bytes);
     }
     try std.testing.expectEqual(0, n.wires[Leader.member].frames.items.len);
     try std.testing.expectEqual(6, n.wires[1].frames.items.len);
@@ -9967,7 +10018,7 @@ test "a disk that fails some syncs refuses the same writes whether or not they s
     };
 }
 
-test "a write whose sync fails stays queued though the ones behind it are done" {
+test "a write whose sync fails is in neither file, and the ones behind it are done" {
     var template = try Leader.template();
     defer template.cleanup();
     const io = SyncIo.init();
@@ -9993,14 +10044,98 @@ test "a write whose sync fails stays queued though the ones behind it are done" 
         try std.testing.expectEqualStrings(refusal, msg.ack.refusal);
     }
     try std.testing.expectEqual(2, n.wires[Leader.member].frames.items.len);
-    var seen: usize = 0;
-    try n.node.queue.scan(&seen, struct {
-        fn cb(c: *usize, left: *const entry.Entry) anyerror!void {
-            try std.testing.expectEqualStrings("first", left.payload);
-            c.* += 1;
+    try std.testing.expectEqual(0, n.node.queue.queued_bytes);
+    try n.expectReopened(&.{ "second", "third" });
+}
+
+test "what a leader acknowledges behind a write the disk refused is in the journal" {
+    // The fold had the refused record and the file had not. The next ones fit,
+    // chained to it, were acknowledged - and no open took the journal again.
+    var template = try Leader.template();
+    defer template.cleanup();
+    const big: [30_000]u8 = @splat('x');
+    for ([_]bool{ false, true }) |grouping| for ([_]bool{ false, true }) |forwarded| {
+        var n: Leader = undefined;
+        try n.init(template.dir, TestIo.init(1 << 20));
+        defer n.deinit();
+        n.cn.grouping = grouping;
+        try n.append("before");
+        n.cn.commit();
+        // The queue has room for the big one, the segment has not.
+        const en = try n.cn.signedEntry(.data, n.jid, &big, 0);
+        if (forwarded) {
+            TestIo.room = big.len / 2;
+            try std.testing.expectError(error.NoSpaceLeft, n.cn.slotAndBroadcast(&en, false));
+        } else {
+            TestIo.room = big.len * 3 / 2;
+            try n.append(&big);
+            try n.append("next");
+            n.cn.commit();
         }
-    }.cb);
-    try std.testing.expectEqual(1, seen);
+        TestIo.room = 1 << 20;
+        try n.append("after");
+        n.cn.commit();
+        n.cn.trim();
+        try std.testing.expect(!n.node.store.broken);
+        try std.testing.expectEqual(0, n.node.queue.queued_bytes);
+        // "next" did not fit either: the big one had filled the disk.
+        try n.expectReopened(&.{ "before", "after" });
+    };
+}
+
+test "a control record the disk refuses ends the member, and the journal opens again" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var n: Leader = undefined;
+    try n.init(template.dir, TestIo.init(1 << 20));
+    defer n.deinit();
+    n.cn.grouping = true;
+    try n.append("before");
+    n.cn.commit();
+    TestIo.room = 100;
+    try std.testing.expectError(
+        error.NoSpaceLeft,
+        n.cn.appendEpoch(.leader_lost),
+    );
+    TestIo.room = 1 << 20;
+    // Room again, but nothing may be written behind the missing record.
+    try n.append("after");
+    try std.testing.expect(n.cn.mailbox.post(tio, .tick));
+    try n.cn.loopMain();
+    try std.testing.expect(n.cn.stopped.load(.acquire));
+    var msg = try message.decode(test_alloc, n.wires[1].frames.items[1]);
+    defer msg.deinit(test_alloc);
+    try std.testing.expectEqualStrings("failed", msg.ack.refusal);
+    try n.expectReopened(&.{"before"});
+}
+
+test "a queued entry the disk refuses is not passed by the ones behind it" {
+    var template = try Leader.template();
+    defer template.cleanup();
+    var n: Leader = undefined;
+    try n.init(template.dir, TestIo.init(1 << 20));
+    defer n.deinit();
+    const big: [3000]u8 = @splat('q');
+    for ([_][]const u8{ &big, "small" }) |payload| {
+        const en = try n.cn.signedEntry(.data, n.jid, payload, 0);
+        try n.cn.noteBuilt(n.jid, en.author_seq);
+        try n.node.queue.append(&en);
+    }
+    TestIo.room = 1000;
+    try n.cn.slotQueuedEntries();
+    TestIo.room = 1000;
+    try n.cn.reforwardQueue();
+    // Nor by a new one, while it still does not fit.
+    TestIo.room = 1000;
+    try n.append("new");
+    n.cn.commit();
+    try std.testing.expectEqual(0, n.wires[Leader.member].frames.items.len);
+    TestIo.room = 1 << 20;
+    try n.append("newer");
+    n.cn.commit();
+    n.cn.trim();
+    try std.testing.expectEqual(0, n.node.queue.queued_bytes);
+    try n.expectReopened(&.{ &big, "small", "newer" });
 }
 
 test "a member that missed more than a page asks on until it has caught up" {

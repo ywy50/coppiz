@@ -18,6 +18,11 @@ Losing or locking a journal:
 - A crash while a compaction deleted the old segment files made the next open
   delete the new, complete ones. Journals of two or more segments that compact
   could lose most of their records.
+- A write that the disk refused, for example because it was full, made the journal
+  unopenable (`BadPrevHash`) once a serving member had stored anything behind it, though
+  it went on to acknowledge those writes. The member now keeps nothing of a refused
+  write. If it cannot, because the record changes the cluster or a journal's settings,
+  it stops before it stores another one.
 - A compaction or truncation killed at the wrong moment could be taken for
   complete, and every record after the last one written was lost.
 - Files left behind by a failed compaction, for example on a full disk, could
@@ -54,6 +59,8 @@ left, a split can still lose or double entries:
 - With `ttl.retain = none` a restarted member could give the number of an erased entry to
   a new one.
 - A queued entry that the journal does not accept no longer makes the open fail for good.
+- An entry that a member refused with `failed` could stay in its queue, to be slotted
+  later or to share its number with the next entry. It is now gone from the queue.
 - A stale mark from the other side of a split counts on every member, not only on those
   that restarted.
 
@@ -65,6 +72,8 @@ Checking:
 
 ### Changed
 
+- `serve` ends with an error (`MemberFailed`) when a failure stops the member. It ended
+  with exit code 0, which a supervisor takes for a request.
 - **Checking signatures costs far less.** Commands that open a long journal take
   about 110 times fewer instructions on a processor with AVX-512 IFMA and about 9
   times fewer without any special instructions. Verdicts and errors are the same.

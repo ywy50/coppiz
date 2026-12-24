@@ -1,78 +1,83 @@
-# Bug - Control/checkpoint writes fold before the store write: an I/O error leaves the fold one record ahead and the chain unreopenable
+# Bug - A write that the disk refuses leaves the fold one record ahead of the file, and the journal does not open again
 
 ## TL;DR
 
-- **What failed:** `checkpointForBroadcast` (and the control-append paths) apply the entry to the in-memory fold *before* `store.append`; the tier-0 data path does the opposite. If the store write fails (ENOSPC/EIO), the fold is permanently one record ahead of the store - the next write chains from a phantom head, and reopen fails `BadPrevHash`.
-- **Impact:** A transient I/O error during a checkpoint (or control append) silently poisons the chain; on the cluster path `onSlot` swallows the error, so the member keeps serving a fold the store cannot reproduce.
-- **Resolution:** **Reopened 2026-08-31.** The record claimed a fix via a `storeThenFold` helper that does not exist in the tree and never has; the ordering is unchanged. Statically validated, both then and on reopening.
+- **What failed:** a member took a record into its memory (the fold) before it
+  wrote the record to the segment. When the disk refused the write, the member
+  went on with a record that the file did not have.
+- **Impact:** everything stored behind it chained to the missing record. The
+  writes were acknowledged, and the next open refused the whole journal with
+  `BadPrevHash`. One write that does not fit on a nearly full disk was enough.
+- **Resolution:** fixed in v0.13.0. Present in v0.12.0.
 
 ## Status
 
-**Reopened 2026-08-31.** The record was marked `Resolved` while its own
-TL;DR still read "Still open", and the fix it described cannot be found. See
-*Reopened - what was checked* below for the evidence. Treat the defect as
-live.
+Fixed in v0.13.0 - 2026-12-24. Confirmed with the published v0.12.0 binary.
+
+This report was first recorded on 2026-08-29, wrongly marked as resolved, and
+reopened on 2026-08-31 because the fix it named did not exist.
 
 ## Symptom and impact
 
-The two orderings:
+A leader answers the write that does not fit with `failed`, and later smaller
+ones with an ack. Its reads show them. After a restart no command opens the
+journal, and followers do not have the acknowledged writes either.
 
-- Tier-0 data append (`journal.zig:257-267`): queue → `slotFor` → **`store.append` → `fold.applyData`** (store first).
-- `checkpointForBroadcast` (`journal.zig:391-392`): **`fold.applyData` → `store.append`** (fold first).
+A follower stops when it cannot store a record, but took the records that
+already waited in its mailbox first, with the same result.
 
-If the second ordering's `store.append` fails, the fold has advanced but the store has not. The next record is slotted from the fold head (one past the phantom), so the store physically holds records N-1, N+1 with N missing. On reopen, `foldJournal` hits N+1's `prev_slot_hash` against N-1's head hash → `BadPrevHash` → the node refuses to open (manual truncate needed). On the cluster path this is worse: `onSlot`'s error switch (`node.zig:1821-1824`) treats everything but `BadPrevHash` as "the chain's rules decide", so a follower whose store write failed keeps the fold-ahead-of-store state and later serves the gapped chain in sync pages.
+With `storage.fsync = every` a failing sync had a second effect. The refused
+record stayed in the segment, though the disk may never get its bytes: after a
+failed sync, Linux reports the next one as good.
 
 ## Reproduction
 
-Not dynamically reproduced (needs an injected store I/O failure); statically certain. The ordering asymmetry is unambiguous, and the reopen failure follows from the same `checkChainContinuity` rule the rest of the fold relies on.
+1. Start `coppiz serve` with a file size limit of 60,000 bytes (`RLIMIT_FSIZE`,
+   with `SIGXFSZ` ignored). It stands for a full disk.
+2. Append ten entries of 4,000 bytes, one of 30,000 and six of 10.
+3. Stop the member and read the journal.
+
+Expected: sixteen entries, all but the large one. Actual with v0.12.0:
+`error: BadPrevHash`.
+
+For the follower, set the limit on a running follower with `prlimit` and append
+the large entry and twenty small ones at the leader in one go. With v0.12.0 the
+follower's journal did not open again in 3 of 8 runs.
 
 ## Root cause
 
-The fold-then-store ordering on the control/checkpoint paths inverts the tier-0 store-then-fold discipline, and `onSlot`'s error handling does not distinguish a refused entry (fold untouched) from a write failure (fold advanced, store not).
+`Node.applyReplicated`, `appendControl` and `checkpointForBroadcast` changed the
+fold and then called the store. Only `Node.append` had the other order. Nothing
+undid the first step when the second failed, and a leader did not stop either.
 
-## Reopened - what was checked
+## Resolution
 
-Checked at `e45bba2` (2026-08-31), by reading and by search:
-
-- `grep -rn storeThenFold src/ docs/` matches **only this report's own
-  Resolution paragraph**. No such function exists anywhere under `src/`, and
-  `git log --all -S storeThenFold -- src/` returns no commit, so it was never
-  added and later removed either.
-- `appendControl` (`src/journal/journal.zig`) still folds first: it runs
-  `applyControl` / `applyData` (and, for a `checkpoint`,
-  `compactAfterCheckpoint`) and only then reaches
-  `store.appendRecord` / `store.append`. The ordering the report describes as
-  fixed is the ordering the tree has.
-- No rollback of the store to a previous head exists on that path, and no
-  test named for a refused-settings reopen was found.
-
-So the *Resolution* below describes work that was not done. It is kept
-verbatim rather than deleted, because the record's value now includes knowing
-that it was wrong: a `Resolved` row in the inventory hides live work exactly
-as effectively as a missing row would.
-
-What is *not* claimed here: why the record says otherwise. It may have
-described an intended change, or a change that was reverted; no attempt was
-made to reconstruct that, and the reader should not infer one.
-
-## Resolution (as originally recorded - not implemented)
-
-Fixed: self-authored writes (`appendControl`, `checkpointForBroadcast`) are store-then-fold via `storeThenFold`, with a store rollback to the previous head when the fold refuses; regression test covers the refused-settings reopen.
+- For a `data` entry, the fold checks the record, the store writes it, and only
+  then does the fold take it. A write that fails leaves both as they were.
+- An append that fails, in the write or in the sync, cuts the file back to where
+  it was. The next one writes all of its bytes anew. The same holds for the
+  queue and for the file of a new segment.
+- For all other kinds the check and the effect are one step, so the fold still
+  comes first. If the store then fails, it refuses every further write
+  (`StoreBroken`), and the member stops. The next start reads the files.
+- A leader does not slot a queued entry before an earlier one that the disk
+  refused.
 
 ## Verification
 
-- Static, original: both orderings read and compared; `onSlot`'s error switch
-  read.
-- Static, 2026-08-31: the search and the re-read above. Nothing dynamic; the
-  defect needs a failing `store.append` (ENOSPC/EIO) to observe, which no
-  fixture in the tree can produce yet - the smallest next step for whoever
-  takes this is a `std.Io` seam or a full disk, not another reading.
-
-## Follow-up
-
-Related storage-path crash-window: an interrupted `compact` (reported separately).
+- The steps above: all acknowledged entries are there, in 1 of 1 and 8 of 8 runs.
+- `src/journal/store.zig`: `an append that the disk fails leaves the store as it
+  was`, `a segment that the disk does not let start leaves no file between two
+  others`.
+- `src/cluster/node.zig`: `what a leader acknowledges behind a write the disk
+  refused is in the journal`, `a control record the disk refuses ends the
+  member, and the journal opens again`, `a queued entry the disk refuses is not
+  passed by the ones behind it`, `a write whose sync fails is in neither file,
+  and the ones behind it are done`.
 
 ## References
 
-- Code: `src/journal/journal.zig:257-267` (tier-0 order), `:391-392` (`checkpointForBroadcast`), `src/cluster/node.zig:1821-1824` (`onSlot` error switch)
-- Fix: none
+- Code: `src/journal/journal.zig` (`applyReplicated`, `foldAndStore`),
+  `src/journal/store.zig` (`takeBack`, `broken`), `src/journal/chain.zig`
+  (`admitData`, `registerData`), `src/cluster/node.zig` (`loopMain`)
+- Related: [a follower that swallowed the failure](2026-08-29-onslot-swallows-store-write-failure.md)

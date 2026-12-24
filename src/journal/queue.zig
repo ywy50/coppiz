@@ -167,12 +167,15 @@ pub const Queue = struct {
         var head: [record_head_len]u8 = undefined;
         encodeRecordHead(en, &head);
         const offset = header_len + self.queued_bytes;
+        // Refused is refused: the next entry may get the same number, and part
+        // of a record would hide all that is written behind it.
+        errdefer self.file.setLength(self.io, offset) catch {};
         try store.writeRecord(self.file, self.io, &head, en.payload, offset);
-        self.queued_bytes += size;
         // The append barrier honors the knob (RFC 0003, Option A): `.never`
         // risks the tail the way the store's un-fsynced records do, `.every`
         // and `.batched` (until a flush point exists) sync per append.
         if (self.fsync != .never) try self.file.sync(self.io);
+        self.queued_bytes += size;
     }
 
     /// Stage a complete group before any slot is written. A crash after

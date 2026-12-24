@@ -572,7 +572,7 @@ pub const FoldState = struct {
 
     /// Where a record comes from: just authored, accepted before, or slotted
     /// again after a merge.
-    const Origin = enum { live, accepted, reslotted };
+    pub const Origin = enum { live, accepted, reslotted };
 
     /// The merge re-slot rule for data journals (PRD 0003 *Partition and
     /// merge*; OQ 33): `data` folds normally — the entries-table dedup makes
@@ -774,6 +774,48 @@ pub const FoldState = struct {
         origin: Origin,
         facts: *const Facts,
     ) ApplyError!void {
+        try self.admit(cluster, sl, en, origin, facts);
+        try self.registerHashed(sl, en, facts);
+    }
+
+    /// The first half of folding a `data` entry: all that can refuse it. The
+    /// fold does not change before `registerData`, so the record can go into
+    /// the store in between, and a write that fails leaves both without it.
+    /// `verified` says that `verifyAhead` accepted the record.
+    pub fn admitData(
+        self: *FoldState,
+        cluster: *const FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        origin: Origin,
+        verified: bool,
+    ) ApplyError!Facts {
+        if (en.kind != .data) return error.WrongJournalType;
+        var facts = Facts.of(sl, en);
+        facts.verified = verified;
+        try self.admit(cluster, sl, en, origin, &facts);
+        return facts;
+    }
+
+    /// The second half. Only running out of memory can stop it.
+    pub fn registerData(
+        self: *FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        facts: *const Facts,
+    ) ApplyError!void {
+        try self.registerHashed(sl, en, facts);
+    }
+
+    /// Validates a record, and does what kinds other than `data` do.
+    fn admit(
+        self: *FoldState,
+        cluster: *const FoldState,
+        sl: *const slot.Slot,
+        en: *const entry.Entry,
+        origin: Origin,
+        facts: *const Facts,
+    ) ApplyError!void {
         const reslotted = origin == .reslotted;
         try self.checkChainContinuity(sl);
         // A future term's record is refused: the control chain has to come
@@ -879,10 +921,9 @@ pub const FoldState = struct {
                 .join, .leave, .epoch, .merge => return error.WrongJournalType,
             }
         }
-        try self.registerHashed(sl, en, facts);
     }
 
-    fn checkChainContinuity(self: *const FoldState, sl: *const slot.Slot) Refusal!void {
+    pub fn checkChainContinuity(self: *const FoldState, sl: *const slot.Slot) Refusal!void {
         if (!std.mem.eql(u8, &sl.prev_slot_hash, &self.head_slot_hash)) return error.BadPrevHash;
         if (sl.slot_ts_ms < self.last_slot_ts_ms) return error.BadTimestamp;
         if (self.head) |head| {

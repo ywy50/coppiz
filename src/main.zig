@@ -425,6 +425,8 @@ fn cmdServe(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void 
     // Blocks until the loop stops (a fatal error or `stop`), then cancels
     // the remaining tasks and returns.
     cluster_node.waitForStop();
+    // So that whoever supervises the process starts it again.
+    if (cluster_node.failed.load(.acquire)) return error.MemberFailed;
 }
 
 /// Splits the `[[peers]]` entries into the admission allowlist and the

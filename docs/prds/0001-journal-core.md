@@ -492,7 +492,8 @@ creates them is the source of truth):
 | Payload larger than `journal.max_entry_bytes` | refused at `append` with `too_large` before anything is written |
 | Unknown entry or segment `version` | refused with `UnsupportedVersion`; a directory that holds one does not open |
 | Author's `author_seq` has a gap | accepted (OQ 11, resolved); a number that was used before for another entry is refused `duplicate_conflict` |
-| Disk full | `append` fails with the OS error. A cluster member that cannot store a replicated slot stops its loop, because its state would run ahead of its files |
+| The disk refuses a write or a sync, for example because it is full | `append` fails with the OS error, or `failed` over the wire, and nothing of the entry stays in the queue or the segment. A leader goes on. Entries that wait in the queue keep their order: none is slotted before the one the disk refused. A cluster member that cannot store a replicated slot stops |
+| The disk refuses a record that already changed the member's state (`join`, `epoch`, `settings`, `stale`, a checkpoint), or what it wrote cannot be taken back | nothing more is written, waiting writes are refused with `failed`, and the member stops with `MemberFailed`. The next start reads the files |
 | Clock on the leader jumps backwards | `slot_ts_ms` is clamped to the previous slot's value; expiry is delayed, never advanced |
 
 ## Acceptance criteria
