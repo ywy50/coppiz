@@ -1151,19 +1151,29 @@ pub const Node = struct {
         defer done.deinit(self.allocator);
         try done.ensureTotalCapacity(self.allocator, pending.items.len);
         for (pending.items) |en| {
-            // One that can not be slotted, or not yet, stays: in the store it
-            // would be a record that the next open refuses.
+            // One that can not be slotted, or not yet, stays. So the fold comes
+            // before the store, where it would be a record that this open and
+            // every later one refuses.
             const js = self.journals.get(en.journal) orelse continue;
+            // Its number is not free either.
+            if (std.mem.eql(u8, &en.author, &self.member_id))
+                try self.store.noteLastSeq(en.journal, en.author_seq);
             js.fold.checkAuthorSeq(&en) catch continue;
-            done.appendAssumeCapacity(en.scopedId());
-            if (js.fold.entries.contains(en.id())) continue;
+            if (js.fold.entries.contains(en.id())) {
+                done.appendAssumeCapacity(en.scopedId());
+                continue;
+            }
             const sl = try self.slotFor(&js.fold, &en);
+            js.fold.applyData(&self.control, &sl, &en) catch |err| {
+                if (chain.refusalName(err) == null) return err;
+                continue;
+            };
+            done.appendAssumeCapacity(en.scopedId());
             if (unsynced) |jid| {
                 if (!std.mem.eql(u8, &jid, &en.journal)) try self.store.syncHead(jid);
             }
             try self.store.append(en.journal, &sl, &en);
             if (shared) unsynced = en.journal;
-            try js.fold.applyData(&self.control, &sl, &en);
         }
         if (unsynced) |jid| try self.store.syncHead(jid);
         if (done.items.len == pending.items.len) return self.queue.clear();
@@ -2695,13 +2705,22 @@ test "a queued entry that can not be slotted does not break the journal" {
         try node.store.keepLastSeq(jid, 2);
         try std.testing.expectEqual(3, (try node.append(jid, "three", 0)).author_seq);
         try node.queue.append(&late);
+        // The next one is in order, but the journal was frozen after it.
+        var next = late;
+        next.author_seq = 5;
+        next.signature = (try entry.sign(node.keypair, &next)).toBytes();
+        const frozen = schema.keyIndex("journal.allow_append").?;
+        try node.changeSettings(jid, &.{.{ .key = frozen, .value = .{ .boolean = false } }});
+        try node.queue.append(&next);
     }
     for (0..2) |_| {
         const node = try openNode(&env);
         defer node.deinit();
         const jid = node.journalIdByName("main").?;
-        try std.testing.expectEqual(2, node.store.recordCount(jid));
+        try std.testing.expectEqual(3, node.store.recordCount(jid));
         try std.testing.expect(node.queue.queued_bytes != 0);
+        // Nobody else gets the number of one that still waits.
+        try std.testing.expectEqual(6, node.nextAuthorSeq(&node.journals.get(jid).?.fold));
     }
 }
 
