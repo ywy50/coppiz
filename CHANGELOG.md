@@ -9,7 +9,9 @@ numbers follow the policy in [RELEASES.md](RELEASES.md).
 
 Journals, wire format, commands, flags and output are compatible with v0.12.0 in
 both directions. An open now refuses in two cases that v0.12.0 let pass: an entry
-its slot does not name, and leftover segment files it cannot delete.
+its slot does not name, and leftover segment files it cannot delete. v0.12.0 refuses a
+directory with entries that a merge brought into a frozen journal or past a lower size
+limit, or that an evicted member wrote, as it does with its own.
 
 ### Fixed
 

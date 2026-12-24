@@ -285,7 +285,7 @@ const Slot = struct {
     refs: std.atomic.Value(i32),
     /// `tagOf` the key, so a search rarely touches other keys' slots. Zero in
     /// an empty slot, which no key's tag is.
-    tag: std.atomic.Value(u64),
+    tag: std.atomic.Value(usize),
     last_use: std.atomic.Value(u32),
     /// What the small tables have cost since the key took the slot, in
     /// thousands of instructions: the rent `lookup` weighs against a table.
@@ -488,8 +488,8 @@ fn release(slot: *Slot) void {
     _ = slot.refs.fetchSub(1, .release);
 }
 
-fn tagOf(key: *const [32]u8) u64 {
-    return std.mem.readInt(u64, key[0..8], .little) | 1;
+fn tagOf(key: *const [32]u8) usize {
+    return @truncate(std.mem.readInt(u64, key[0..8], .little) | 1);
 }
 
 fn find(key: *const [32]u8) ?*Slot {

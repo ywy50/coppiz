@@ -99,8 +99,8 @@ to land. Update it when a PRD changes status.
     ([reports](reports/README.md), 2026-12-24);
   - a cluster member that sleeps when idle, handles waiting writes in groups and
     catches up without waiting for the next broadcast;
-  - splits that heal without losing or doubling a write, tested with 138,745 simulated and
-    1,000 real clusters ([ADR 0018](adrs/0018-settle-a-split-without-dropping-anything-first.md)).
+  - splits that heal without losing or doubling a write, tested with about 39,000 simulated
+    and 600 real clusters ([ADR 0018](adrs/0018-settle-a-split-without-dropping-anything-first.md)).
     Every member has to run the new version;
   - still open: AArch64 and macOS hardware, real power loss, clusters of more than five.
 - **Public releases** - versioned source since v0.1.0 and downloadable

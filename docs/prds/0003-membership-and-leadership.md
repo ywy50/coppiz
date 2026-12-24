@@ -231,6 +231,9 @@ member that merely restarts or drops off the network keeps its seniority: its
 `join` slot did not move. So seniority resets only on `leave`, which is a
 chain event, never on absence ([open question 4](../rfcs/0013-seniority-on-rejoin.md)).
 
+What a member wrote before it left stays, and is checked with its key. An evicted
+leader is [not admitted again by itself](../reports/bugs/2026-12-24-an-evicted-leader-does-not-get-in-again.md).
+
 **Failure detection.** Every member heartbeats every other over the
 replication connection (`cluster.heartbeat_ms`, default 1 s); a member missed
 for `cluster.suspect_after_ms` (default 5 s) is `unreachable`. Both timings

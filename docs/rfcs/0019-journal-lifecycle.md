@@ -148,8 +148,9 @@ would be new); after, B is a versioned addition.
 
 - [x] Add the freeze representation (a read-only journal setting) - done
       2026-08-30: `journal.allow_append` (bool, journal scope, default
-      true, live-changeable). The fold refuses a `data` entry with
-      `journal_frozen` and still folds `settings`, `stale` and
+      true, live-changeable). The leader refuses a new `data` entry with
+      `journal_frozen` (until v0.13.0 every fold did, which locked a frozen
+      journal that got entries from a merge) and still takes `settings`, `stale` and
       `checkpoint`, so a frozen journal can expire its entries away and be
       unfrozen. The drop half of OQ 34 - whether option B is ever built -
       is what keeps this RFC open.

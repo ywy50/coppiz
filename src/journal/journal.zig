@@ -394,6 +394,7 @@ pub const Node = struct {
         const en = try self.signData(journal_id, payload, ttl_ms, self.nextAuthorSeq(fold));
 
         // 1. Durable local queue (bounded; refuses queue_full, OQ 55).
+        const alone = self.queue.queued_bytes == 0;
         try self.queue.append(&en);
         errdefer self.queue.remove(journal_id, en.id()) catch {};
 
@@ -405,7 +406,8 @@ pub const Node = struct {
             self.store.broken = true;
             return err;
         };
-        try self.queue.clear();
+        // An open leaves entries there that it could not slot.
+        if (alone) try self.queue.clear() else try self.queue.remove(journal_id, en.id());
         self.notifyFollowers(journal_id, &sl, &en);
         return en.id();
     }
@@ -3223,6 +3225,29 @@ test "what a member wrote and slotted is still there after it has left" {
     defer again.deinit();
     try std.testing.expectEqual(null, again.control.memberById(gone));
     try std.testing.expectEqual(1, again.head(again.journalIdByName("main").?).?.seq);
+}
+
+test "an append leaves what the open could not slot in the queue" {
+    var env = TestEnv.init();
+    defer env.deinit();
+    try init(test_alloc, tio, try env.dataDir(), &.{}, "main", &fakeClock);
+    var held: u64 = 0;
+    {
+        const node = try openNode(&env);
+        defer node.deinit();
+        const frozen = node.journalIdByName("main").?;
+        _ = try node.createJournal("other", &.{});
+        const en = try node.signData(frozen, "held", 0, 1);
+        const off = schema.keyIndex("journal.allow_append").?;
+        try node.changeSettings(frozen, &.{.{ .key = off, .value = .{ .boolean = false } }});
+        try node.queue.append(&en);
+        held = node.queue.queued_bytes;
+    }
+    const node = try openNode(&env);
+    defer node.deinit();
+    try std.testing.expectEqual(held, node.queue.queued_bytes);
+    _ = try node.append(node.journalIdByName("other").?, "taken", 0);
+    try std.testing.expectEqual(held, node.queue.queued_bytes);
 }
 
 test "a limit a journal got later takes back nothing that is slotted" {

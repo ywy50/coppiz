@@ -66,16 +66,22 @@ members passed a check of backfill, a member that goes away and comes back, and 
 In a split a mixed cluster loses or doubles entries: only 4 of 30 came out right. So:
 
 1. Compare the positions as above. Start only if they agree.
-2. Replace the executable on one member, restart it, and wait until its position agrees.
-   Then take the next one, and the leader last.
-3. Do not go back to v0.12.0 on a directory that holds `aside`. That version does not know
+2. If `membership.evict_after_ms` is not 0, set it to 0 for the time of the upgrade. A
+   member that is down for longer is evicted, and
+   [an evicted leader does not get in again by itself](../reports/bugs/2026-12-24-an-evicted-leader-does-not-get-in-again.md).
+3. Replace the executable on one member, restart it, and wait until its position agrees.
+   Then take the next one, and the leader last. Do not restart a member with v0.12.0
+   first: if the cluster has ever evicted a member that wrote something, that version
+   [does not open the directory again](../reports/bugs/2026-12-24-evicting-a-member-locks-every-directory.md).
+   v0.13.0 does.
+4. Do not go back to v0.12.0 on a directory that holds `aside`. That version does not know
    the file, and opens the directory without the entries in it.
 
 The general procedure for upgrades is still open ([RFC 0023](../rfcs/0023-rolling-upgrade.md)).
 
 ## What was tested
 
-Settling a split with the new version was tested with 138,745 simulated and 1,000 real
+Settling a split with the new version was tested with about 39,000 simulated and 600 real
 clusters. The steps under *If the positions stay different* are ordinary commands and were
 not rehearsed on a damaged cluster.
 

@@ -255,10 +255,11 @@ pub const Parked = struct {
         _ = try self.content(mode, try self.next(mode, &at, try .named("member.key")), key);
         if (at != self.seen.items.len) return error.Changed;
         if (mode == .follow) {
-            // An open leaves the queue empty by cutting it, needed or not.
+            // An open that could slot all of it leaves the queue empty by cutting
+            // it, needed or not. What it could not slot stays.
             const pending = self.node.?.queue;
             pending.file = waiting;
-            try pending.clear();
+            if (pending.queued_bytes == 0) try pending.clear();
         }
         return fresh;
     }

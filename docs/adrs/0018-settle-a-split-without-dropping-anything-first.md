@@ -76,10 +76,15 @@ disk put everything back after each page and started over.
 ## Consequences
 
 - **No acknowledged write is lost or doubled in a split** as far as it was tested:
-  - 138,745 simulated clusters with lost frames, crashes, restarts, expiring and stale
-    entries, clocks up to 8 seconds apart, members that join during the split, and slow
-    lines;
-  - 1,000 real clusters of three on a busy machine.
+  - about 39,000 simulated clusters with lost frames, crashes, restarts, expiring and
+    stale entries, entries of up to 90 kB, clocks up to 8 seconds apart, members that join
+    during the split, and slow lines;
+  - 600 real clusters of three on a busy machine, with entries of up to 300 kB and
+    settings that differ between the parts.
+
+  Earlier builds had passed 138,745 simulated and 1,000 real clusters with small entries
+  and the same settings everywhere. A review then found splits that never ended with
+  larger entries and on slow disks. What a check does not vary, it does not test.
 - **Every member has to run v0.13.0 or newer.** A v0.12.0 member still drops first. In a
   split of a mixed cluster entries can be lost or doubled: 4 of 30 mixed clusters
   came out right.
