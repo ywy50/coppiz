@@ -877,7 +877,13 @@ pub const ClusterNode = struct {
             kv.value_ptr.conn_id,
             kv.value_ptr.head,
         });
-        std.debug.print("\n", .{});
+        std.debug.print("\n  queue {d} follow {any} aside {} asked {} settled {any}\n", .{
+            self.node.queue.queued_bytes,
+            self.follow,
+            self.aside,
+            self.sync_in_flight,
+            self.settled,
+        });
     }
 
     /// What the running loop does around a burst of events: handle writes in
@@ -1083,6 +1089,7 @@ pub const ClusterNode = struct {
                 try c.pending.append(c.self.allocator, copy);
             }
         }.cb);
+        queue.sortBySeq(pending.items); // an open may have put back an earlier one
         var erased = try self.erasedAmong(pending.items);
         defer erased.deinit(self.allocator);
         // As the leader every entry is slotted here, so the queue is dropped
@@ -1096,7 +1103,8 @@ pub const ClusterNode = struct {
         var refused = false;
         for (pending.items) |en| {
             if (self.entryKnown(en.journal, en.id()) or
-                erased.get(entry.entryHash(&en)) == true)
+                erased.get(entry.entryHash(&en)) == true or
+                try self.passedOver(&en))
             {
                 // The slot landed while this member was backfilling or
                 // merging, so `onSlot` never ran for it: whoever is waiting
@@ -1105,6 +1113,17 @@ pub const ClusterNode = struct {
                 self.completePendingFor(&en);
                 if (!leads) self.node.queue.remove(en.journal, en.id()) catch {};
                 continue;
+            }
+            // Another member's, from a record this one could not fold. Its author
+            // went on without it, and offering it for ever would only close the
+            // connection each time.
+            if (!std.mem.eql(u8, &en.author, &self.node.member_id)) {
+                const fold = self.foldFor(en.journal) orelse continue;
+                const last = if (fold.authors.get(en.author)) |a| a.last_seq else 0;
+                if (last >= en.author_seq) {
+                    refused = true;
+                    continue;
+                }
             }
             if (leads) {
                 _ = self.slotAndBroadcast(&en, false) catch |err| {
@@ -1134,6 +1153,15 @@ pub const ClusterNode = struct {
             try slotted.append(self.allocator, en.scopedId());
         }
         self.node.queue.exchange(slotted.items, &.{}) catch {};
+    }
+
+    /// Whether a queued entry is one that was slotted on another branch, and
+    /// expired and was erased there before the branch was merged: later ones of
+    /// mine are in the chain, and nothing is left of this one.
+    fn passedOver(self: *ClusterNode, en: *const entry.Entry) !bool {
+        const fold = self.foldFor(en.journal) orelse return false;
+        const mine = fold.authors.get(en.author) orelse return false;
+        return en.author_seq < mine.last_seq and try self.mayBeErased(en.author_ts_ms, en);
     }
 
     /// Which of these entries were slotted, and erased by a checkpoint before
@@ -1880,7 +1908,11 @@ pub const ClusterNode = struct {
         };
         if (self.aside) {
             // It said it holds all of mine, but may have changed chains since.
-            if (!try self.node.store.dropAside(self, mayBeErased)) return self.putBack();
+            if (!try self.node.store.dropAside(self, struct {
+                fn cb(s: *ClusterNode, sl: *const slot.Slot, en: *const entry.Entry) !bool {
+                    return s.mayBeErased(sl.slot_ts_ms, en);
+                }
+            }.cb)) return self.putBack();
             self.aside = false;
             self.node.keep_queued = false;
         }
@@ -3454,7 +3486,11 @@ pub const ClusterNode = struct {
             return;
         }
         if (self.isSyncing()) {
-            try self.noteBackfillGap(jid);
+            // The last record of another chain, sent to show who leads there,
+            // is no gap. Taken for one at every tick, it kept me at the control
+            // chain, and I never got to the data.
+            if (slot.Position.order(m.sl.position(), self.headFor(jid)) == .gt)
+                try self.noteBackfillGap(jid);
             return;
         }
 
@@ -3735,7 +3771,7 @@ pub const ClusterNode = struct {
             return;
         }
         if (self.talk) |*t| if (t.conn_id == conn_id) {
-            if (t.asked and due == 0) try self.talkPage(p);
+            if (t.asked and due == 0 and self.isLeader()) try self.talkPage(p);
             return self.nextTalk();
         };
         defer self.compareHeads();
@@ -3810,6 +3846,18 @@ pub const ClusterNode = struct {
                 try self.onDivergence(conn_id, rec.slot.leader, false);
                 return;
             }
+            // A term began over there since I had their control chain. (The
+            // first page of a joiner tells it which journal that is.)
+            const control_id = self.node.control.journal_id;
+            const mine = if (self.node.control.epoch) |ep| ep.number else rec.slot.epoch;
+            if (rec.slot.epoch > mine and !std.mem.eql(u8, &p.journal_id, &control_id)) {
+                if (!self.isSyncing()) {
+                    if (self.conns.getPtr(conn_id)) |cs| cs.compare = 0;
+                    return;
+                }
+                try self.sync_cursors.put(self.allocator, control_id, self.headFor(control_id));
+                return self.sync_cursors.put(self.allocator, p.journal_id, my_head);
+            }
             // The epoch's liveness half (PRD 0003 *Epochs*): the claimed
             // leader must be what `leader(...)` returns for my liveness
             // view. A member that disagrees keeps its previous view — that
@@ -3841,6 +3889,9 @@ pub const ClusterNode = struct {
                 .journal_id = p.journal_id,
             };
         } else {
+            // It was asked from my head on, so what it sent ends behind that.
+            if (p.records.len != 0 and slot.Position.order(p.next, before) != .gt)
+                return self.closeConn(conn_id);
             const after = self.headFor(p.journal_id);
             if (slot.Position.order(after, before) == .gt) {
                 // My own head says how far I am, not the peer's cursor, so a
@@ -4047,6 +4098,7 @@ pub const ClusterNode = struct {
         if (self.isSyncing() or self.sync_in_flight) return;
         const head = self.node.control.head orelse return;
         const mine = self.node.control.epoch orelse return;
+        _ = self.forwardConn(); // with a new leader, or on a new connection to it
         var it = self.conns.iterator();
         while (it.next()) |kv| {
             const cs = kv.value_ptr;
@@ -4132,6 +4184,7 @@ pub const ClusterNode = struct {
 
     /// Takes up the next offer, or asks again for what could not be asked for.
     fn nextTalk(self: *ClusterNode) void {
+        if (!self.isLeader()) return self.dropTalks();
         const control_id = self.node.control.journal_id;
         while (self.talk == null and self.offers.items.len != 0) {
             const conn_id = self.offers.orderedRemove(0);
@@ -4154,6 +4207,12 @@ pub const ClusterNode = struct {
         self.talk = null;
         for (self.merge_pending_leaves.items) |en| self.allocator.free(en.payload);
         self.merge_pending_leaves.clearRetainingCapacity();
+    }
+
+    /// Only the leader slots. Those that offered do so again, to who leads.
+    fn dropTalks(self: *ClusterNode) void {
+        self.endTalk();
+        self.offers.clearRetainingCapacity();
     }
 
     fn askTalk(self: *ClusterNode) void {
@@ -4257,8 +4316,8 @@ pub const ClusterNode = struct {
                 _ = self.slotAndBroadcast(&en, true) catch |err| {
                     // Another member of that branch came first, with a chain
                     // in which this one was erased and later ones were not.
-                    if (err != error.DuplicateConflict or !try self.mayBeErased(&rec.slot, &en))
-                        return err;
+                    if (err != error.DuplicateConflict) return err;
+                    if (!try self.mayBeErased(rec.slot.slot_ts_ms, &en)) return err;
                     continue;
                 };
                 self.completePendingFor(&en);
@@ -4267,13 +4326,13 @@ pub const ClusterNode = struct {
     }
 
     /// Whether a checkpoint on another branch can have erased this entry, which
-    /// was slotted there with `sl`: it has expired, or its author marked it
-    /// stale, and the journal's settings let go of such entries.
-    fn mayBeErased(self: *ClusterNode, sl: *const slot.Slot, en: *const entry.Entry) !bool {
+    /// was slotted there at `slot_ts_ms`: it has expired, or its author marked
+    /// it stale, and the journal's settings let go of such entries.
+    fn mayBeErased(self: *ClusterNode, slot_ts_ms: u64, en: *const entry.Entry) !bool {
         const fold = self.foldFor(en.journal) orelse return false;
         if (en.kind != .data) return false;
         const cleanup = expiry.cleansStale(&fold.settings);
-        if (expiry.expiresAt(sl.slot_ts_ms, en.ttl_ms, &fold.settings)) |at| {
+        if (expiry.expiresAt(slot_ts_ms, en.ttl_ms, &fold.settings)) |at| {
             const goes = cleanup or expiry.action(&fold.settings) == .delete;
             if (goes and at <= self.nowMs()) return true;
         }
@@ -4361,6 +4420,7 @@ pub const ClusterNode = struct {
     }
 
     fn followFrom(self: *ClusterNode, member_id: ?[16]u8) !void {
+        self.dropTalks();
         self.follow = member_id;
         self.setSyncing(true);
         self.sync_cursors.clearRetainingCapacity();
@@ -4397,8 +4457,7 @@ pub const ClusterNode = struct {
         // The chain I was changing over to has changed. What I offer is mine.
         if (self.aside) try self.putBack();
         self.commit();
-        self.endTalk();
-        self.offers.clearRetainingCapacity();
+        self.dropTalks();
         self.sync_cursors.clearRetainingCapacity();
         self.follow = null;
         self.yielding = .{ .to = leader };
@@ -4536,6 +4595,7 @@ pub const ClusterNode = struct {
     fn changeStore(self: *ClusterNode, cuts: []const store.Store.Cut) !void {
         try self.node.store.setAside(cuts);
         try self.node.refold();
+        if (!self.node.foldsAll()) return error.BadPosition;
     }
 
     /// Undoes `cutBack`: my chains and my queue are what they were then.
@@ -7062,12 +7122,20 @@ const Lone = struct {
         try self.tmp.dir.createDir(io, "data", .default_dir);
         const made = try self.tmp.dir.openDir(io, "data", .{ .iterate = true });
         try journal.init(test_alloc, io, made, &.{}, "main", &journal.wallClock);
-        const dir = try self.tmp.dir.openDir(io, "data", .{ .iterate = true });
-        self.node = try journal.Node.open(test_alloc, io, dir, .{ .fsync = .never });
-        errdefer self.node.deinit();
         self.hub = .init(test_alloc);
         errdefer self.hub.deinit(io);
         self.dialer = try self.hub.dialer(test_alloc, "solo");
+        try self.open();
+    }
+
+    fn open(self: *Lone) !void {
+        const io = self.owned.io();
+        const dir = try self.tmp.dir.openDir(io, "data", .{ .iterate = true });
+        self.node = try journal.Node.open(test_alloc, io, dir, .{
+            .fsync = .never,
+            .replay_forward = true,
+        });
+        errdefer self.node.deinit();
         self.cn = try ClusterNode.init(test_alloc, io, self.node, .{
             .transport = self.dialer,
             .address = "solo",
@@ -7340,6 +7408,130 @@ test "a branch that was cut comes back unless the other chain brought all of it"
     }
 }
 
+test "after a dropped forward nothing is taken from that connection" {
+    // Between two leaders, or while it changed chains, a member dropped what
+    // was forwarded to it and later took the next one. The dropped one could
+    // not be slotted behind that: a write that was never acknowledged, and
+    // blocked its author's queue.
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    try lone.connect(7, 7);
+    try lone.connect(8, 8);
+    var frames: [2][entry.header_len + 3]u8 = undefined;
+    for (&frames, [_][]const u8{ "one", "two" }) |*frame, payload| {
+        const en = try cn.signedEntry(.data, lone.data_id, payload, 0);
+        try cn.noteBuilt(lone.data_id, en.author_seq);
+        entry.encodeHeader(&en, frame[0..entry.header_len]);
+        @memcpy(frame[entry.header_len..], payload);
+    }
+    const before = cn.headFor(lone.data_id);
+    cn.setSyncing(true);
+    try cn.onForward(7, .{ .entry_bytes = &frames[0] });
+    try std.testing.expect(!cn.conns.getPtr(7).?.closing);
+    cn.setSyncing(false);
+    try cn.onForward(7, .{ .entry_bytes = &frames[1] });
+    cn.commit();
+    try std.testing.expectEqual(before, cn.headFor(lone.data_id));
+    try std.testing.expect(cn.conns.getPtr(7).?.closing);
+    // On the next connection its author sends both.
+    for (&frames) |*frame| try cn.onForward(8, .{ .entry_bytes = frame });
+    cn.commit();
+    try std.testing.expectEqual(2, cn.node.store.recordCount(lone.data_id));
+}
+
+test "a queued entry whose slot was erased meanwhile is done" {
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    const key = struct {
+        fn choice(comptime name: []const u8, value: []const u8) validate.Change {
+            const k = comptime schema.keyIndex(name).?;
+            return .{ .key = k, .value = .{ .enum_value = schema.enumValue(k, value).? } };
+        }
+    };
+    try lone.node.changeSettings(lone.data_id, &.{
+        key.choice("ttl.enforce", "per_entry"),
+        key.choice("ttl.action", "delete"),
+        key.choice("ttl.retain", "none"),
+    });
+    const en = try cn.signedEntry(.data, lone.data_id, "short-lived", 1);
+    try cn.noteBuilt(lone.data_id, en.author_seq);
+    _ = try cn.slotAndBroadcast(&en, false);
+    lone.node.now = &struct {
+        fn later(io: std.Io) i64 {
+            return journal.wallClock(io) + 1000;
+        }
+    }.later;
+    try lone.node.checkpoint(lone.data_id);
+    // As after a restart, or on a member that backfilled only then.
+    try lone.node.refold();
+    try std.testing.expect(!cn.entryKnown(lone.data_id, en.id()));
+    try cn.node.queue.append(&en);
+    const before = cn.headFor(lone.data_id);
+    try cn.reforwardQueue();
+    try std.testing.expectEqual(0, cn.node.queue.queued_bytes);
+    try std.testing.expectEqual(before, cn.headFor(lone.data_id));
+}
+
+test "data of a term that the control chain lacks is queued again by the open" {
+    // An open skipped such records and left them in the file, and the next one
+    // was written behind them: the journal did not open any more.
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    _ = try lone.write("one");
+    const head = lone.node.control.head.?;
+    try lone.cn.appendEpoch(.leader_lost);
+    const later = try lone.write("two");
+    try lone.node.store.truncate(lone.node.control.journal_id, head);
+    for (0..2) |round| {
+        lone.cn.deinit();
+        lone.node.deinit();
+        try lone.open();
+        // It leads, so it has slotted what is queued.
+        try std.testing.expect(lone.cn.entryKnown(lone.data_id, later.id()));
+        if (round == 0) _ = try lone.write("three");
+        try std.testing.expectEqual(3, lone.node.store.recordCount(lone.data_id));
+    }
+    // Nor does a member take such a record from a peer.
+    const early = try lone.cn.signedEntry(.data, lone.data_id, "early", 0);
+    var sl = slot.Slot{
+        .epoch = 2,
+        .seq = 1,
+        .slot_ts_ms = lone.cn.nowMs(),
+        .entry_hash = entry.entryHash(&early),
+        .prev_slot_hash = lone.cn.headHashFor(lone.data_id),
+        .leader = lone.node.member_id,
+        .signature = undefined,
+    };
+    sl.signature = (try slot.signWith(try lone.node.key(), &sl)).toBytes();
+    try std.testing.expectError(
+        error.BadPosition,
+        lone.node.applyReplicated(lone.data_id, &sl, &early, false, null),
+    );
+}
+
+test "offers end with the leadership" {
+    // It fell in behind another leader, and still slotted a third one's branch.
+    var lone: Lone = undefined;
+    try lone.init();
+    defer lone.deinit();
+    const cn = lone.cn;
+    for ([_]u8{ 7, 8 }) |m| try lone.connect(m, m);
+    const offer = message.MergeOffer{
+        .branch_leader = cn.node.member_id,
+        .branch_head = .{ .epoch = 1, .seq = 1 },
+    };
+    for ([_]u8{ 7, 8 }) |m| try cn.onMergeOffer(m, offer);
+    try std.testing.expect(cn.talk != null and cn.offers.items.len == 1);
+    try cn.followFrom(@splat(7));
+    cn.nextTalk();
+    try std.testing.expect(cn.talk == null and cn.offers.items.len == 0);
+}
+
 test "a member whose clock is behind the chain can take over" {
     // The epoch entry had the bare time of day, which the fold refuses when it
     // is before the last slot: the election failed, and the loop stopped.
@@ -7552,13 +7744,13 @@ test "a sync page whose cursor does not advance is refused, not looped on" {
 
     // Backfilling, with the cursor a page would answer.
     cn.setSyncing(true);
-    const cursor = slot.Position{ .epoch = 1, .seq = 3 };
+    const cursor = cn.headFor(control_id);
     try cn.sync_cursors.put(test_alloc, control_id, cursor);
 
     // The peer answers with records and a cursor that moved backwards.
     try cn.onSyncPage(9, .{
         .journal_id = control_id,
-        .next = .{ .epoch = 1, .seq = 2 },
+        .next = .{ .epoch = 1, .seq = 1 },
         .records = records.items,
     });
 
@@ -7578,7 +7770,8 @@ test "a sync page whose cursor does not advance is refused, not looped on" {
     try std.testing.expectEqual(cursor, cn.sync_cursors.get(control_id).?);
     try std.testing.expect(cn.conns.getPtr(9).?.closing);
 
-    // Not a blanket refusal: a cursor that does advance is stored.
+    // Not a blanket refusal: one that does advance is taken, and as the page
+    // brought nothing new, this journal is not asked for again.
     cn.conns.getPtr(9).?.closing = false;
     const ahead = slot.Position{ .epoch = 1, .seq = 5 };
     try cn.onSyncPage(9, .{
@@ -7586,7 +7779,7 @@ test "a sync page whose cursor does not advance is refused, not looped on" {
         .next = ahead,
         .records = records.items,
     });
-    try std.testing.expectEqual(ahead, cn.sync_cursors.get(control_id).?);
+    try std.testing.expectEqual(null, cn.sync_cursors.get(control_id));
     try std.testing.expect(!cn.conns.getPtr(9).?.closing);
 }
 
@@ -7735,7 +7928,7 @@ test "a compacted slot on a sync page advances the fold head, not the connection
     // refuse the record that chains to this slot.
     try std.testing.expect(!cn.conns.getPtr(9).?.closing);
     try std.testing.expectEqual(sl.position(), cn.headFor(control_id));
-    try std.testing.expectEqual(sl.position().next(), cn.sync_cursors.get(control_id).?);
+    try std.testing.expectEqual(sl.position(), cn.sync_cursors.get(control_id).?);
 
     var counted: usize = 0;
     try node.store.scanFrom(control_id, sl.position(), &counted, struct {

@@ -467,6 +467,16 @@ fn writeHeader(buf: *[header_len]u8) void {
     std.mem.writeInt(u16, buf[4..6], version, .little);
 }
 
+/// Puts each author's entries in the order their journal takes them in. The
+/// queue has them in the order they were queued.
+pub fn sortBySeq(entries: []entry.Entry) void {
+    std.sort.block(entry.Entry, entries, {}, struct {
+        fn earlier(_: void, a: entry.Entry, b: entry.Entry) bool {
+            return a.author_seq < b.author_seq;
+        }
+    }.earlier);
+}
+
 fn recordSize(en: *const entry.Entry) usize {
     return record_prefix_len + entry.header_len + en.payload.len;
 }

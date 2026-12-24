@@ -773,12 +773,13 @@ pub const FoldState = struct {
     ) ApplyError!void {
         const reslotted = origin == .reslotted;
         try self.checkChainContinuity(sl);
-        // A journal's first record is written in the term that created it.
-        // A future term's record (the losing branch of a partition) is
-        // refused here and skipped by the refold; a *past* term's record is
-        // the pre-failover data a follower kept when a new leader was
-        // elected — it stays valid and folds against the later control.
-        if (self.head == null and sl.epoch > cluster.epoch.?.number) return error.BadPosition;
+        // A future term's record is refused: the control chain has to come
+        // first. Taken, it was skipped by the next open, stayed in the file,
+        // and the first record after it broke the journal for good. A *past*
+        // term's record is the pre-failover data a follower kept when a new
+        // leader was elected — it stays valid and folds against the later
+        // control.
+        if (sl.epoch > cluster.epoch.?.number) return error.BadPosition;
         // The slot's leader must be a member whose signature verifies; it
         // does not have to be the *current* leader, because data written
         // before a failover keeps its original term's leader (the merge

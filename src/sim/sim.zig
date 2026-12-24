@@ -1754,21 +1754,10 @@ pub const LoopWorld = struct {
 
     /// A client of node `i` writes, now and then to a journal nobody has.
     fn deliverAppend(self: *LoopWorld, i: usize, round: usize, k: usize, text: []const u8) !void {
-        return self.deliverExpiring(i, round, k, text, 0);
-    }
-
-    fn deliverExpiring(
-        self: *LoopWorld,
-        i: usize,
-        round: usize,
-        k: usize,
-        text: []const u8,
-        ttl_ms: u64,
-    ) !void {
         try self.deliverOwn(i, .{ .append = .{
             .journal = if (k == 4) "nowhere" else "main",
             .payload = text[0 .. (round * 37 + k * 101) % text.len],
-            .ttl_ms = ttl_ms,
+            .ttl_ms = 0,
         } });
     }
 
@@ -2261,9 +2250,9 @@ fn splitWorld(seed: u64) !usize {
     try world.assertConverged();
     for (0..count) |i| try world.sayHello(i);
     const jid = world.nodes.items[0].node.journalIdByName("main").?;
+    const kept = if (erases and random.boolean()) "none" else "header";
     if (erases) {
         const retain = schema.keyIndex("ttl.retain").?;
-        const kept = if (random.boolean()) "none" else "header";
         for ([_]validate.Change{
             .{ .key = schema.keyIndex("ttl.enforce").?, .value = .{ .enum_value = 1 } },
             .{ .key = schema.keyIndex("ttl.action").?, .value = .{ .enum_value = 1 } },
@@ -2279,8 +2268,9 @@ fn splitWorld(seed: u64) !usize {
         const every = settings.getU64(schema.keyIndex("checkpoint.every_ms").?);
         try std.testing.expectEqual(700, every);
     }
-    var expiring = std.AutoHashMap(entry.Id, void).init(test_alloc);
-    defer expiring.deinit();
+    const Written = struct { payload_hash: [32]u8, expires: bool };
+    var written = std.AutoHashMap(entry.Id, Written).init(test_alloc);
+    defer written.deinit();
 
     var text: [600]u8 = undefined;
     @memset(&text, 's');
@@ -2293,24 +2283,39 @@ fn splitWorld(seed: u64) !usize {
             if (linked and !together) world.lose(i, j);
             if (!linked and together) try world.restore(i, j);
         };
-        for (0..random.intRangeAtMost(usize, 5, 60)) |step| {
+        for (0..random.intRangeAtMost(usize, 5, 60)) |_| {
             world.advance(world.tick_advance_ms);
             for (world.nodes.items) |*n| {
                 n.cn.simClearRedials();
                 try n.cn.simTick();
             }
-            for (0..random.uintLessThan(usize, 4)) |k| {
+            for (0..random.uintLessThan(usize, 4)) |_| {
                 const i = random.uintLessThan(usize, count);
                 const ttl_ms: u64 = if (erases and random.boolean())
                     random.intRangeAtMost(u64, 100, 5000)
                 else
                     0;
-                try world.deliverExpiring(i, step, k, &text, ttl_ms);
-                const next = world.nodes.items[i].cn.my_seq.get(jid) orelse continue;
-                if (ttl_ms != 0) try expiring.put(.{
+                // No two writes are the same.
+                const len = @max(8, random.uintLessThan(usize, text.len));
+                std.mem.writeInt(u64, text[0..8], written.count(), .little);
+                const seqs = &world.nodes.items[i].cn.my_seq;
+                const before = seqs.get(jid);
+                try world.deliverOwn(i, .{ .append = .{
+                    .journal = "main",
+                    .payload = text[0..len],
+                    .ttl_ms = ttl_ms,
+                } });
+                const next = seqs.get(jid) orelse continue;
+                if (next == before) continue; // refused
+                const known = try written.getOrPut(.{
                     .author = world.memberId(i),
                     .author_seq = next - 1,
-                }, {});
+                });
+                if (known.found_existing) return error.NumberGivenOutTwice;
+                known.value_ptr.* = .{
+                    .payload_hash = entry.payloadHash(text[0..len]),
+                    .expires = ttl_ms != 0,
+                };
             }
             if (dies and random.uintLessThan(usize, 25) == 0) {
                 const i = random.uintLessThan(usize, count);
@@ -2347,7 +2352,9 @@ fn splitWorld(seed: u64) !usize {
         const first = world.nodes.items[0].node;
         for (world.nodes.items) |*n| {
             same = same and n.node.queue.queued_bytes == 0;
-            same = same and std.meta.eql(n.node.head(jid), first.head(jid));
+            const fold = &n.node.journals.get(jid).?.fold;
+            const leading = &first.journals.get(jid).?.fold;
+            same = same and std.mem.eql(u8, &fold.head_slot_hash, &leading.head_slot_hash);
         }
         quiet = if (same) quiet + 1 else 0;
         if (quiet == 30) break;
@@ -2361,6 +2368,14 @@ fn splitWorld(seed: u64) !usize {
         return error.NeverConverged;
     }
 
+    // Nothing in the folds says which member has started again meanwhile, but
+    // that an entry without a header is unknown to it.
+    const reference = try world.nodes.items[0].node.journals.get(jid).?.fold.hash(test_alloc);
+    if (std.mem.eql(u8, kept, "header")) for (world.nodes.items) |*n| {
+        const there = try n.node.journals.get(jid).?.fold.hash(test_alloc);
+        if (!std.mem.eql(u8, &reference, &there)) return error.FoldsDiffer;
+    };
+
     var acked = std.AutoHashMap(entry.Id, void).init(test_alloc);
     defer acked.deinit();
     for (0..count) |i| for (world.wires.items[world.wireIndex(i, i)].frames.items) |body| {
@@ -2369,18 +2384,25 @@ fn splitWorld(seed: u64) !usize {
         if (msg == .ack and msg.ack.refusal.len == 0) try acked.put(msg.ack.id, {});
     };
     for (world.nodes.items) |*n| {
-        var seen = std.AutoHashMap(entry.Id, void).init(test_alloc);
+        var seen = std.AutoHashMap(entry.Id, [32]u8).init(test_alloc);
         defer seen.deinit();
         try n.node.readRange(jid, null, null, true, true, &seen, struct {
             fn on(c: *@TypeOf(seen), _: *const slot.Slot, en: ?*const entry.Entry) !void {
-                const id = (en orelse return).id(); // null once it is erased
-                if ((try c.getOrPut(id)).found_existing) return error.SlottedTwice;
+                const e = en orelse return; // null once it is erased
+                const known = try c.getOrPut(e.id());
+                if (known.found_existing) return error.SlottedTwice;
+                known.value_ptr.* = e.payload_hash;
             }
         }.on);
         var it = acked.keyIterator();
         while (it.next()) |id| {
-            if (!seen.contains(id.*) and !expiring.contains(id.*))
-                return error.AcknowledgedAndGone;
+            const wrote = written.get(id.*); // null for the settings
+            const there = seen.get(id.*) orelse {
+                if (wrote == null or !wrote.?.expires) return error.AcknowledgedAndGone;
+                continue;
+            };
+            if (wrote != null and !std.mem.eql(u8, &there, &wrote.?.payload_hash))
+                return error.AnotherEntry;
         }
     }
     return acked.count();

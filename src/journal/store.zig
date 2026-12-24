@@ -443,6 +443,8 @@ const JournalDir = struct {
     index: PositionIndex,
     head_records_len: u64,
     next_ordinal: u64,
+    /// See `Store.keepLastSeq`.
+    last_seq: u64 = 0,
 };
 
 pub const Store = struct {
@@ -1199,6 +1201,37 @@ pub const Store = struct {
         const rec = try segment.decodeRecord(buf);
         const e = rec.entry orelse return null; // a slot-only first record is not a genesis
         return e.kind;
+    }
+
+    const last_seq_name = "last-seq";
+
+    /// The highest number this member is known to have given an entry of the
+    /// journal that is erased now, 0 for none.
+    pub fn lastSeq(self: *const Store, journal_id: [16]u8) u64 {
+        return if (self.journals.get(journal_id)) |jd| jd.last_seq else 0;
+    }
+
+    /// Remembers the number of this member's newest entry, which a compaction
+    /// is about to erase together with its header. Nothing else says that it
+    /// was given out, and the members that know the entry would never slot
+    /// another one with that number. The compaction makes the name durable
+    /// when it syncs the directory, before it deletes anything.
+    pub fn keepLastSeq(self: *Store, journal_id: [16]u8, seq: u64) !void {
+        const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        if (seq <= jd.last_seq) return;
+        const tmp_name = last_seq_name ++ ".tmp";
+        {
+            const file = try jd.dir.createFile(self.io, tmp_name, .{
+                .permissions = data_file_perm,
+            });
+            defer file.close(self.io);
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, seq, .little);
+            try file.writePositionalAll(self.io, &buf, 0);
+            if (self.fsync != .never) try file.sync(self.io);
+        }
+        try std.Io.Dir.rename(jd.dir, tmp_name, jd.dir, last_seq_name, self.io);
+        jd.last_seq = seq;
     }
 
     /// What a checkpoint compaction keeps for a removed entry (PRD 0002
@@ -1971,7 +2004,13 @@ pub const Store = struct {
         var it = sub.iterateAssumeFirstIteration();
         while (try it.next(self.io)) |f| {
             if (f.kind != .file) continue;
-            if (!std.mem.startsWith(u8, f.name, "seg-")) continue;
+            if (!std.mem.startsWith(u8, f.name, "seg-")) {
+                if (!std.mem.eql(u8, f.name, last_seq_name)) continue;
+                var buf: [8]u8 = undefined;
+                const bytes = try sub.readFile(self.io, last_seq_name, &buf);
+                if (bytes.len == buf.len) jd.last_seq = std.mem.readInt(u64, &buf, .little);
+                continue;
+            }
             if (lone) |file| {
                 lone = null;
                 file.close(self.io);
@@ -4879,4 +4918,25 @@ test "what is set aside comes back on the next open, or goes once it is back" {
     try std.testing.expect(!try store.dropAside({}, lack.none));
     try std.testing.expect(try store.dropAside({}, lack.third));
     try std.testing.expectEqual(11, store.recordCount(id));
+}
+
+test "the number of an erased entry is known after a reopen" {
+    // Under `ttl.retain = none` a follower's newest entry left only its slot,
+    // and after a restart its next entry got the same number.
+    const id = "0123456789abcdef".*;
+    var env = TestEnv.init();
+    defer env.deinit();
+    {
+        const store = try env.openStore();
+        defer store.deinit();
+        try store.createJournal(id, @splat(0));
+        try appendN(store, id, 3);
+        try std.testing.expectEqual(0, store.lastSeq(id));
+        for ([_]u64{ 3, 2 }) |seq| try store.keepLastSeq(id, seq);
+        try store.compact(id, &.{testEntry(3, "").id()}, .none);
+    }
+    const store = try env.openStore();
+    defer store.deinit();
+    try std.testing.expectEqual(3, store.lastSeq(id));
+    try std.testing.expectEqual(3, store.recordCount(id));
 }
