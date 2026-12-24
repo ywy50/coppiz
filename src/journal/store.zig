@@ -1447,6 +1447,232 @@ pub const Store = struct {
         return deleted;
     }
 
+    // -- changing over to another chain --
+    //
+    // A member whose chain gives way cuts it back to what both chains share and
+    // fetches the rest of the other. In between it would lack entries it had,
+    // its own among them, and the member it fetches from may be gone before it
+    // is done. So what is cut off stays in one file until all of it has come
+    // back with the other chain, and is put back in any other case, by the next
+    // open if this one did not get that far. The file names every journal, so
+    // the change is made or undone as a whole.
+
+    const aside_name = "aside";
+    const aside_magic = "COPZASD1".*;
+    /// Journal id, the last position kept, and the length of the records.
+    const aside_part_len = 16 + 8 + 8 + 8;
+
+    /// Where to cut a journal: its first `keep` records stay.
+    pub const Cut = struct { journal_id: [16]u8, keep: usize };
+
+    /// Cuts journals back and sets aside what is cut off. After an error
+    /// `takeAsideBack` leaves everything as it was.
+    pub fn setAside(self: *Store, cuts: []const Cut) !void {
+        const tmp_name = aside_name ++ ".tmp";
+        const file = try self.data_dir.createFile(self.io, tmp_name, .{
+            .permissions = data_file_perm,
+        });
+        errdefer self.data_dir.deleteFile(self.io, tmp_name) catch {};
+        {
+            defer file.close(self.io);
+            try self.writeAside(file, cuts);
+            if (self.fsync != .never) try file.sync(self.io);
+        }
+        try std.Io.Dir.rename(self.data_dir, tmp_name, self.data_dir, aside_name, self.io);
+        if (self.fsync != .never) try syncDir(self.data_dir, self.io);
+        for (cuts) |cut| try self.cutTo(
+            cut.journal_id,
+            self.nthPosition(cut.journal_id, cut.keep) orelse .{ .epoch = 0, .seq = 0 },
+        );
+    }
+
+    fn writeAside(self: *Store, file: std.Io.File, cuts: []const Cut) !void {
+        const buf = try self.allocator.alloc(u8, write_buffer_max);
+        defer self.allocator.free(buf);
+        try file.writePositionalAll(self.io, &aside_magic, 0);
+        var at: u64 = aside_magic.len;
+        var it = self.journals.iterator();
+        while (it.next()) |kv| {
+            const jd = kv.value_ptr.*;
+            const keep = for (cuts) |cut| {
+                if (std.mem.eql(u8, &cut.journal_id, kv.key_ptr)) break cut.keep;
+            } else jd.index.count();
+            const part = at;
+            at += aside_part_len;
+            if (jd.index.nth(keep + 1)) |position| {
+                const first = jd.index.get(position).?;
+                for (jd.segments.items[first.segment..], first.segment..) |seg, i| {
+                    var from = if (i == first.segment) first.offset else segment.header_len;
+                    const end = segment.header_len + seg.records_len;
+                    while (from < end) {
+                        const bytes = buf[0..@intCast(@min(buf.len, end - from))];
+                        if (try seg.file.readPositionalAll(self.io, bytes, from) != bytes.len)
+                            return error.Truncated;
+                        try file.writePositionalAll(self.io, bytes, at);
+                        from += bytes.len;
+                        at += bytes.len;
+                    }
+                }
+            }
+            const shared = jd.index.nth(keep) orelse slot.Position{ .epoch = 0, .seq = 0 };
+            var head: [aside_part_len]u8 = undefined;
+            head[0..16].* = kv.key_ptr.*;
+            std.mem.writeInt(u64, head[16..24], shared.epoch, .little);
+            std.mem.writeInt(u64, head[24..32], shared.seq, .little);
+            std.mem.writeInt(u64, head[32..40], at - part - aside_part_len, .little);
+            try file.writePositionalAll(self.io, &head, part);
+        }
+    }
+
+    /// Walks the file `setAside` wrote.
+    const Aside = struct {
+        file: std.Io.File,
+        io: std.Io,
+        at: u64 = aside_magic.len,
+        end: u64,
+
+        const Part = struct { journal_id: [16]u8, shared: slot.Position };
+
+        /// Null if nothing is set aside.
+        fn open(self: *const Store) !?Aside {
+            const file = self.data_dir.openFile(self.io, aside_name, .{
+                .mode = .read_write,
+            }) catch |err| return if (err == error.FileNotFound) null else err;
+            errdefer file.close(self.io);
+            // Emptied means dropped: see `drop`.
+            const end = try file.length(self.io);
+            var magic = aside_magic;
+            if (end != 0 and try file.readPositionalAll(self.io, &magic, 0) != magic.len)
+                return error.Truncated;
+            if (!std.mem.eql(u8, &magic, &aside_magic)) return error.BadMagic;
+            return .{ .file = file, .io = self.io, .end = end };
+        }
+
+        /// The next journal; `w` then walks what was cut off it.
+        fn next(self: *Aside, w: *Window) !?Part {
+            if (self.at >= self.end) return null;
+            var head: [aside_part_len]u8 = undefined;
+            if (try self.file.readPositionalAll(self.io, &head, self.at) != head.len)
+                return error.Truncated;
+            w.file = self.file;
+            w.pos = self.at + head.len;
+            w.end = w.pos + std.mem.readInt(u64, head[32..40], .little);
+            w.start = 0;
+            w.stop = 0;
+            self.at = w.end;
+            return .{ .journal_id = head[0..16].*, .shared = .{
+                .epoch = std.mem.readInt(u64, head[16..24], .little),
+                .seq = std.mem.readInt(u64, head[24..32], .little),
+            } };
+        }
+
+        /// Back to the records of the part that `next` found at `at`.
+        fn again(self: *const Aside, at: u64, w: *Window) void {
+            w.pos = at + aside_part_len;
+            w.end = self.at;
+            w.start = 0;
+            w.stop = 0;
+        }
+
+        /// Emptied first, because the name may come back after a power loss.
+        fn drop(self: *Aside, store: *Store) !void {
+            try self.file.setLength(self.io, 0);
+            if (store.fsync != .never) try self.file.sync(self.io);
+            try store.data_dir.deleteFile(self.io, aside_name);
+        }
+    };
+
+    /// Makes the journals what they were before `setAside`, if they are not. A
+    /// crash on the way leaves the file, and the next open starts over.
+    pub fn takeAsideBack(self: *Store) !void {
+        var aside = try Aside.open(self) orelse return;
+        defer aside.file.close(self.io);
+        if (aside.end != 0) {
+            // One sync for each journal, behind all of its records.
+            const policy = self.fsync;
+            if (policy == .every) self.fsync = .batched;
+            defer self.fsync = policy;
+            var had: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+            defer had.deinit(self.allocator);
+            var w = self.newWindow();
+            defer w.deinit();
+            while (try aside.next(&w)) |part| {
+                try had.put(self.allocator, part.journal_id, {});
+                try self.cutTo(part.journal_id, part.shared);
+                while (try w.next()) |rec| try self.appendRecord(
+                    part.journal_id,
+                    rec.slot.position(),
+                    w.buf[w.start - rec.next_offset .. w.start],
+                );
+                if (policy != .never) try self.syncHead(part.journal_id);
+            }
+            var it = self.journals.keyIterator();
+            while (it.next()) |id| {
+                if (!had.contains(id.*)) try self.cutTo(id.*, .{ .epoch = 0, .seq = 0 });
+            }
+        }
+        try aside.drop(self);
+    }
+
+    /// Drops what is set aside if the journals hold every entry of it again,
+    /// whatever its new slot, but for those that `may_lack` accepts. False if
+    /// they do not.
+    pub fn dropAside(
+        self: *Store,
+        ctx: anytype,
+        comptime may_lack: fn (
+            @TypeOf(ctx),
+            *const slot.Slot,
+            *const entry.Entry,
+        ) anyerror!bool,
+    ) !bool {
+        var aside = try Aside.open(self) orelse return true;
+        defer aside.file.close(self.io);
+        var missing: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+        defer missing.deinit(self.allocator);
+        var w = self.newWindow();
+        defer w.deinit();
+        while (true) {
+            const part_at = aside.at;
+            const part = try aside.next(&w) orelse break;
+            while (try w.next()) |rec| {
+                // Without an entry it is one a checkpoint had erased.
+                if (rec.entry == null) continue;
+                try missing.put(self.allocator, rec.slot.entry_hash, {});
+            }
+            if (missing.count() != 0) {
+                try self.streamFrom(part.journal_id, part.shared, &missing, struct {
+                    fn cb(
+                        left: *std.AutoHashMapUnmanaged([32]u8, void),
+                        sl: *const slot.Slot,
+                        _: ?*const entry.Entry,
+                    ) anyerror!void {
+                        _ = left.remove(sl.entry_hash);
+                    }
+                }.cb);
+                if (missing.count() != 0) {
+                    aside.again(part_at, &w);
+                    while (try w.next()) |rec| {
+                        const en = if (rec.entry) |*e| e else continue;
+                        if (missing.contains(rec.slot.entry_hash) and
+                            !try may_lack(ctx, &rec.slot, en)) return false;
+                    }
+                    missing.clearRetainingCapacity();
+                }
+            }
+            if (self.fsync == .batched) try self.syncHead(part.journal_id);
+        }
+        try aside.drop(self);
+        return true;
+    }
+
+    /// `truncate`, where there is something to cut.
+    fn cutTo(self: *Store, journal_id: [16]u8, position: slot.Position) !void {
+        const jd = self.journals.get(journal_id) orelse return error.UnknownJournal;
+        const newest = jd.index.newest() orelse return;
+        if (slot.Position.order(newest, position) == .gt) try self.truncate(journal_id, position);
+    }
+
     /// Rebuilds the position index from the rewritten segments. This reads
     /// them back, so it is also what notices a rewrite that did not reach
     /// its file as intended.
@@ -1539,6 +1765,7 @@ pub const Store = struct {
         var it = self.data_dir.iterate();
         var count: usize = 0;
         while (try it.next(self.io)) |item| {
+            if (std.mem.eql(u8, item.name, aside_name)) return error.UnsupportedHistory;
             if (item.kind != .directory) continue;
             const id = hexToJournalId(item.name) catch continue;
             count += 1;
@@ -1686,13 +1913,22 @@ pub const Store = struct {
 
     fn loadAll(self: *Store, data_dir: std.Io.Dir) !void {
         var it = data_dir.iterate();
+        var aside = false;
         while (try it.next(self.io)) |dirent| {
-            if (dirent.kind != .directory) continue;
+            if (dirent.kind != .directory) {
+                if (std.mem.eql(u8, dirent.name, aside_name)) aside = true;
+                continue;
+            }
             // Journal dirs are 32 lowercase hex chars; anything else (the
             // operator's own files) is not ours to manage.
             const journal_id = hexToJournalId(dirent.name) catch continue;
             try self.loadJournal(data_dir, journal_id);
         }
+        if (aside and !try self.dropAside({}, struct {
+            fn no(_: void, _: *const slot.Slot, _: *const entry.Entry) anyerror!bool {
+                return false;
+            }
+        }.no)) try self.takeAsideBack();
     }
 
     fn loadJournal(self: *Store, _: std.Io.Dir, journal_id: [16]u8) !void {
@@ -4565,4 +4801,82 @@ test "a store that is open still reads its first segment to answer about it" {
     try std.testing.expectError(error.BadMagic, store.groupIdOf(id));
     try file.setLength(tio, segment.header_len + 100);
     try std.testing.expectError(error.Truncated, store.firstRecordKind(id));
+}
+
+test "what is set aside comes back on the next open, or goes once it is back" {
+    const id = "0123456789abcdef".*;
+    const other = "fedcba9876543210".*;
+    const since = "0000111122223333".*;
+    var env = TestEnv.init();
+    defer env.deinit();
+    const options = OpenOptions{ .seal_threshold = 900, .fsync = .every };
+    const add = struct {
+        fn add(to: *Store, jid: [16]u8, first: u64, last: u64) !void {
+            for (first..last + 1) |seq| {
+                const en = testEntry(seq, "payload");
+                var sl = testSlot(seq);
+                sl.entry_hash = entry.entryHash(&en);
+                try to.append(jid, &sl, &en);
+            }
+        }
+    }.add;
+    const lack = struct {
+        fn none(_: void, _: *const slot.Slot, _: *const entry.Entry) anyerror!bool {
+            return false;
+        }
+        fn third(_: void, sl: *const slot.Slot, _: *const entry.Entry) anyerror!bool {
+            return sl.seq == 3;
+        }
+    };
+    var before: slot.Slot = undefined;
+    {
+        const store = try Store.open(test_alloc, tio, try env.dataDir(), options);
+        defer store.deinit();
+        try store.createJournal(id, @splat(0));
+        try store.createJournal(other, @splat(0));
+        try add(store, id, 1, 9);
+        try add(store, other, 1, 2);
+        before = (try store.slotAt(id, .{ .epoch = 1, .seq = 9 })).?;
+        try store.setAside(&.{.{ .journal_id = id, .keep = 4 }});
+        try std.testing.expectEqual(4, store.recordCount(id));
+        try std.testing.expect(!try store.dropAside({}, lack.none));
+        // The other chain is longer, and has one more journal.
+        try add(store, id, 5, 6);
+        try add(store, other, 3, 3);
+        try store.createJournal(since, @splat(0));
+        try add(store, since, 1, 3);
+        try std.testing.expect(!try store.dropAside({}, lack.none));
+    }
+    {
+        // A crash on the way there, or on the way back.
+        const store = try Store.open(test_alloc, tio, try env.dataDir(), options);
+        defer store.deinit();
+        try std.testing.expectEqual(9, store.recordCount(id));
+        try std.testing.expectEqual(2, store.recordCount(other));
+        try std.testing.expectEqual(0, store.recordCount(since));
+        try std.testing.expectEqual(before, (try store.slotAt(id, .{ .epoch = 1, .seq = 9 })).?);
+        try store.takeAsideBack(); // nothing to do
+        try store.setAside(&.{.{ .journal_id = id, .keep = 0 }});
+        try std.testing.expectEqual(0, store.recordCount(id));
+        try add(store, id, 1, 11);
+        try std.testing.expect(try store.dropAside({}, lack.none));
+        // All of it is there, and the crash came before it was dropped.
+        try store.setAside(&.{.{ .journal_id = id, .keep = 2 }});
+        try add(store, id, 3, 12);
+    }
+    const store = try Store.open(test_alloc, tio, try env.dataDir(), options);
+    defer store.deinit();
+    try std.testing.expectEqual(12, store.recordCount(id));
+    try std.testing.expectError(error.FileNotFound, store.data_dir.access(tio, "aside", .{}));
+    // An entry the caller can explain may stay away, and no other.
+    try store.setAside(&.{.{ .journal_id = id, .keep = 2 }});
+    for (4..13) |seq| {
+        const en = testEntry(seq, "payload");
+        var sl = testSlot(seq - 1);
+        sl.entry_hash = entry.entryHash(&en);
+        try store.append(id, &sl, &en);
+    }
+    try std.testing.expect(!try store.dropAside({}, lack.none));
+    try std.testing.expect(try store.dropAside({}, lack.third));
+    try std.testing.expectEqual(11, store.recordCount(id));
 }
