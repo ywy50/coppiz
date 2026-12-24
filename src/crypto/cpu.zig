@@ -6,6 +6,18 @@ const builtin = @import("builtin");
 const arch = builtin.cpu.arch;
 /// The C backend cannot pass vectors to inline assembly.
 pub const has_asm = builtin.zig_backend != .stage2_c;
+/// Whether this build has code for `Features.sha256` and `Features.crc32`.
+pub const has_sha256 = has_asm and builds(.{ .sha, .ssse3, .sse4_1 });
+pub const has_crc32 = has_asm and builds(.{.pclmul});
+
+/// Zig's own x86-64 backend, which Debug builds use, assembles an instruction
+/// only if the target has it, and a module it builds for a richer CPU than the
+/// rest crashes. A named target is a baseline CPU, so there a Debug build takes
+/// the portable code.
+fn builds(comptime wanted: anytype) bool {
+    return arch != .x86_64 or builtin.zig_backend == .stage2_llvm or
+        std.Target.x86.featureSetHasAll(builtin.cpu.features, wanted);
+}
 
 pub const Features = packed struct(u8) {
     /// x86 SHA-NI with SSSE3 and SSE4.1, or the AArch64 SHA-256 extension.
@@ -44,14 +56,19 @@ fn ask() Features {
             const one = cpuid(1);
             const seven = cpuid(7);
             var found: Features = .{
-                .sha256 = hasAll(one.ecx, &.{ 9, 19 }) and hasAll(seven.ebx, &.{29}),
-                .crc32 = hasAll(one.ecx, &.{1}),
+                .sha256 = has_sha256 and hasAll(one.ecx, &.{ 9, 19 }) and
+                    hasAll(seven.ebx, &.{29}),
+                .crc32 = has_crc32 and hasAll(one.ecx, &.{1}),
             };
             if (hasAll(one.ecx, &.{27})) { // OSXSAVE, so XGETBV works
                 const saved = xgetbv();
-                found.bmi2 = hasAll(saved, &.{ 1, 2 }) and hasAll(one.ecx, &.{28}) and
-                    hasAll(seven.ebx, &.{ 3, 5, 8 });
-                found.ifma = found.bmi2 and hasAll(saved, &.{ 5, 6, 7 }) and
+                // The features build.zig gives these copies of the kernel.
+                const bmi2 = comptime builds(.{ .bmi, .bmi2, .avx2 });
+                const ifma = comptime builds(.{ .avx512f, .avx512dq, .avx512cd, .avx512bw }) and
+                    builds(.{ .avx512vl, .avx512ifma, .avx512vbmi2, .vpclmulqdq });
+                found.bmi2 = bmi2 and hasAll(saved, &.{ 1, 2 }) and
+                    hasAll(one.ecx, &.{28}) and hasAll(seven.ebx, &.{ 3, 5, 8 });
+                found.ifma = ifma and found.bmi2 and hasAll(saved, &.{ 5, 6, 7 }) and
                     hasAll(seven.ebx, &.{ 16, 17, 21, 28, 30, 31 }) and
                     hasAll(seven.ecx, &.{ 6, 10 });
             }

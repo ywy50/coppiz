@@ -11,7 +11,6 @@ const builtin = @import("builtin");
 const cpu = @import("cpu.zig");
 
 const arch = builtin.cpu.arch;
-const has_asm = cpu.has_asm;
 const features = cpu.features;
 const StdSha256 = std.crypto.hash.sha2.Sha256;
 const StdCrc32 = std.hash.Crc32;
@@ -80,7 +79,7 @@ pub const Sha256 = struct {
 
 /// `blocks.len` is a nonzero multiple of 64.
 inline fn compress(state: *[8]u32, blocks: []const u8) void {
-    if (has_asm and (arch == .x86_64 or arch == .aarch64)) {
+    if (cpu.has_sha256 and (arch == .x86_64 or arch == .aarch64)) {
         if (features().sha256) return compressCpu(1, .{state}, .{blocks});
     }
     compressStd(state, blocks);
@@ -92,7 +91,7 @@ inline fn compress(state: *[8]u32, blocks: []const u8) void {
 pub fn sha256Many(messages: []const []const u8, out: [][32]u8) void {
     std.debug.assert(messages.len == out.len);
     var next: usize = 0;
-    if (has_asm and (arch == .x86_64 or arch == .aarch64)) {
+    if (cpu.has_sha256 and (arch == .x86_64 or arch == .aarch64)) {
         if (features().sha256 and messages.len > 1) {
             var streams: [2]Stream = undefined;
             for (&streams) |*stream| {
@@ -366,7 +365,7 @@ pub fn crc32(bytes: []const u8) u32 {
 /// The CRC of some earlier bytes followed by `bytes`, from the CRC of the
 /// earlier ones.
 pub fn crc32From(before: u32, bytes: []const u8) u32 {
-    if (has_asm and (arch == .x86_64 or arch == .aarch64)) {
+    if (cpu.has_crc32 and (arch == .x86_64 or arch == .aarch64)) {
         const found = features();
         if (crc_wide.compiled and found.ifma and bytes.len >= 128)
             return ~crc_wide.update(~before, bytes);
@@ -480,7 +479,7 @@ test "crc32 matches std at every length and alignment, on each path" {
         const bytes = buf[off..][0..len];
         const want = StdCrc32.hash(bytes);
         try testing.expectEqual(want, crc32(bytes));
-        if (len >= 16 and features().crc32)
+        if (cpu.has_crc32 and len >= 16 and features().crc32)
             try testing.expectEqual(want, crc32Cpu(0xffff_ffff, bytes));
         if (len >= 64 and crc_wide.compiled and features().ifma)
             try testing.expectEqual(want, ~crc_wide.update(0xffff_ffff, bytes));
@@ -546,7 +545,7 @@ test "sha256 block functions agree: the CPU's and the portable one" {
         var portable = Sha256.init(.{}).s;
         compressStd(&portable, buf[0 .. 64 * blocks]);
         try testing.expectEqual(want.s, portable);
-        if (features().sha256) {
+        if (cpu.has_sha256 and features().sha256) {
             var accelerated = Sha256.init(.{}).s;
             compressCpu(1, .{&accelerated}, .{buf[0 .. 64 * blocks]});
             try testing.expectEqual(want.s, accelerated);
